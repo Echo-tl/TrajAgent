@@ -1,0 +1,7 @@
+{
+    "evaluator_config": {
+        "metrics": ["Recall","F1","MRR","MAP","NDCG"],
+        "topk": 5,
+        "topk2": 1
+    }
+}

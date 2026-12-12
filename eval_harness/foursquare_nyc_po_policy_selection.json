@@ -1,0 +1,70 @@
+{
+  "suite_id": "foursquare-nyc-po-policy_selection-v1",
+  "task": "Next_Location_Prediction",
+  "dataset": "foursquare",
+  "city": "NewYork",
+  "model": "DeepMove",
+  "mode": "po",
+  "metric_name": "Recall@5",
+  "higher_is_better": true,
+  "data_sha256": "c5e42dd519c43d2a812cccbbec6733a1401587f13444182b0fbe22ac3437901d",
+  "llm_model": "qwen3.5-9b",
+  "llm_tool_mode": "auto",
+  "llm_extra_body": {
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "budget": {
+    "epochs": 1,
+    "stage_turns": 3,
+    "timeout_seconds": 180,
+    "total_seconds": 600,
+    "threads": 4
+  },
+  "cases": [
+    {
+      "case_id": "nyc-policy_selection-1",
+      "seed": 2,
+      "partition": {
+        "user_ids": [
+          70,
+          75,
+          102,
+          143,
+          179,
+          204,
+          234,
+          281,
+          282,
+          338,
+          452,
+          458
+        ],
+        "sha256": "ddb9eb040f116199e19cc3ed85c7447234623a351be2e3237587c6d0bac0c2ce"
+      }
+    },
+    {
+      "case_id": "nyc-policy_selection-2",
+      "seed": 3,
+      "partition": {
+        "user_ids": [
+          22,
+          41,
+          57,
+          106,
+          114,
+          269,
+          270,
+          289,
+          290,
+          413,
+          418,
+          449
+        ],
+        "sha256": "9423cd454115628a90f0bc8fd136f9e984327fbc99596eda8ef1744b75cce4ff"
+      }
+    }
+  ],
+  "purpose": "policy_selection"
+}

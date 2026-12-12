@@ -1,0 +1,6 @@
+{
+  "metrics": ["Recall","F1","MRR","MAP","NDCG","mean_dist","max_dist"],
+  "evaluate_method": "popularity",
+  "topk": 5,
+  "topk2": 1
+}

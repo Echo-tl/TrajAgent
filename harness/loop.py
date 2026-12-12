@@ -1,0 +1,141 @@
+from hashlib import sha256
+from typing import Tuple
+
+from .skill_manager import stage_knowledge
+
+from .context import build_context
+from .diagnostic_context import DiagnosticReport
+from .env_runner import ExecutionError
+from .experience import ExperienceMemory, cited_ids
+from .llm_provider import ModelProvider
+from .memory import working_memory
+from .schemas import ToolResult
+from .state import write_json
+
+
+class UnifiedAgentLoop:
+    def __init__(self, state, registry, runner, provider: ModelProvider):
+        self.state = state
+        self.registry = registry
+        self.runner = runner
+        self.provider = provider
+        self.experiences = None
+        path = self.state.config.diagnosis_report
+        self.diagnostics = DiagnosticReport.model_validate_json(path.read_text(encoding="utf-8")) if path else None
+
+    def run(self, allowed: Tuple[str, ...], instruction: str):
+        observations = []
+        if self.experiences is None:
+            self.experiences = ExperienceMemory()
+            if self.state.config.experience_retrieval:
+                for path in self.state.config.experience_runs:
+                    self.experiences.import_run(path)
+                if self.state.config.distilled_experiences:
+                    self.experiences.import_distilled(self.state.config.distilled_experiences)
+        knowledge = stage_knowledge(self.state.task, self.state.stage)
+        self.state.trace("skill_loaded", documents={k: sha256(v.encode()).hexdigest() for k, v in knowledge.items()})
+        instruction += "\nModel notes follow. Active policy and tool schemas take precedence.\n" + "\n".join(knowledge.values())
+        self.state.trace("decision_policy", provider=type(self.provider).__name__,
+                         model=getattr(self.provider, "model", None))
+        for turn in range(1, self.state.config.stage_turns + 1):
+            remaining = self.runner.remaining()
+            if remaining <= 0:
+                raise ExecutionError("timeout", "The run exceeded its time budget.")
+            self.state.step_id = f"{self.state.stage.value}:{turn}"
+            try:
+                result, observation = self._step(allowed, instruction, observations, turn, remaining)
+            except Exception as error:
+                self.state.trace("step_error", turn=turn, error_type=type(error).__name__)
+                raise
+            finally:
+                self.state.step_id = None
+                self.state.snapshot_id = None
+            if result.ok and result.data.get("finish"):
+                break
+            observations.append(observation)
+
+    def _memory(self, turn, remaining, error_type, moment="before"):
+        state = self.state
+        return working_memory(state.task, state.run_id, state.records, state.stage, turn,
+                              state.config.stage_turns, round(max(0, remaining), 3),
+                              error_type, state.config.target_validation, moment)
+
+    def _step(self, allowed, instruction, observations, turn, remaining):
+        before = self._memory(turn, remaining, observations[-1]["error_type"] if observations else None)
+        self.state.snapshot_id = before.snapshot_id
+        enabled = self.state.config.experience_retrieval
+        top_k = self.state.config.policy.experience_top_k if self.state.config.policy else 2
+        retrieved = self.experiences.retrieve(before) if (enabled and top_k > 0) else []
+        injected = retrieved[:top_k]
+        retrieval = {"trigger": before.problem_type if injected else None,
+                     "items": [entry.prompt_item() for entry in injected]}
+        # Keep local evidence references stable between equivalent runs.
+        for item in retrieval["items"]:
+            for evidence in item.get("evidence", []):
+                trial = evidence["trial"]
+                if trial["run_id"] == self.state.run_id:
+                    trial["run_id"] = "current"
+        self.state.trace("working_memory", turn=turn, snapshot=before.model_dump(mode="json"))
+        self.state.trace("experience_retrieval", turn=turn, enabled=enabled, snapshot_id=before.snapshot_id,
+                         trigger=before.problem_type if enabled else None,
+                         items=[entry.model_dump(mode="json") for entry in retrieved],
+                         injected=retrieval["items"])
+        hints = self.diagnostics.for_stage(self.state.task, self.state.stage, getattr(self.provider, "model", None)) if (
+            self.diagnostics is not None) else []
+        if hints:
+            self.state.trace("diagnosis_context", turn=turn, snapshot_id=before.snapshot_id, injected=hints)
+        messages = build_context(self.state, instruction, observations, before, retrieval, hints)
+        tools = self.registry.definitions(allowed)
+        if injected:
+            for tool in tools:
+                tool["parameters"]["properties"]["experience_ids"] = {
+                    "type": "array", "items": {"type": "string", "enum": [e.experience_id for e in injected]},
+                    "description": "IDs of injected experiences actually relied on for this decision. Omit when unused.",
+                }
+        call = self.provider.complete(messages, tools, turn, min(90, remaining))
+        arguments = dict(call.arguments) if call.arguments is not None else None
+        raw_citations = arguments.pop("experience_ids", None) if arguments is not None and injected else None
+        reported = cited_ids(raw_citations, injected)
+        self.state.trace("decision", turn=turn, snapshot_id=before.snapshot_id, tool=call.name,
+                         arguments=arguments, source=call.source,
+                         agent_report={"cited_experience_ids": reported, "raw_citations": raw_citations},
+                         response_model=call.response_model, system_fingerprint=call.system_fingerprint,
+                         finish_reason=call.finish_reason,
+                         input_tokens=call.input_tokens, output_tokens=call.output_tokens)
+        if call.name:
+            result = self.registry.invoke(allowed, call.name, arguments)
+        else:
+            result = ToolResult(ok=False, error_type="no_tool_call",
+                                summary="No tool call found. Reply with one JSON tool call.")
+        observation = {
+            "tool": call.name, "ok": result.ok, "summary": result.summary[:450],
+            "validation": result.data.get("validation"), "error_type": result.error_type,
+        }
+        after = self._memory(turn + 1, self.runner.remaining(), result.error_type, moment="after")
+        exp_id = result.data.get("exp_id")
+        trial = next((trial for trial in after.attempts if trial.exp_id == exp_id), None)
+        learned = self.experiences.observe(self.state.task, trial, self.state.config.model_dump(mode="json"),
+                                           before.problem_type) if trial else None
+        links = []
+        for entry in injected:
+            cited = entry.experience_id in reported
+            matches = learned is not None and learned.experience_id == entry.experience_id
+            links.append({
+                "experience_id": entry.experience_id,
+                "agent_cited": cited,
+                "action_matches": matches,
+                "feedback": "adds_evidence" if matches else "observation_only",
+            })
+        self.state.trace("experience_feedback", turn=turn, snapshot_id=before.snapshot_id, exp_id=exp_id,
+                         learned_experience_id=learned.experience_id if learned else None,
+                         validation=trial.validation_score if trial else None,
+                         outcome=learned.evidence[-1].outcome if learned else None,
+                         error_type=result.error_type,
+                         links=links)
+        write_json(self.state.root / "experience_memory.json", {
+            "schema_version": 1, "run_id": self.state.run_id,
+            "entries": [entry.model_dump(mode="json") for entry in self.experiences.entries.values()],
+        })
+        self.state.trace("step_result", turn=turn, exp_id=exp_id, snapshot_id=before.snapshot_id,
+                         observation=observation, snapshot=after.model_dump(mode="json"))
+        return result, observation

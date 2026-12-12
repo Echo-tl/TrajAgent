@@ -1,0 +1,128 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from harness.experience import ExperienceMemory
+from harness.memory import WorkingMemory
+from harness.schemas import Stage
+from traj_rsi.distill import distill, retrieval_quality
+from traj_rsi.writeback import GATED_STATUS, gate, write_gated
+
+
+def observation(run, partition, step=1, outcome="improved", length=3):
+    return {
+        "scope": {"task": "task", "dataset": "dataset", "city": "city", "model": "model",
+                  "metric": "score", "higher_is_better": True},
+        "stage": "optimize_da", "run_id": run, "step_id": f"optimize_da:{step}", "exp_id": f"exp-{step + 1:03d}",
+        "partition_sha256": partition, "seed": 7, "parent_exp_id": "exp-001", "parent_config_sha256": "config",
+        "epochs": 1, "augmentation": {"operator": "Ti-crop", "length": length, "time_sort": "minimum"},
+        "outcome": outcome, "gain": 0.03 if outcome == "improved" else -0.02,
+    }
+
+
+class ExperienceDistillationTest(unittest.TestCase):
+    def test_same_parent_contrast_preserves_counterevidence_and_deduplicates_partitions(self):
+        first = observation("first", "a")
+        sibling = observation("first", "a", step=2, outcome="regressed", length=5)
+        retry = observation("retry", "a")
+        by_length = {rule.action["length"]: rule for rule in distill([first, sibling, retry])}
+        positive = by_length[3]
+        self.assertEqual(len(positive.supporting_evidence), 2)
+        self.assertEqual(positive.supporting_partitions, 1)
+        self.assertEqual(positive.contrasts[0].step_id, "optimize_da:2")
+        self.assertEqual(positive.validation_status, "provisional")
+        second = observation("second", "b")
+        self.assertEqual(distill([first, second])[0].validation_status, "corroborated")
+        contradiction = observation("third", "c", outcome="regressed")
+        result = distill([first, retry, second, contradiction])[0]
+        self.assertEqual(result.validation_status, "mixed")
+        self.assertEqual(result.counterexamples[0].run_id, "third")
+        self.assertEqual(result.quality, "unverified")
+
+    def test_unverified_rules_pass_on_consistent_evidence_but_not_on_noise(self):
+        strong = [observation("s1", "a"), observation("s2", "b")]
+        weak = [dict(observation("w1", "a", length=5), gain=0.002),
+                dict(observation("w2", "b", length=5), gain=0.002)]
+        mixed = [observation("m1", "a", length=7), observation("m2", "b", length=7),
+                 observation("m3", "c", length=7, outcome="regressed")]
+        rules = distill([*strong, *weak, *mixed])
+        for row in rules:
+            self.assertEqual(row.quality, "unverified")
+        kwargs = dict(llm_model=None, min_partitions=2, allowed_quality=("helpful",))
+        rules = [rule.model_copy(update={"conditions": {**rule.conditions, "llm_model": None}}) for rule in rules]
+        accepted, _ = gate(rules, **kwargs)
+        self.assertEqual(accepted, [])
+        accepted, rejected = gate(rules, min_mean_abs_gain=0.01, **kwargs)
+        self.assertEqual([rule.action["length"] for rule in accepted], [3])
+        reasons = " ".join(reason for item in rejected for reason in item["reasons"])
+        self.assertIn("does not reach a consistent mean", reasons)
+        harmful = rules[0].model_copy(update={"quality": "harmful"})
+        self.assertEqual(gate([harmful], min_mean_abs_gain=0.01, **kwargs)[0], [])
+
+    def test_retrieval_quality_requires_isolation_and_multiple_partitions(self):
+        rows = [dict(observation("first", "a"), online_experience_id="online-1"),
+                dict(observation("second", "b"), online_experience_id="online-1")]
+        case = {"experience": {"candidate": {"injected_ids": ["online-1"], "cited_ids": ["online-1"],
+                                             "injection_steps": {"optimize_da:1": ["online-1"]}}},
+                "changed_decisions": [{"stage": "optimize_da", "turn": 1}], "validation": 0.03, "test": 0.01}
+        comparison = {"kind": "retrieval", "higher_is_better": True, "excluded": [],
+                      "candidate": {"backend": "real", "experience_retrieval": True, "evaluation_id": "on"},
+                      "reference": {"backend": "real", "experience_retrieval": False, "evaluation_id": "off"},
+                      "pairs": [dict(case, case_id="one", partition_sha256="a")]}
+        self.assertEqual(distill(rows, retrieval_quality(comparison))[0].quality, "unverified")
+        comparison["pairs"].append(dict(case, case_id="two", partition_sha256="b"))
+        self.assertEqual(distill(rows, retrieval_quality(comparison))[0].quality, "helpful")
+        comparison["pairs"][1]["changed_decisions"] = []
+        self.assertEqual(distill(rows, retrieval_quality(comparison))[0].quality, "unverified")
+
+    def test_writeback_gate_filters_and_enables_online_retrieval(self):
+        rows = [
+            dict(observation("r1", "a"), llm_model="qwen3.5-9b", online_experience_id="online-1"),
+            dict(observation("r2", "b"), llm_model="qwen3.5-9b", online_experience_id="online-1"),
+            dict(observation("r3", "a", length=5), llm_model="qwen3.5-9b"),
+            dict(observation("r4", "a", length=7), llm_model="other-llm"),
+            dict(observation("r5", "b", length=7), llm_model="other-llm"),
+        ]
+        case = {"experience": {"candidate": {"injected_ids": ["online-1"], "cited_ids": ["online-1"],
+                                             "injection_steps": {"optimize_da:1": ["online-1"]}}},
+                "changed_decisions": [{"stage": "optimize_da", "turn": 1}], "validation": 0.03, "test": 0.01}
+        comparison = {"kind": "retrieval", "higher_is_better": True, "excluded": [],
+                      "candidate": {"backend": "real", "experience_retrieval": True, "evaluation_id": "on"},
+                      "reference": {"backend": "real", "experience_retrieval": False, "evaluation_id": "off"},
+                      "pairs": [dict(case, case_id="one", partition_sha256="a"),
+                                dict(case, case_id="two", partition_sha256="b")]}
+        rules = distill(rows, retrieval_quality(comparison))
+        accepted, rejected = gate(rules, llm_model="qwen3.5-9b", min_partitions=2, allowed_quality=("helpful",))
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0].action["length"], 3)
+        self.assertEqual(len(rejected), 2)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            raw_path = root / "offline.json"
+            raw_path.write_text(json.dumps({
+                "schema_version": 1, "status": "offline_candidates",
+                "entries": [rule.model_dump(mode="json") for rule in rules],
+            }), encoding="utf-8")
+            memory = ExperienceMemory()
+            with self.assertRaisesRegex(ValueError, "Only gated distilled catalogs"):
+                memory.import_distilled(raw_path)
+            gated_path = root / "gated.json"
+            write_gated(gated_path, accepted, rejected,
+                        {"llm_model": "qwen3.5-9b", "min_partitions": 2, "allowed_quality": ["helpful"]},
+                        [raw_path])
+            payload = json.loads(gated_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["status"], GATED_STATUS)
+            memory.import_distilled(gated_path)
+            wm = WorkingMemory(
+                snapshot_id="s1", run_id="run", task="task", dataset="dataset",
+                city="city", model="model", metric="score", higher_is_better=True,
+                stage=Stage.OPTIMIZE_DA, turn=1, turns_remaining=2, seconds_remaining=60.0,
+                target_gap=None, best_validation=0.2, best_exp_id="exp-001",
+                parent_exp_id="exp-001", parent_augmentation=None, last_error_type=None,
+                problem_type="no_gain", attempts=[],
+            )
+            retrieved = memory.retrieve(wm)
+            self.assertEqual(len(retrieved), 1)
+            self.assertEqual(retrieved[0].experience_id, accepted[0].experience_id)
+            self.assertEqual(retrieved[0].prompt_item()["source"], "distilled")

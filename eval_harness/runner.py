@@ -1,0 +1,202 @@
+import argparse
+import json
+import os
+import platform
+import sys
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+from time import monotonic
+from unittest.mock import patch
+from uuid import uuid4
+
+from harness.llm_provider import OfflineProvider, OpenAICompatibleProvider, load_dotenv_file
+from harness.orchestrator import BACKENDS, HarnessOrchestrator
+from harness.policy_registry import published_policy
+from harness.profile import load_profile
+from harness.schemas import OptimizerPolicy, RunConfig, TaskSpec, da_operator_names, effective_mode
+from harness.state import write_json
+
+from .mock_env import MockBackend
+from .report import aggregate, check_pair_identity, collect_case, save_comparison
+from .suite import REPO, Suite, digest_file, digest_json, harness_source
+
+
+DEFAULT_SUITE = Path(__file__).with_name("foursquare_nyc.json")
+H0_LOCK = Path(__file__).with_name("h0.lock.json")
+
+
+def runtime_versions():
+    result = {"python": platform.python_version(), "system": platform.system(), "machine": platform.machine()}
+    for package in ("numpy", "pandas", "scikit-learn", "torch", "pydantic", "openai"):
+        try:
+            result[package] = version(package)
+        except PackageNotFoundError:
+            result[package] = None
+    return result
+
+
+def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy):
+    profile, model_profile = load_profile(suite.task, suite.dataset, suite.model, mode=suite.mode)
+    if profile["metric_name"] != suite.metric_name or profile["higher_is_better"] != suite.higher_is_better:
+        raise ValueError("Configured Harness metric differs from the evaluation protocol.")
+    task = TaskSpec(task=suite.task, dataset=suite.dataset, city=suite.city, model=suite.model,
+                    mode=suite.mode, metric_name=suite.metric_name, higher_is_better=suite.higher_is_better)
+    config = RunConfig(python=Path(sys.executable).absolute(), formatted_input=source,
+                       runs_dir=output / "cases" / case.case_id, seed=case.seed, fixed_partition=case.partition,
+                       gpu_id=getattr(args, "gpu_id", None),
+                       experience_retrieval=args.experience_retrieval,
+                       distilled_experiences=getattr(args, "distilled_experiences", None),
+                       save_weights=getattr(args, "save_weights", False),
+                       evaluation_id=evaluation_id, evaluation_purpose=suite.purpose, policy=policy,
+                       **suite.budget.model_dump())
+    if args.backend == "mock":
+        profile = {**profile, "backend": "eval_mock"}
+        provider = OfflineProvider(profile, model_profile)
+    else:
+        provider = OpenAICompatibleProvider(llm_model, suite.llm_tool_mode, args.llm_base_url,
+                                            {**suite.llm_extra_body, "seed": case.seed})
+    harness = HarnessOrchestrator(task, config, profile, model_profile, provider)
+    print(f"{case.case_id} seed={case.seed} run={harness.state.root}", flush=True)
+    start = monotonic()
+    error = None
+    try:
+        harness.run()
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"[:1200]
+    return collect_case(harness.state.root, case, suite, monotonic() - start, error)
+
+
+def evaluate_suite(args, policy=None):
+    suite = Suite.model_validate_json(args.suite.read_text(encoding="utf-8"))
+    llm_model = args.llm_model or suite.llm_model
+    source = Path("mock")
+    code = harness_source()
+    if args.version == "H0":
+        if policy is not None:
+            raise ValueError("H0 does not accept an optimizer policy override.")
+        lock = json.loads(H0_LOCK.read_text(encoding="utf-8"))
+        if lock["harness_source"] != code or llm_model != lock["llm_model"]:
+            raise ValueError("Harness source or LLM differs from the H0 lock. Use a distinct version label.")
+    load_dotenv_file()
+    endpoint = args.llm_base_url or os.environ.get("TRAJAGENT_LLM_BASE_URL")
+    if args.backend == "real":
+        if not args.data_root:
+            raise ValueError("Supply --data-root or AUGMOVE_DATA_ROOT.")
+        if not endpoint:
+            raise ValueError("Supply --llm-base-url or TRAJAGENT_LLM_BASE_URL.")
+        source = (args.data_root / "dataset/input_format/target" / f"target_{suite.dataset}_{suite.city}.csv").resolve()
+        if digest_file(source) != suite.data_sha256:
+            raise ValueError("The input CSV differs from the fixed evaluation suite.")
+    gpu_id = getattr(args, "gpu_id", None)
+    if gpu_id is not None and gpu_id < 0:
+        raise ValueError("--gpu-id must be non-negative.")
+    device = f"cuda:{gpu_id}" if gpu_id is not None else "cpu"
+    protocol = {"suite": suite.protocol(), "backend": args.backend, "device": device,
+                "mock_fault": args.mock_fault, "runtime": runtime_versions()}
+    fingerprint = digest_json(protocol)
+    model = llm_model if args.backend == "real" else "offline"
+    identity = {"model": model, "endpoint_sha256": digest_json(endpoint.rstrip("/"))
+                if args.backend == "real" else None}
+    distilled = getattr(args, "distilled_experiences", None)
+    if distilled is not None and not args.experience_retrieval:
+        raise ValueError("Gated distilled experiences require experience retrieval to be enabled.")
+    report_metadata = {
+        "suite_id": suite.suite_id, "suite_purpose": suite.purpose,
+        "suite_config_sha256": digest_json(suite.model_dump(mode="json")),
+        "higher_is_better": suite.higher_is_better,
+        "protocol_sha256": fingerprint, "version": args.version, "harness_source": code,
+        "metric": suite.metric_name, "backend": args.backend, "llm_model": model,
+        "llm_identity": identity, "experience_retrieval": args.experience_retrieval,
+        "distilled_experiences_sha256": digest_file(distilled) if distilled is not None else None,
+        "policy": policy.model_dump(mode="json") if policy else None,
+    }
+    report_metadata["effective_mode"] = effective_mode(suite.mode, policy)
+    if suite.mode in ("da", "joint"):
+        report_metadata["da_operators"] = list(da_operator_names(policy))
+    if args.compare_to:
+        reference = json.loads(args.compare_to.read_text(encoding="utf-8"))
+        if reference["protocol_sha256"] != fingerprint:
+            raise ValueError("Reference report uses a different evaluation protocol.")
+        if args.comparison_kind != "general":
+            preflight = {**reference, "llm_identity": {
+                key: (reference.get("llm_identity") or {}).get(key) for key in identity
+            }}
+            check_pair_identity(preflight, report_metadata, args.comparison_kind)
+    evaluation_id = uuid4().hex
+    output = args.output_dir.resolve() / evaluation_id
+    output.mkdir(parents=True, exist_ok=False)
+    write_json(output / "protocol.json", protocol)
+    rows = []
+    with patch.dict(BACKENDS, eval_mock=lambda state, runner, profile, model_profile:
+                    MockBackend(state, args.mock_fault, model_profile)):
+        for case in suite.cases:
+            row = run_case(args, suite, case, source, output, evaluation_id, llm_model, policy)
+            rows.append(row)
+            print(f"{case.case_id}: {row['status']}", flush=True)
+    if harness_source() != code or (args.backend == "real" and digest_file(source) != suite.data_sha256):
+        raise ValueError("Harness source or input CSV changed during evaluation.")
+    report = {
+        **report_metadata, "evaluation_id": evaluation_id,
+        "cases": rows, "aggregate": aggregate(rows),
+    }
+    for key in ("response_models", "system_fingerprints"):
+        identity[key] = sorted({value for row in rows for value in row[key]})
+    write_json(output / "report.json", report)
+    print(f"Report: {output / 'report.json'}", flush=True)
+    if args.compare_to:
+        save_comparison(args.compare_to, report, output, args.comparison_kind)
+        print(f"Comparison: {output / 'comparison.md'}", flush=True)
+    return report, output
+
+
+def run_suite(args):
+    policy = (OptimizerPolicy.model_validate_json(args.policy.read_text(encoding="utf-8")) if args.policy else
+              published_policy(args.policy_registry, args.backend) if args.policy_registry else None)
+    report, _ = evaluate_suite(args, policy)
+    return 0 if all(row["status"] == "done" for row in report["cases"]) else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="TrajAgent fixed-task evaluation")
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run")
+    run.add_argument("--suite", type=Path, default=DEFAULT_SUITE)
+    run.add_argument("--version", default="H0")
+    run.add_argument("--backend", choices=("real", "mock"), default="real")
+    run.add_argument("--gpu-id", type=int, default=None, help="Optional CUDA GPU index (e.g., 0); omit for CPU.")
+    run.add_argument("--mock-fault", choices=("timeout", "oom", "invalid_metrics"))
+    run.add_argument("--data-root", type=Path, default=os.environ.get("AUGMOVE_DATA_ROOT"))
+    run.add_argument("--llm-base-url")
+    run.add_argument("--llm-model", help="Optional policy model intervention for a version other than H0.")
+    run.add_argument("--output-dir", type=Path, default=REPO / "eval_runs")
+    run.add_argument("--compare-to", type=Path)
+    run.add_argument("--comparison-kind", choices=("general", "retrieval", "po_policy"), default="general")
+    policy_args = run.add_mutually_exclusive_group()
+    policy_args.add_argument("--policy", type=Path, help="Saved optimizer policy version JSON.")
+    policy_args.add_argument("--policy-registry", type=Path, help="Directory containing the published policy registry.")
+    run.add_argument("--experience-retrieval", action=argparse.BooleanOptionalAction, default=True)
+    run.add_argument("--distilled-experiences", type=Path,
+                     help="Gated online experience catalog from traj_rsi.writeback (requires retrieval).")
+    compare = commands.add_parser("compare")
+    compare.add_argument("reference", type=Path)
+    compare.add_argument("candidate", type=Path)
+    compare.add_argument("--output-dir", type=Path)
+    compare.add_argument("--comparison-kind", choices=("general", "retrieval", "po_policy"), default="general")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "run":
+            if args.mock_fault and args.backend != "mock":
+                raise ValueError("--mock-fault requires --backend mock.")
+            return run_suite(args)
+        candidate = json.loads(args.candidate.read_text(encoding="utf-8"))
+        folder = args.output_dir or args.candidate.parent
+        save_comparison(args.reference, candidate, folder, args.comparison_kind)
+        print(f"Comparison: {folder / 'comparison.md'}")
+        return 0
+    except (OSError, ValueError, RuntimeError, ImportError) as error:
+        print(f"Evaluation failed: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,8 @@
+{
+  "version": "H0",
+  "llm_model": "qwen3.5-9b",
+  "harness_source": {
+    "sha256": "e292777002f3b7530d643ae6e0cc8853390d2fcb1ec9da63e728cec5e9e7b07f",
+    "file_count": 477
+  }
+}

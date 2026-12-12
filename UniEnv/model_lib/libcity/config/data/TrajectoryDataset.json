@@ -1,0 +1,21 @@
+{
+  "min_session_len": 3,
+  "max_session_len": 50000,
+  "max_session_len_test":500,
+  "min_session_len_test":1, 
+  "min_sessions": 3,
+  "max_sessions": 10000,
+  "min_checkins": 1,  
+  "window_size": 72,
+  "batch_size": 20,
+  "num_workers": 1,
+  "prompt_num": 500,
+  "cache_dataset": false,
+  "train_rate": 0.8,
+  "eval_rate": 0.1,
+  "cut_method": "time_interval",
+  "history_type": "splice",
+  "traj_encoder": "StandardTrajectoryEncoder",
+  "sample_one_traj_of_user": false,
+  "data_generate" : false
+}

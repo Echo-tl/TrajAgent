@@ -1,0 +1,10 @@
+{
+  "policy_version": "da-legacy5-v1",
+  "allowed_da_operators": [
+    "Ti-crop",
+    "Ti-delete",
+    "Ti-reorder",
+    "Ti-replace",
+    "Ti-insert"
+  ]
+}

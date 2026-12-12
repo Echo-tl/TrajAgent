@@ -1,0 +1,322 @@
+{
+  "schema_version": 2,
+  "task_categories": ["Trajectory_Prediction", "Trajectory_Recovery", "Trajectory_Classification", "Trajectory_Generation", "Trajectory_Representation", "Trajectory_Retrieval"],
+  "datasets": {
+    "foursquare": {"data_type": "checkin", "cities": ["NewYork", "Tokyo"]},
+    "brightkite": {"data_type": "checkin", "cities": ["Unknown"]},
+    "gowalla": {"data_type": "checkin", "cities": ["Unknown"]},
+    "beijing": {"data_type": "checkin_annotated", "cities": ["Beijing"]},
+    "porto": {"data_type": "gps", "cities": ["Porto"]},
+    "chengdu": {"data_type": "gps", "cities": ["Chengdu"]},
+    "tencent": {"data_type": "map", "cities": ["Beijing"]},
+    "earthquake": {"data_type": "time_series", "cities": ["Unknown"], "legacy_id": "Earthquake"}
+  },
+  "sources": {"trajagent_table1": "https://proceedings.neurips.cc/paper_files/paper/2025/file/1f170d33c836cbebde939fb49c4e7d6e-Paper-Conference.pdf#page=7", "trajagent_table2": "https://proceedings.neurips.cc/paper_files/paper/2025/file/1f170d33c836cbebde939fb49c4e7d6e-Paper-Conference.pdf#page=7", "trajagent_table7": "https://proceedings.neurips.cc/paper_files/paper/2025/file/1f170d33c836cbebde939fb49c4e7d6e-Paper-Conference.pdf#page=17", "actstd_table1": "https://fi.ee.tsinghua.edu.cn/~dingjingtao/papers/ActSTD-KDD22.pdf#page=6", "trajcl_section5": "https://people.eng.unimelb.edu.au/jianzhongq/papers/ICDE2023_TrajCL.pdf#page=7"},
+  "models": {
+    "DeepMove": {
+      "task_category": "Trajectory_Prediction",
+      "task": "Next_Location_Prediction",
+      "data_type": "checkin",
+      "card": "references/models/DeepMove.md",
+      "harness": {
+        "datasets": ["foursquare"], "modes": ["baseline", "da", "po", "joint"],
+        "backend": "libcity_trajectory", "backend_task": "traj_loc_pred",
+        "metric_name": "Recall@5", "higher_is_better": true,
+        "da_operators": ["Ti-crop", "Ti-insert_unvisited", "Ti-insert_memorybased", "Ti-insert_random", "Ti-replace_unvisited", "Ti-replace_memorybased", "Ti-replace_random", "Ti-mask", "Ti-reorder", "subset-split"],
+        "default_augmentation_proposals": [{"length": 3, "time_sort": "minimum"}, {"length": 3, "time_sort": "maximum"}],
+        "default_proposals": [{"learning_rate": 0.0005}, {"dropout_p": 0.25}]
+      },
+      "paper_da_policy": "eval_harness/policies/da-paper10-v1.json",
+      "legacy_da_policy": "eval_harness/policies/da-legacy5-v1.json",
+      "reference": {
+        "candidate_datasets": ["foursquare", "brightkite", "gowalla"],
+        "candidate_modes": ["baseline", "da", "po", "joint"],
+        "da_family": "checkin_operators",
+        "paper_routes": [
+          {"datasets": ["foursquare", "brightkite"], "modes": ["baseline", "da", "po", "joint"], "metric_name": "Acc@5", "higher_is_better": true, "source": "trajagent_table2"}
+        ]
+      },
+      "metric": {"name": "Recall@5", "higher_is_better": true, "legacy_key": "Recall@5"},
+      "parameter_source": "harness",
+      "parameters": {
+        "learning_rate": {"type": "float", "gt": 0, "le": 1, "default": 0.001, "description": "优化器步长；过大易震荡不收敛，过小收敛慢。"},
+        "batch_size": {"type": "int", "ge": 1, "le": 256, "default": 32, "description": "每步训练样本数；大 batch 更稳更快，小 batch 泛化往往更好。"},
+        "dropout_p": {"type": "float", "ge": 0, "lt": 1, "default": 0.5, "description": "Dropout 比例，用于抑制稀疏签到数据上的过拟合。"},
+        "hidden_size": {"type": "int", "ge": 1, "le": 1024, "default": 500, "description": "循环网络隐层维度，控制序列转移建模容量。"},
+        "loc_emb_size": {"type": "int", "ge": 1, "le": 1024, "default": 500, "description": "POI 位置嵌入维度，决定离散地点表征能力。"},
+        "tim_emb_size": {"type": "int", "ge": 1, "le": 128, "default": 10, "description": "时间槽嵌入维度，用于刻画多尺度周期出行规律。"},
+        "rnn_type": {"type": "str", "choices": ["LSTM", "GRU"], "default": "LSTM", "description": "循环编码器单元类型。"},
+        "attn_type": {"type": "str", "choices": ["dot", "general"], "default": "dot", "description": "历史注意力打分机制类型。"}
+      }
+    },
+    "GETNext": {
+      "task_category": "Trajectory_Prediction",
+      "task": "Next_Location_Prediction",
+      "data_type": "checkin",
+      "card": "references/models/GETNext.md",
+      "harness": null,
+      "reference": {
+        "candidate_datasets": ["foursquare", "brightkite"],
+        "candidate_modes": ["baseline", "da", "po", "joint"],
+        "da_family": "checkin_operators",
+        "paper_routes": [
+          {"datasets": ["foursquare", "brightkite"], "modes": ["baseline", "da", "po", "joint"], "metric_name": "Acc@5", "higher_is_better": true, "source": "trajagent_table2"}
+        ]
+      },
+      "metric": {"name": "Acc@5", "higher_is_better": true, "legacy_key": "Acc@5"},
+      "parameter_source": "UniEnv/etc/model_config/GETNext.json",
+      "parameters": {
+        "poi-embed-dim": {"type": "int", "ge": 16, "le": 512, "default": 128, "description": "全局转移图 GCN 输出的 POI 嵌入维度。"},
+        "user-embed-dim": {"type": "int", "ge": 16, "le": 512, "default": 128, "description": "用户长期通用偏好嵌入维度。"},
+        "time-embed-dim": {"type": "int", "ge": 8, "le": 128, "default": 32, "description": "时间上下文嵌入维度。"},
+        "cat-embed-dim": {"type": "int", "ge": 8, "le": 128, "default": 32, "description": "POI 类别语义嵌入维度。"},
+        "batch": {"type": "int", "ge": 4, "le": 256, "default": 20, "description": "每步训练批次大小。"},
+        "lr": {"type": "float", "gt": 0, "le": 0.1, "default": 0.001, "description": "初始学习率。"},
+        "transformer-dropout": {"type": "float", "ge": 0, "lt": 1, "default": 0.3, "description": "Transformer 编码器 Dropout 率。"},
+        "weight_decay": {"type": "float", "ge": 0, "le": 0.1, "default": 0.0005, "description": "L2 权重衰减系数，抑制过拟合。"}
+      }
+    },
+    "DeepTTE": {
+      "task_category": "Trajectory_Prediction",
+      "task": "Travel_Time_Estimation",
+      "data_type": "gps",
+      "card": "references/models/DeepTTE.md",
+      "harness": null,
+      "reference": {
+        "candidate_datasets": ["porto", "chengdu"],
+        "candidate_modes": ["baseline", "po"],
+        "da_family": "none",
+        "paper_routes": [
+          {"datasets": ["porto", "chengdu"], "modes": ["baseline", "joint"], "metric_name": "MAE", "higher_is_better": false, "source": "trajagent_table7"}
+        ]
+      },
+      "metric": {"name": "MAE", "higher_is_better": false, "legacy_key": "MAE"},
+      "parameter_source": "UniEnv/etc/model_config/DeepTTE.json",
+      "parameters": {
+        "kernel_size": {"type": "int", "choices": [6, 7, 8, 9], "default": 7, "description": "地理卷积核大小，决定局部 GPS 路径感受野。"},
+        "num_filter": {"type": "int", "choices": [64, 128, 256], "default": 128, "description": "地理卷积层输出通道数，控制局部空间特征表达力。"},
+        "num_final_fcs": {"type": "int", "choices": [2, 3, 4, 5], "default": 3, "description": "末端回归全连接层数。"},
+        "final_fc_size": {"type": "int", "choices": [256, 512, 1024], "default": 512, "description": "末端全连接层神经元宽度。"}
+      }
+    },
+    "TrajBERT": {
+      "task_category": "Trajectory_Recovery",
+      "task": "Trajectory_Recovery",
+      "data_type": "gps",
+      "card": "references/models/TrajBERT.md",
+      "harness": {"backend": "recovery", "backend_task": "Trajectory_Recovery", "datasets": ["porto", "chengdu"], "modes": ["baseline", "po"], "metric_name": "MAE", "higher_is_better": false, "da_operators": [], "default_proposals": [{"hidden_size": 64}, {"num_hidden_layers": 3}]},
+      "reference": {
+        "candidate_datasets": ["porto", "chengdu"],
+        "candidate_modes": ["baseline", "po"],
+        "da_family": "none",
+        "paper_routes": [
+          {"datasets": ["porto"], "modes": ["baseline", "po"], "metric_name": "MAE", "higher_is_better": false, "source": "trajagent_table1"},
+          {"datasets": ["porto", "chengdu"], "modes": ["baseline", "joint"], "metric_name": "MAE", "higher_is_better": false, "source": "trajagent_table7"}
+        ]
+      },
+      "metric": {"name": "MAE", "higher_is_better": false, "legacy_key": "MAE"},
+      "parameter_source": "UniEnv/etc/model_config/TrajBERT.json",
+      "parameters": {
+        "hidden_size": {"type": "int", "ge": 32, "le": 512, "default": 128, "description": "BERT 隐层与位置嵌入维度；过大易在稀疏轨迹上过拟合。"},
+        "num_attention_heads": {"type": "int", "ge": 1, "le": 16, "default": 4, "description": "多头自注意力头数（需整除 hidden_size）。"},
+        "num_hidden_layers": {"type": "int", "ge": 1, "le": 8, "default": 2, "description": "Transformer 编码器层数，平衡表达力与泛化性。"}
+      },
+      "divisibility": [
+        {"dividend": "hidden_size", "divisor": "num_attention_heads"}
+      ]
+    },
+    "GraphMM": {
+      "task_category": "Trajectory_Recovery",
+      "task": "Map_Matching",
+      "data_type": "map",
+      "card": "references/models/GraphMM.md",
+      "harness": null,
+      "reference": {
+        "candidate_datasets": ["tencent"],
+        "candidate_modes": ["baseline", "da", "po", "joint"],
+        "da_family": "map_geometric",
+        "paper_routes": [
+          {"datasets": ["tencent"], "modes": ["baseline", "da", "po", "joint"], "metric_name": "Accm", "higher_is_better": true, "source": "trajagent_table1"}
+        ]
+      },
+      "metric": {"name": "Accm", "higher_is_better": true, "legacy_key": "test_avg_acc"},
+      "parameter_source": "UniEnv/etc/model_config/GraphMM.json",
+      "parameters": {
+        "tf_ratio": {"type": "float", "ge": 0, "le": 1, "default": 0.5, "description": "Teacher Forcing 比例，控制解码训练时使用真实目标路段的概率。"},
+        "emb_dim": {"type": "int", "ge": 32, "le": 512, "default": 256, "description": "路网节点与轨迹特征嵌入维度。"},
+        "lr": {"type": "float", "gt": 0, "le": 0.05, "default": 0.0001, "description": "学习率，控制图匹配模型收敛速度与稳定性。"},
+        "batch_size": {"type": "int", "ge": 8, "le": 256, "default": 32, "description": "每步训练批次大小。"}
+      }
+    },
+    "S2TUL": {
+      "task_category": "Trajectory_Classification",
+      "task": "Trajectory_User_Linkage",
+      "data_type": "checkin",
+      "card": "references/models/S2TUL.md",
+      "harness": null,
+      "reference": {
+        "candidate_datasets": ["foursquare", "brightkite"],
+        "candidate_modes": ["baseline", "da", "po", "joint"],
+        "da_family": "checkin_operators",
+        "paper_routes": [
+          {"datasets": ["foursquare", "brightkite"], "modes": ["baseline", "da", "po", "joint"], "metric_name": "Hit@5", "higher_is_better": true, "source": "trajagent_table2"},
+          {"datasets": ["foursquare"], "modes": ["baseline", "da", "po", "joint"], "metric_name": "Acc@5", "higher_is_better": true, "source": "trajagent_table1"}
+        ]
+      },
+      "metric": {"name": "Hit@5", "higher_is_better": true, "legacy_key": "Acc@5"},
+      "parameter_source": "UniEnv/etc/model_config/S2TUL.json",
+      "parameters": {
+        "temporal": {"type": "int", "choices": [3, 4, 5, 6], "default": 5, "description": "时间邻近构图阈值（出行时间间隔阈值）。"},
+        "spatio": {"type": "int", "choices": [300, 400, 500, 600], "default": 500, "description": "空间邻近构图阈值（出行距离阈值）。"},
+        "hidden_size": {"type": "int", "choices": [8, 16, 32, 64, 128], "default": 32, "description": "轨迹图与序列编码隐层维度。"},
+        "lr": {"type": "float", "choices": [0.0001, 0.001, 0.01], "default": 0.001, "description": "优化器学习率。"},
+        "batch_size": {"type": "int", "choices": [16, 32, 64, 128], "default": 64, "description": "每步训练批次大小。"},
+        "dropout": {"type": "float", "choices": [0.001, 0.01, 0.1, 0.15], "default": 0.1, "description": "Dropout 比例，提升半监督用户归属泛化能力。"}
+      }
+    },
+    "GM-VSAE": {
+      "task_category": "Trajectory_Classification",
+      "task": "Trajectory_Anomaly_Detection",
+      "data_type": "gps",
+      "card": "references/models/GMVSAE.md",
+      "harness": null,
+      "reference": {
+        "candidate_datasets": ["porto", "chengdu"],
+        "candidate_modes": ["baseline", "po"],
+        "da_family": "none",
+        "paper_routes": [
+          {"datasets": ["porto"], "modes": ["baseline", "po"], "metric_name": "AUC", "higher_is_better": true, "source": "trajagent_table1"},
+          {"datasets": ["porto", "chengdu"], "modes": ["baseline", "joint"], "metric_name": "AUC", "higher_is_better": true, "source": "trajagent_table7"}
+        ]
+      },
+      "metric": {"name": "AUC", "higher_is_better": true, "legacy_key": "AUC"},
+      "legacy_model_id": "GMVSAE",
+      "parameter_source": "https://github.com/liuyiding1993/ICDE2020_GMVSAE/blob/master/run_loop.py#L28-L64",
+      "architecture_source": "https://github.com/liuyiding1993/ICDE2020_GMVSAE/blob/master/model.py#L46-L59",
+      "parameters": {
+        "learning_rate": {"type": "float", "gt": 0, "le": 0.05, "default": 0.001, "description": "变分自编码器训练学习率。"},
+        "batch_size": {"type": "int", "ge": 16, "le": 512, "default": 128, "description": "每步训练批次大小。"},
+        "hidden_size": {"type": "int", "ge": 32, "le": 512, "default": 256, "source_arg": "rnn_dim", "description": "编码和解码的隐层维度，同时决定潜变量维度。"},
+        "latent_size": {"type": "int", "ge": 32, "le": 512, "default": 256, "derived_from": "hidden_size", "description": "与隐层共用 rnn_dim，不能独立调整。"},
+        "num_clusters": {"type": "int", "ge": 2, "le": 30, "default": 10, "source_arg": "cluster_num", "description": "高斯混合分量数，对应正常路径模式簇数量。"}
+      }
+    },
+    "LIMP": {
+      "task_category": "Trajectory_Classification",
+      "task": "Intent_Prediction",
+      "data_type": "checkin_annotated",
+      "card": "references/models/LIMP.md",
+      "harness": null,
+      "reference": {
+        "candidate_datasets": ["beijing"],
+        "candidate_modes": ["baseline", "pro"],
+        "da_family": "none",
+        "paper_routes": [
+          {"datasets": ["beijing"], "modes": ["baseline", "pro"], "metric_name": "Acci", "higher_is_better": true, "source": "trajagent_table1"}
+        ]
+      },
+      "metric": {"name": "Acci", "higher_is_better": true, "legacy_key": null},
+      "parameter_source": "UniEnv/model_lib/llm_methods/limp.py",
+      "parameters": {
+        "temperature": {"type": "float", "ge": 0.0, "le": 1.0, "default": 0.0, "description": "LLM 响应采样温度。"},
+        "top_p": {"type": "float", "ge": 0.0, "le": 1.0, "default": 1.0, "description": "核采样概率阈值。"},
+        "max_tokens": {"type": "int", "ge": 100, "le": 3000, "default": 3000, "description": "单次 LLM 响应的最大 Token 数。"}
+      }
+    },
+    "ActSTD": {
+      "task_category": "Trajectory_Generation",
+      "task": "Trajectory_Generation",
+      "data_type": "checkin",
+      "card": "references/models/ActSTD.md",
+      "harness": null,
+      "reference": {
+        "candidate_datasets": ["foursquare"],
+        "candidate_modes": ["baseline", "da", "po", "joint"],
+        "da_family": "checkin_operators",
+        "paper_routes": [
+          {"datasets": ["foursquare"], "modes": ["baseline"], "metric_name": "JSD", "higher_is_better": false, "source": "actstd_table1"}
+        ]
+      },
+      "metric": {"name": "JSD", "higher_is_better": false, "legacy_key": null},
+      "parameter_source": "https://github.com/tsinghua-fib-lab/Activity-Trajectory-Generation/blob/main/src/app.py#L59-L135",
+      "parameters": {
+        "hidden_size": {"type": "int", "ge": 32, "le": 512, "default": 32, "description": "上游 hidden_size，ODE 各层宽度由 hdims 单独配置。"},
+        "embedding_size": {"type": "int", "ge": 32, "le": 512, "default": 256, "parameter_source": "param_optimize/utils/params.py", "description": "旧调参提示中的嵌入维度候选，上游无同名统一开关。"},
+        "batch_size": {"type": "int", "ge": 8, "le": 256, "default": 32, "source_arg": "pretrain_batch", "description": "预训练批次大小。"},
+        "learning_rate": {"type": "float", "gt": 0, "le": 0.05, "default": 0.001, "source_arg": "lr", "description": "预训练基础学习率，GAIL 各优化器单独配置。"}
+      }
+    },
+    "DSTPP": {
+      "task_category": "Trajectory_Generation",
+      "task": "Trajectory_Generation",
+      "data_type": "time_series",
+      "card": "references/models/DSTPP.md",
+      "harness": {"backend": "generation", "backend_task": "Trajectory_Generation", "datasets": ["earthquake"], "modes": ["baseline", "po"], "metric_name": "MAE", "higher_is_better": false, "da_operators": [], "default_proposals": [{"d_inner": 128}, {"n_layers": 2}]},
+      "reference": {
+        "candidate_datasets": ["earthquake"],
+        "candidate_modes": ["baseline", "po"],
+        "da_family": "none",
+        "paper_routes": [
+          {"datasets": ["earthquake"], "modes": ["baseline", "po"], "metric_name": "MAE", "higher_is_better": false, "source": "trajagent_table1"}
+        ]
+      },
+      "metric": {"name": "MAE", "higher_is_better": false, "legacy_key": "MAE"},
+      "parameter_source": "UniEnv/etc/model_config/DSTPP.json",
+      "parameters": {
+        "batch_size": {"type": "int", "choices": [32, 64, 128, 256], "default": 64, "description": "每步训练批次大小。"},
+        "d_inner": {"type": "int", "choices": [32, 64, 128, 256], "default": 64, "description": "Transformer 前馈内部层维度，控制时空扩散表达能力。"},
+        "n_layers": {"type": "int", "choices": [2, 3, 4, 5], "default": 4, "description": "Transformer 编解码块层数，增加可捕捉长程时空依赖但易过拟合。"}
+      }
+    },
+    "CACSR": {
+      "task_category": "Trajectory_Representation",
+      "task": "Trajectory_Representation",
+      "data_type": "checkin",
+      "card": "references/models/CACSR.md",
+      "harness": null,
+      "reference": {
+        "candidate_datasets": ["foursquare", "gowalla"],
+        "candidate_modes": ["baseline", "da", "po", "joint"],
+        "da_family": "checkin_operators",
+        "paper_routes": [
+          {"datasets": ["foursquare"], "modes": ["baseline", "da", "po", "joint"], "metric_name": "Acc@5", "higher_is_better": true, "source": "trajagent_table1"}
+        ]
+      },
+      "metric": {"name": "Acc@5", "higher_is_better": true, "legacy_key": "Acc@5"},
+      "parameter_source": "UniEnv/etc/model_config/CACSR.json",
+      "parameters": {
+        "loc_emb_size": {"type": "int", "ge": 32, "le": 512, "default": 256, "description": "位置特征嵌入维度。"},
+        "tim_emb_size": {"type": "int", "ge": 32, "le": 512, "default": 256, "description": "时间特征嵌入维度。"},
+        "user_emb_size": {"type": "int", "ge": 32, "le": 512, "default": 256, "description": "用户特征嵌入维度。"},
+        "num_layers": {"type": "int", "ge": 1, "le": 6, "default": 3, "description": "Bi-LSTM 编码器层数。"},
+        "hidden_size": {"type": "int", "ge": 32, "le": 512, "default": 256, "description": "对比学习序列编码器隐层维度。"}
+      }
+    },
+    "TrajCL": {
+      "task_category": "Trajectory_Retrieval",
+      "task": "Trajectory_Retrieval",
+      "data_type": "gps",
+      "card": "references/models/TrajCL.md",
+      "harness": null,
+      "reference": {
+        "candidate_datasets": ["porto", "chengdu"],
+        "candidate_modes": ["baseline", "po"],
+        "da_family": "model_internal_contrastive",
+        "paper_routes": [
+          {"datasets": ["porto", "chengdu"], "modes": ["baseline"], "metric_name": "Mean rank", "higher_is_better": false, "source": "trajcl_section5"}
+        ]
+      },
+      "metric": {"name": "Hit@5", "higher_is_better": true, "legacy_key": "Hit@5"},
+      "parameter_source": "UniEnv/etc/model_config/TrajCL.json",
+      "parameters": {
+        "trans_attention_head": {"type": "int", "choices": [2, 4], "default": 2, "description": "双特征 Transformer 注意力头数。"},
+        "trans_attention_dropout": {"type": "float", "choices": [0.05, 0.1, 0.15], "default": 0.1, "description": "Transformer 注意力 Dropout 率。"},
+        "trans_attention_layer": {"type": "int", "choices": [1, 2, 3, 4], "default": 2, "description": "Transformer 编码器层数。"},
+        "embedding_dim": {"type": "int", "choices": [32, 64, 128, 256], "default": 128, "description": "结构与空间特征联合嵌入维度，决定检索向量表征容量。"}
+      },
+      "divisibility": [
+        {"dividend": "embedding_dim", "divisor": "trans_attention_head"}
+      ]
+    }
+  }
+}

@@ -1,0 +1,11 @@
+pydantic>=2,<3
+pytest>=8,<10
+einops
+tqdm
+numpy==1.26.4
+pandas==2.2.3
+scipy==1.15.3
+scikit-learn==1.6.1
+geopy
+transformers==4.57.3
+openai>=1.60

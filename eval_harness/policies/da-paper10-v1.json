@@ -1,0 +1,15 @@
+{
+  "policy_version": "da-paper10-v1",
+  "allowed_da_operators": [
+    "Ti-crop",
+    "Ti-insert_unvisited",
+    "Ti-insert_memorybased",
+    "Ti-insert_random",
+    "Ti-replace_unvisited",
+    "Ti-replace_memorybased",
+    "Ti-replace_random",
+    "Ti-mask",
+    "Ti-reorder",
+    "subset-split"
+  ]
+}

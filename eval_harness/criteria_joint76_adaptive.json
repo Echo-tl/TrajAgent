@@ -1,0 +1,13 @@
+{
+  "min_mean_validation_gain": 0,
+  "min_positive_case_fraction": 0.5,
+  "max_case_validation_regression": 0.02,
+  "max_mean_extra_tokens": 1500,
+  "max_mean_extra_seconds": 180.0,
+  "max_baseline_validation_diff": 0.005,
+  "gate_mode": "noise_aware",
+  "calibration_seeds": 5,
+  "additional_seeds": 2,
+  "min_training_saving": 0.20,
+  "noise_quantile": 0.9
+}

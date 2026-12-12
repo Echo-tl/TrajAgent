@@ -1,0 +1,321 @@
+[
+  {
+    "run_id": "0ac7fb06f12d4a0eacef588360b01421",
+    "task": {
+      "task": "Trajectory_Generation",
+      "dataset": "earthquake",
+      "city": "Unknown",
+      "model": "DSTPP",
+      "mode": "po",
+      "metric_name": "MAE",
+      "higher_is_better": false,
+      "request": ""
+    },
+    "data": {
+      "dataset": "earthquake",
+      "split": "original train/val/test",
+      "sample_sequences": 2
+    },
+    "metric": "MAE",
+    "selected_by": "validation",
+    "baseline_exp_id": "exp-001",
+    "baseline_validation": 1.1405079364776611,
+    "best_exp_id": "exp-002",
+    "best_validation": 0.9782941341400146,
+    "test": {
+      "MAE": 1.0938563346862793,
+      "RMSE": 1.3786121606826782,
+      "spatial_distance": 14.090145111083984
+    },
+    "validation_delta": -0.16221380233764648,
+    "experiment_counts": {
+      "success": 2,
+      "invalid_params": 0,
+      "train_failed": 0,
+      "timeout": 0
+    },
+    "effective_mode": "po",
+    "da_enabled": false,
+    "best_weights": "artifacts/experiments/exp-002/weights.pt",
+    "trials": [
+      {
+        "model": {
+          "batch_size": 64,
+          "d_inner": 64,
+          "n_layers": 4,
+          "epochs": 1
+        },
+        "split_info": {
+          "train": 2,
+          "validation": 2,
+          "test": 2,
+          "normalization": {
+            "low": [
+              0.00033090278157033026,
+              122.1240005493164,
+              22.047000885009766
+            ],
+            "span": [
+              2.5977487564086914,
+              27.616004943847656,
+              23.91299819946289
+            ]
+          }
+        },
+        "validation": {
+          "MAE": 1.1405079364776611,
+          "RMSE": 1.4594151973724365,
+          "spatial_distance": 15.034839630126953
+        },
+        "test": {
+          "MAE": 1.1927754878997803,
+          "RMSE": 1.4728145599365234,
+          "spatial_distance": 14.04279899597168
+        }
+      },
+      {
+        "model": {
+          "batch_size": 64,
+          "d_inner": 128,
+          "n_layers": 4,
+          "epochs": 1
+        },
+        "split_info": {
+          "train": 2,
+          "validation": 2,
+          "test": 2,
+          "normalization": {
+            "low": [
+              0.00033090278157033026,
+              122.1240005493164,
+              22.047000885009766
+            ],
+            "span": [
+              2.5977487564086914,
+              27.616004943847656,
+              23.91299819946289
+            ]
+          }
+        },
+        "validation": {
+          "MAE": 0.9782941341400146,
+          "RMSE": 1.304560899734497,
+          "spatial_distance": 14.932461738586426
+        },
+        "test": {
+          "MAE": 1.0938563346862793,
+          "RMSE": 1.3786121606826782,
+          "spatial_distance": 14.090145111083984
+        }
+      }
+    ]
+  },
+  {
+    "run_id": "0457517b8eab4137871cb42f2dff3d5c",
+    "task": {
+      "task": "Trajectory_Recovery",
+      "dataset": "porto",
+      "city": "Porto",
+      "model": "TrajBERT",
+      "mode": "po",
+      "metric_name": "MAE",
+      "higher_is_better": false,
+      "request": ""
+    },
+    "data": {
+      "dataset": "porto",
+      "split": "train archive: seeded 90/10 train/validation; original test",
+      "sample_sequences": 8
+    },
+    "metric": "MAE",
+    "selected_by": "validation",
+    "baseline_exp_id": "exp-001",
+    "baseline_validation": 0.020147530362010002,
+    "best_exp_id": "exp-001",
+    "best_validation": 0.020147530362010002,
+    "test": {
+      "MAE": 0.02090209722518921,
+      "RMSE": 0.027948707342147827
+    },
+    "validation_delta": 0.0,
+    "experiment_counts": {
+      "success": 2,
+      "invalid_params": 0,
+      "train_failed": 0,
+      "timeout": 0
+    },
+    "effective_mode": "po",
+    "da_enabled": false,
+    "best_weights": "artifacts/experiments/exp-001/weights.pt",
+    "trials": [
+      {
+        "model": {
+          "hidden_size": 128,
+          "num_attention_heads": 4,
+          "num_hidden_layers": 2,
+          "epochs": 1
+        },
+        "split_info": {
+          "train": 8,
+          "validation": 8,
+          "test": 8,
+          "normalization": {
+            "center": [
+              -8.613880157470703,
+              41.16169357299805
+            ],
+            "scale": [
+              0.02102605253458023,
+              0.018770234659314156
+            ],
+            "split_seed": 42
+          }
+        },
+        "validation": {
+          "MAE": 0.020147530362010002,
+          "RMSE": 0.027088260278105736
+        },
+        "test": {
+          "MAE": 0.02090209722518921,
+          "RMSE": 0.027948707342147827
+        }
+      },
+      {
+        "model": {
+          "hidden_size": 64,
+          "num_attention_heads": 4,
+          "num_hidden_layers": 2,
+          "epochs": 1
+        },
+        "split_info": {
+          "train": 8,
+          "validation": 8,
+          "test": 8,
+          "normalization": {
+            "center": [
+              -8.613880157470703,
+              41.16169357299805
+            ],
+            "scale": [
+              0.02102605253458023,
+              0.018770234659314156
+            ],
+            "split_seed": 42
+          }
+        },
+        "validation": {
+          "MAE": 0.02450612001121044,
+          "RMSE": 0.028849264606833458
+        },
+        "test": {
+          "MAE": 0.02169151045382023,
+          "RMSE": 0.027073893696069717
+        }
+      }
+    ]
+  },
+  {
+    "run_id": "49d945722c76485d8f6119e4d70c1ccd",
+    "task": {
+      "task": "Trajectory_Recovery",
+      "dataset": "chengdu",
+      "city": "Chengdu",
+      "model": "TrajBERT",
+      "mode": "po",
+      "metric_name": "MAE",
+      "higher_is_better": false,
+      "request": ""
+    },
+    "data": {
+      "dataset": "chengdu",
+      "split": "train archive: seeded 90/10 train/validation; original test",
+      "sample_sequences": 8
+    },
+    "metric": "MAE",
+    "selected_by": "validation",
+    "baseline_exp_id": "exp-001",
+    "baseline_validation": 0.011391670443117619,
+    "best_exp_id": "exp-001",
+    "best_validation": 0.011391670443117619,
+    "test": {
+      "MAE": 0.023170791566371918,
+      "RMSE": 0.029859578236937523
+    },
+    "validation_delta": 0.0,
+    "experiment_counts": {
+      "success": 2,
+      "invalid_params": 0,
+      "train_failed": 0,
+      "timeout": 0
+    },
+    "effective_mode": "po",
+    "da_enabled": false,
+    "best_weights": "artifacts/experiments/exp-001/weights.pt",
+    "trials": [
+      {
+        "model": {
+          "hidden_size": 128,
+          "num_attention_heads": 4,
+          "num_hidden_layers": 2,
+          "epochs": 1
+        },
+        "split_info": {
+          "train": 8,
+          "validation": 8,
+          "test": 8,
+          "normalization": {
+            "center": [
+              104.06610870361328,
+              30.668052673339844
+            ],
+            "scale": [
+              0.020090501755475998,
+              0.006837454624474049
+            ],
+            "split_seed": 42
+          }
+        },
+        "validation": {
+          "MAE": 0.011391670443117619,
+          "RMSE": 0.015251186676323414
+        },
+        "test": {
+          "MAE": 0.023170791566371918,
+          "RMSE": 0.029859578236937523
+        }
+      },
+      {
+        "model": {
+          "hidden_size": 64,
+          "num_attention_heads": 4,
+          "num_hidden_layers": 2,
+          "epochs": 1
+        },
+        "split_info": {
+          "train": 8,
+          "validation": 8,
+          "test": 8,
+          "normalization": {
+            "center": [
+              104.06610870361328,
+              30.668052673339844
+            ],
+            "scale": [
+              0.020090501755475998,
+              0.006837454624474049
+            ],
+            "split_seed": 42
+          }
+        },
+        "validation": {
+          "MAE": 0.01258779689669609,
+          "RMSE": 0.018329201266169548
+        },
+        "test": {
+          "MAE": 0.030800731852650642,
+          "RMSE": 0.03874781355261803
+        }
+      }
+    ]
+  }
+]

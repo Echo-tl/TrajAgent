@@ -1,0 +1,466 @@
+"""Run bounded PO policy evolution using the existing evaluation harness."""
+
+import argparse
+import os
+from pathlib import Path
+from uuid import uuid4
+
+from eval_harness.report import read_jsonl, save_comparison
+from eval_harness.runner import DEFAULT_SUITE, evaluate_suite
+from eval_harness.suite import Suite, digest_json
+from harness.diagnostic_context import DiagnosticReport
+from harness.policy_registry import active_policy, read_json, registry_transaction
+from harness.schemas import OptimizerPolicy
+from harness.state import write_json
+
+from .__main__ import agent_report
+from .calibration import estimate_noise, seed_block, verify_block
+from .diagnosis import identify_patterns, report_runs
+from .distill import distill
+from .proposer import PROPOSER_MAX_TOKENS, append_sim_entry, policy_diff, propose_with_llm, read_sim_ledger
+from .strategy import AcceptanceCriteria, check_suite_roles, count_repeated_trials, propose, select
+from .writeback import gate, merge, read_gated, write_gated
+
+
+def commit_decision(registry, patch, decision):
+    with registry_transaction(registry) as state:
+        active = OptimizerPolicy.model_validate(state["current"])
+        if active.policy_version != patch.parent_policy_version:
+            decision["acceptance_status"] = "rejected"
+            decision["reasons"] = ["The active policy changed during evaluation."]
+        accepted = decision["acceptance_status"] == "accepted"
+        current = patch.changes if accepted else active
+        decision.update(active_policy_version=current.policy_version,
+                        retained_policy_version=None if accepted else active.policy_version)
+        if accepted:
+            state["backend"] = decision.get("backend")
+            state["release"] = {
+                "policy": current.model_dump(mode="json"), "previous": active.model_dump(mode="json"),
+                "release_id": decision.get("candidate_evaluation_id"), "backend": decision.get("backend"),
+                "monitoring": decision.get("monitoring"),
+            }
+        state["current"] = current.model_dump(mode="json")
+        state["decisions"].append(decision)
+    return current
+
+
+def run_block(args, base, suite, policies, distilled, output, name):
+    path = base / f"{name}_suite.json"
+    write_json(path, suite.model_dump(mode="json"))
+    results = []
+    for policy in policies:
+        options = argparse.Namespace(
+            suite=path, backend=args.backend, mock_fault=None, version=policy.policy_version,
+            gpu_id=getattr(args, "gpu_id", None), data_root=args.data_root,
+            llm_base_url=args.llm_base_url, llm_model=None, experience_retrieval=args.experience_retrieval,
+            compare_to=None, distilled_experiences=distilled, save_weights=False,
+            comparison_kind="po_policy", output_dir=output)
+        results.append(evaluate_suite(options, policy))
+    return results
+
+
+def evaluate_round(args, registry, study_id, index, parent, patch, suites, monitoring, distilled=None):
+    round_id = uuid4().hex
+    root = registry / "rounds" / round_id
+    root.mkdir(parents=True, exist_ok=False)
+    write_json(root / "patch.json", patch.model_dump(mode="json"))
+    write_json(root / "parent_policy.json", parent.model_dump(mode="json"))
+    write_json(root / "candidate_policy.json", patch.changes.model_dump(mode="json"))
+    for role, suite in zip(("diagnosis", "selection", "final"), suites):
+        write_json(root / f"{role}_suite.json", suite.model_dump(mode="json"))
+    if monitoring:
+        write_json(root / "monitoring_suite.json", monitoring.model_dump(mode="json"))
+
+    common = dict(suite=root / "selection_suite.json", backend=args.backend, mock_fault=None,
+                  gpu_id=getattr(args, "gpu_id", None),
+                  data_root=args.data_root, llm_base_url=args.llm_base_url, llm_model=None,
+                  experience_retrieval=args.experience_retrieval, compare_to=None,
+                  distilled_experiences=distilled, save_weights=getattr(args, "save_weights", False),
+                  comparison_kind="po_policy", output_dir=root / "evaluations")
+    reference, reference_dir = evaluate_suite(argparse.Namespace(**common, version=parent.policy_version), parent)
+    candidate, candidate_dir = evaluate_suite(
+        argparse.Namespace(**common, version=patch.changes.policy_version), patch.changes)
+    criteria = patch.validation_criteria
+    if criteria.gate_mode == "noise_aware":
+        for report in (reference, candidate):
+            verify_block(suites[1], report)
+    decision = select(patch, reference, candidate)
+    case_rows = reference["cases"] + candidate["cases"]
+    if decision["acceptance_status"] == "reevaluate":
+        initial = decision
+        write_json(root / "initial_decision.json", initial)
+        block = seed_block(suites[1], criteria, "confirmation")
+        (a, ad), (b, bd) = run_block(args, root, block, (parent, patch.changes), distilled,
+                                      root / "evaluations", "confirmation")
+        case_rows += a["cases"] + b["cases"]
+        decision = select(patch, reference, candidate, confirmation=(suites[1], a, b))
+        decision.update(initial_status="reevaluate", confirmation_reports=[
+            (d / "report.json").relative_to(root).as_posix() for d in (ad, bd)])
+        decision["confirmation_complete"] = all(c["status"] == "done" for c in a["cases"] + b["cases"])
+    decision.update(round_id=round_id, study_id=study_id, round_index=index, backend=args.backend,
+                    policy_rule=patch.rule, selection_suite_sha256=patch.selection_suite_sha256,
+                    train_calls=sum(case["train_attempts"] for case in case_rows),
+                    any_case_completed=any(case["completed"] for case in case_rows),
+                    reference_report=reference_dir.relative_to(root).as_posix() + "/report.json",
+                    candidate_report=candidate_dir.relative_to(root).as_posix() + "/report.json")
+    try:
+        save_comparison(reference_dir / "report.json", candidate, root, "po_policy")
+    except ValueError as error:
+        decision["comparison_error"] = str(error)
+    decision["repeated_po_trials"] = {
+        "reference": sum(count_repeated_trials(row) for row in reference["cases"]),
+        "candidate": sum(count_repeated_trials(row) for row in candidate["cases"]),
+    }
+    if monitoring:
+        decision["monitoring"] = {
+            "suite_sha256": digest_json(monitoring.model_dump(mode="json")),
+            "max_mean_validation_drop": args.rollback_drop,
+            "max_case_validation_drop": getattr(args, "rollback_case_drop", 0.05),
+            "higher_is_better": monitoring.higher_is_better,
+            "experience_retrieval": args.experience_retrieval,
+        }
+    current = commit_decision(registry, patch, decision)
+    write_json(root / "decision.json", decision)
+    write_json(root / "retained_policy.json", current.model_dump(mode="json"))
+    return root, decision
+
+
+def prior_feedback(registry):
+    path = registry / "registry.json"
+    if not path.is_file():
+        return []
+    history = []
+    for item in read_json(path)["decisions"]:
+        if item.get("any_case_completed") is False:
+            continue
+        if "selection_suite_sha256" not in item:
+            round_id = item.get("round_id")
+            old_patch = registry / "rounds" / round_id / "patch.json" if round_id else None
+            if old_patch is None or not old_patch.is_file():
+                continue
+            item = {**item, "selection_suite_sha256": read_json(old_patch)["selection_suite_sha256"],
+                    "policy_rule": "single_change"}
+        arm = "candidate" if item["acceptance_status"] == "accepted" else "reference"
+        candidate_failures = {}
+        reference_failures = {}
+        for case in item.get("cases") or []:
+            for kind, count in (case.get("candidate_tool_failures") or {}).items():
+                candidate_failures[kind] = candidate_failures.get(kind, 0) + count
+            for kind, count in (case.get("reference_tool_failures") or {}).items():
+                reference_failures[kind] = reference_failures.get(kind, 0) + count
+        history.append({
+            **{key: item.get(key) for key in ("round_id", "patch_id", "parent_policy_version", "policy_rule",
+                                             "selection_suite_sha256", "acceptance_status", "reasons",
+                                             "reference_evaluation_id", "candidate_evaluation_id", "mean_validation_gain")},
+            "active_repeated_trials": item.get("repeated_po_trials", {}).get(arm),
+            "candidate_tool_failures": candidate_failures,
+            "reference_tool_failures": reference_failures,
+        })
+    return history
+
+
+def study_rows(round_roots):
+    """Decision rows from the policy-selection evaluations run so far in this study."""
+    reports = [path for root in round_roots for path in sorted((root / "evaluations").glob("*/report.json"))]
+    return reports, report_runs(reports, [])
+
+
+def refresh_diagnosis(initial, rows, output, index):
+    """Merge newly recurring findings after the initial ones so earlier patch choices stay reproducible."""
+    fresh = agent_report(identify_patterns(rows)) if rows else DiagnosticReport(schema_version=1, findings=[])
+    known = {finding.diagnostic_id for finding in initial.findings}
+    added = [finding for finding in fresh.findings if finding.diagnostic_id not in known]
+    merged = DiagnosticReport(schema_version=1, findings=[*initial.findings, *added])
+    path = output / f"diagnosis_round_{index}.json"
+    write_json(path, merged.model_dump(mode="json"))
+    return merged, {"status": "refreshed", "path": str(path), "decisions": len(rows),
+                    "new_finding_ids": [finding.diagnostic_id for finding in added],
+                    "total_findings": len(merged.findings)}
+
+
+def write_back(initial, rows, args, llm_model, output, index):
+    """Distill this study's selection runs, gate them, and merge with the initial gated catalog."""
+    min_gain = getattr(args, "writeback_min_gain", None)
+    if min_gain is not None and min_gain < 0:
+        min_gain = None
+    config = {"llm_model": llm_model, "min_partitions": args.writeback_min_partitions,
+              "allowed_quality": list(args.writeback_quality), "min_mean_abs_gain": min_gain}
+    accepted, rejected = gate(distill(rows), llm_model=llm_model, min_partitions=args.writeback_min_partitions,
+                              allowed_quality=tuple(args.writeback_quality), min_mean_abs_gain=min_gain)
+    entries = merge(initial, accepted)
+    path = output / f"online_experiences_round_{index}.json"
+    write_gated(path, entries, rejected, config, [f"study round 1-{index}"])
+    return path, {"status": "written", "path": str(path), "admitted": len(accepted),
+                  "rejected": len(rejected), "catalog_size": len(entries)}
+
+
+def screen_round_candidates(parent, candidates, records):
+    """Rank validated patches using diagnosis evidence before allocating any training."""
+    if not candidates:
+        return None
+    by_id = {record["patch_id"]: record for record in records if "patch_id" in record}
+    for patch in candidates:
+        finding = patch.diagnostic
+        by_id[patch.patch_id]["priority"] = [
+            finding.supporting_partitions if finding and finding.evidence else 0,
+            (patch.feedback or {}).get("cited_diagnostic_id") is not None,
+            -finding.counterexample_count if finding else 0,
+            -len(policy_diff(parent, patch.changes)),
+        ]
+    ranked = sorted(candidates, key=lambda patch: by_id[patch.patch_id]["priority"], reverse=True)
+    for rank, patch in enumerate(ranked, 1):
+        by_id[patch.patch_id].update(
+            rank=rank, status="selected" if rank == 1 else "screened_out",
+            reason=None if rank == 1 else "Ranked below the sole training slot by diagnostic support, "
+            "explicit evidence citation, counterexamples, edit size, and proposal order.",
+        )
+    return ranked[0]
+
+
+def cycle(args):
+    suites = [Suite.model_validate_json(path.read_text(encoding="utf-8"))
+              for path in (args.diagnosis_suite, args.selection_suite, args.final_suite)]
+    monitor = Suite.model_validate_json(args.monitoring_suite.read_text(encoding="utf-8")) if args.monitoring_suite else None
+    check_suite_roles(*suites, monitor)
+    selection = suites[1]
+    report = DiagnosticReport.model_validate_json(args.diagnosis_report.read_text(encoding="utf-8"))
+    criteria = AcceptanceCriteria.model_validate_json(args.criteria.read_text(encoding="utf-8")) if (
+        args.criteria) else AcceptanceCriteria()
+    stage_count = 2 if selection.mode == "joint" else 1
+    per_round = 2 * len(selection.cases) * (1 + stage_count * selection.budget.stage_turns)
+    adaptive = criteria.gate_mode == "noise_aware"
+    calibration_budget = 0
+    if adaptive:
+        train_limit = 1 + stage_count * selection.budget.stage_turns
+        calibration = seed_block(selection, criteria, "calibration")
+        confirmation = seed_block(selection, criteria, "confirmation")
+        calibration_budget = 2 * len(calibration.cases) * train_limit
+        per_round += 2 * len(confirmation.cases) * train_limit
+    limit = args.max_train_calls if args.max_train_calls is not None else calibration_budget + args.rounds * per_round
+    registry = args.output_dir.resolve() / args.backend
+    study_id = uuid4().hex
+    output = registry / "studies" / study_id
+    output.mkdir(parents=True, exist_ok=False)
+    use_feedback = getattr(args, "feedback", True)
+    refresh = getattr(args, "refresh_diagnosis", True)
+    auto_writeback = getattr(args, "auto_writeback", False)
+    distilled = getattr(args, "distilled_experiences", None)
+    proposer_arg = getattr(args, "proposer", "auto")
+    proposer_mode = ("llm" if args.backend == "real" else "rule") if proposer_arg == "auto" else proposer_arg
+    candidate_count = getattr(args, "candidates_per_round", None)
+    if candidate_count is None:
+        candidate_count = 5 if args.backend == "real" and proposer_mode == "llm" else 1
+    if candidate_count > 1 and proposer_mode != "llm":
+        raise ValueError("Multiple candidates per round require the LLM proposer.")
+    proposer_model = getattr(args, "proposer_model", None) or selection.llm_model
+    proposer_base_url = getattr(args, "proposer_base_url", None) or args.llm_base_url
+    if (distilled is not None or auto_writeback) and not args.experience_retrieval:
+        raise ValueError("Experience write-back requires --experience-retrieval.")
+    initial_report = report
+    initial_experiences = read_gated(distilled) if distilled is not None else []
+    sibling_traces = args.diagnosis_report.with_name("trajectories.jsonl")
+    initial_trace_rows = [
+        row for row in (read_jsonl(sibling_traces) if sibling_traces.is_file() else [])
+        if row.get("suite_purpose") not in ("final_test", "post_release")
+    ]
+    latest_trace_rows = list(initial_trace_rows)
+    round_roots = []
+    summary = {"study_id": study_id, "backend": args.backend, "max_rounds": args.rounds,
+               "proposer_mode": proposer_mode, "proposer_model": proposer_model if proposer_mode == "llm" else None,
+               "proposer_max_tokens": PROPOSER_MAX_TOKENS if proposer_mode == "llm" else None,
+               "use_feedback": use_feedback, "refresh_diagnosis": refresh, "auto_writeback": auto_writeback,
+               "initial_distilled_experiences": str(distilled) if distilled is not None else None,
+               "max_train_calls": limit, "reserved_train_calls_per_round": per_round,
+               "max_consecutive_rejections": args.max_consecutive_rejections, "remaining_train_calls": limit,
+               "stop_reason": "interrupted", "rounds": [], "candidate_audits": [],
+               "candidates_per_round": candidate_count, "max_evaluated_candidates_per_round": 1}
+    rejections = 0
+    write_json(output / "study.json", summary)
+    if adaptive and limit >= calibration_budget + per_round:
+        initial = active_policy(registry)
+        (a, ad), (b, bd) = run_block(args, output, calibration, (initial, initial), distilled,
+                                      output / "calibration", "calibration")
+        measured = estimate_noise(calibration, criteria, initial, a, b)
+        measured["reports"] = [str(d / "report.json") for d in (ad, bd)]
+        criteria = criteria.model_copy(update={"noise_threshold": measured["noise_threshold"],
+                                               "train_limit": train_limit})
+        summary["calibration"] = measured
+        summary["remaining_train_calls"] -= measured["train_calls"]
+        write_json(output / "calibration.json", measured)
+        write_json(output / "study.json", summary)
+    for index in range(1, args.rounds + 1):
+        if summary["remaining_train_calls"] < per_round or (adaptive and "calibration" not in summary):
+            summary["stop_reason"] = "train_budget"
+            break
+        parent = active_policy(registry)
+        history = prior_feedback(registry) if use_feedback else ()
+        audit_path = output / f"round-{index:02d}-candidates.json"
+        audit = {"round_index": index, "parent_policy_version": parent.policy_version,
+                 "requested_candidates": candidate_count, "candidates": []}
+        summary["candidate_audits"].append(audit_path.name)
+        write_json(output / "study.json", summary)
+        candidates = []
+        if proposer_mode == "llm":
+            sim_ledger = read_sim_ledger(registry) if use_feedback else ()
+            for slot in range(1, candidate_count + 1):
+                record = {"slot": slot, "status": "proposing", "attempts": []}
+                audit["candidates"].append(record)
+                try:
+                    proposal = propose_with_llm(
+                        report, selection, parent, criteria, history,
+                        sim_ledger=sim_ledger, trace_rows=latest_trace_rows,
+                        proposer_model=proposer_model, proposer_base_url=proposer_base_url,
+                        round_candidates=candidates, audit=record["attempts"],
+                    )
+                finally:
+                    write_json(audit_path, audit)
+                if proposal is None:
+                    record.update(status="screened_out", reason="Pre-flight validation exhausted proposal retries.")
+                    continue
+                record.update(patch_id=proposal.patch_id, patch=proposal.model_dump(mode="json"))
+                candidates.append(proposal)
+        else:
+            proposal = propose(report, selection, parent, criteria, history, avoid_noop=args.release_candidate)
+            if proposal is not None:
+                candidates.append(proposal)
+                audit["candidates"].append({"slot": 1, "patch_id": proposal.patch_id,
+                                            "patch": proposal.model_dump(mode="json")})
+        if candidate_count > 1 and len(candidates) < candidate_count:
+            for item in audit["candidates"]:
+                if "patch_id" in item:
+                    item.update(status="screened_out", reason="Incomplete candidate pool after bounded retries.")
+            audit.update(valid_candidates=len(candidates), selected_patch_id=None)
+            write_json(audit_path, audit)
+            summary["stop_reason"] = "insufficient_distinct_candidates"
+            break
+        patch = screen_round_candidates(parent, candidates, audit["candidates"])
+        audit.update(valid_candidates=len(candidates), selected_patch_id=patch.patch_id if patch else None)
+        write_json(audit_path, audit)
+        if patch is None:
+            summary["stop_reason"] = "no_new_candidate"
+            break
+        root, decision = evaluate_round(args, registry, study_id, index, parent, patch, suites, monitor, distilled)
+        audit["evaluation"] = {
+            "patch_id": patch.patch_id, "acceptance_status": decision["acceptance_status"],
+            "reasons": decision["reasons"], "train_calls": decision["train_calls"],
+            "decision_path": str(root / "decision.json"),
+        }
+        write_json(audit_path, audit)
+        append_sim_entry(registry, patch, decision, selection)
+        round_roots.append(root)
+        print(f"Round {index} {decision['acceptance_status']}: {root / 'decision.json'}", flush=True)
+        summary["remaining_train_calls"] -= decision["train_calls"]
+        entry = {**decision, "decision_path": str(root / "decision.json"),
+                 "remaining_train_calls": summary["remaining_train_calls"],
+                 "distilled_experiences": str(distilled) if distilled is not None else None}
+        if refresh or auto_writeback or proposer_mode == "llm":
+            try:
+                _, rows = study_rows(round_roots)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                rows, failure = None, {"status": "failed", "error": str(error)[:500]}
+            if rows is not None:
+                latest_trace_rows = [*rows, *initial_trace_rows]
+            if refresh:
+                if rows is None:
+                    entry["diagnosis_refresh"] = failure
+                else:
+                    report, entry["diagnosis_refresh"] = refresh_diagnosis(initial_report, rows, output, index)
+            if auto_writeback:
+                if rows is None:
+                    entry["experience_writeback"] = failure
+                else:
+                    distilled, entry["experience_writeback"] = write_back(
+                        initial_experiences, rows, args, selection.llm_model, output, index)
+        if adaptive and "reference_score" in decision:
+            retained = decision["candidate_score"] if decision["acceptance_status"] == "accepted" else decision["reference_score"]
+            best = max(retained, decision["reference_score"], summary.get("best_retained_score", retained))
+            summary["best_retained_score"] = best
+            criteria = criteria.model_copy(update={"best_retained_score": best})
+        summary["rounds"].append(entry)
+        write_json(output / "study.json", summary)
+        if not decision["any_case_completed"]:
+            summary["stop_reason"] = "evaluation_failed"
+            break
+        rejections = rejections + 1 if decision["acceptance_status"] == "rejected" else 0
+        if rejections >= args.max_consecutive_rejections:
+            summary["stop_reason"] = "consecutive_rejections"
+            break
+    else:
+        summary["stop_reason"] = "round_limit"
+    current = active_policy(registry)
+    summary["active_policy_version"] = current.policy_version
+    write_json(output / "study.json", summary)
+    write_json(output / "retained_policy.json", current.model_dump(mode="json"))
+    return output, summary
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--diagnosis-report", type=Path, required=True)
+    parser.add_argument("--diagnosis-suite", type=Path, default=DEFAULT_SUITE)
+    parser.add_argument("--selection-suite", type=Path,
+                        default=DEFAULT_SUITE.with_name("foursquare_nyc_po_policy_selection.json"))
+    parser.add_argument("--final-suite", type=Path,
+                        default=DEFAULT_SUITE.with_name("foursquare_nyc_po_final_test.json"))
+    parser.add_argument("--criteria", type=Path, help="Optional preregistered acceptance criteria JSON.")
+    parser.add_argument("--monitoring-suite", type=Path)
+    parser.add_argument("--rollback-drop", type=float, default=0.02)
+    parser.add_argument("--rollback-case-drop", type=float, default=0.05,
+                        help="Maximum allowed single-case validation drop in post-release monitoring before rollback.")
+    parser.add_argument("--release-candidate", action="store_true",
+                        help="Evaluate single-change proposals with explicit no-op avoidance guidance.")
+    parser.add_argument("--backend", choices=("real", "mock"), default="mock")
+    parser.add_argument("--proposer", choices=("auto", "rule", "llm"), default="auto",
+                        help="auto uses llm for real backend and deterministic rule proposer for mock backend.")
+    parser.add_argument("--proposer-model", help="Optional LLM model override for the outer-loop Proposer.")
+    parser.add_argument("--proposer-base-url", help="Optional OpenAI-compatible base URL for the outer-loop Proposer.")
+    parser.add_argument("--gpu-id", type=int, default=None, help="Optional CUDA GPU index (e.g., 0); omit for CPU.")
+    parser.add_argument("--data-root", type=Path, default=os.environ.get("AUGMOVE_DATA_ROOT"))
+    parser.add_argument("--llm-base-url")
+    parser.add_argument("--experience-retrieval", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--feedback", action=argparse.BooleanOptionalAction, default=True,
+                        help="Pass prior round decisions from the registry to the proposer (disable for ablation).")
+    parser.add_argument("--refresh-diagnosis", action=argparse.BooleanOptionalAction, default=True,
+                        help="Re-diagnose this study's selection runs after each round and use the merged report next.")
+    parser.add_argument("--distilled-experiences", type=Path,
+                        help="Initial gated experience catalog from traj_rsi.writeback (requires retrieval).")
+    parser.add_argument("--auto-writeback", action="store_true",
+                        help="After each round, distill and gate this study's runs into the next round's catalog.")
+    parser.add_argument("--writeback-min-partitions", type=int, default=2)
+    parser.add_argument("--writeback-min-gain", type=float, default=0.01,
+                        help="Admit unverified rules whose own evidence shows a consistent mean validation change "
+                             "of at least this size. Retrieval quality labels need a separate A/B run, so fresh "
+                             "rules are unverified; pass a negative value to disable.")
+    parser.add_argument("--writeback-quality", nargs="+", default=["helpful"],
+                        choices=("helpful", "neutral", "harmful", "unverified"))
+    parser.add_argument("--rounds", type=int, choices=range(1, 21), default=1)
+    parser.add_argument("--candidates-per-round", type=int, choices=(1, 5),
+                        help="Proposal slots per round (default: 5 for real LLM runs, otherwise 1). "
+                        "One eligible patch receives the training slot.")
+    parser.add_argument("--max-train-calls", type=int)
+    parser.add_argument("--max-consecutive-rejections", type=int, default=2)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    try:
+        args = parser.parse_args(argv)
+        if args.max_consecutive_rejections < 1 or (args.max_train_calls is not None and args.max_train_calls < 1):
+            raise ValueError("Training and rejection budgets must be positive.")
+        if not 0 < args.rollback_drop <= 1 or not 0 < args.rollback_case_drop <= 1:
+            raise ValueError("Rollback drop thresholds must be in (0, 1].")
+        if args.writeback_min_partitions < 1:
+            raise ValueError("--writeback-min-partitions must be positive.")
+        return args
+    except ValueError as error:
+        parser.error(str(error))
+
+
+def main(argv=None):
+    try:
+        root, summary = cycle(parse_args(argv))
+    except (OSError, ValueError, RuntimeError, ImportError) as error:
+        raise SystemExit(f"Strategy evolution failed: {error}") from error
+    print(f"{summary['stop_reason']}: {root / 'study.json'}")
+    return 1 if summary["stop_reason"] == "evaluation_failed" else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

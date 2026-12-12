@@ -1,0 +1,6 @@
+{
+  "policy_version": "joint76-fixed-patch-v1",
+  "parent_policy_version": "po-unrestricted-v1",
+  "max_effective_changes": 1,
+  "avoid_noop_po": true
+}

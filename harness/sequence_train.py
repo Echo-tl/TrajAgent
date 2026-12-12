@@ -1,0 +1,165 @@
+"""Process-isolated training on trusted, local AugMove archives."""
+import json
+import pickle
+import random
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.nn.utils.rnn import pad_sequence
+from torch.utils.data import DataLoader, TensorDataset
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "UniEnv/model_lib"))
+
+
+def load_gps(path, ids):
+    with np.load(path, allow_pickle=False) as data:
+        x, visible, missing, target = (torch.from_numpy(data[k][ids]) for k in
+                                      ("traj", "attn_mask", "miss_mask", "miss_label"))
+    if (x.ndim != 3 or x.shape[1] != 2 or x.shape[2] > 200 or x.shape != target.shape
+            or missing.shape != visible.shape or visible.shape != x[:, 0].shape
+            or not visible.bool().any(1).all() or not missing.bool().any(1).all()):
+        raise ValueError("Invalid TrajBERT trajectory or mask dimensions.")
+    missing = missing.bool()
+    visible = visible.bool() & ~missing
+    if not len(x) or not visible.any(1).all() or not torch.isfinite(x).all() or not torch.isfinite(target).all():
+        raise ValueError("Empty, nonfinite or fully masked GPS records.")
+    return TensorDataset(x.float(), visible, missing, target.float())
+
+
+def recovery(files, cfg, limit, device):
+    from TrajBERT.TrajBERT_model import TrajBERT
+    with np.load(files["train"], allow_pickle=False) as archive:
+        n = len(archive["traj"])
+    # Independent of the optimizer seed so PO and repeated runs share the same holdout.
+    order = np.random.default_rng(42).permutation(n)
+    cut = max(1, n // 10)
+    train = load_gps(files["train"], order[cut:][:limit])
+    val = load_gps(files["train"], order[:cut][:limit])
+    observed = train.tensors[0].transpose(1, 2)[train.tensors[1]]
+    center = observed.mean(0)
+    scale = observed.std(0, unbiased=False).clamp_min(1e-6)
+    model = TrajBERT(cfg).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-4, weight_decay=1e-5)
+
+    def run(data, training):
+        errors = []
+        model.train(training)
+        for x, visible, missing, target in DataLoader(data, batch_size=256, shuffle=training):
+            inputs = ((x.transpose(1, 2) - center) / scale).masked_fill(~visible.unsqueeze(-1), 0)
+            mask = visible.long().to(device)
+            output = model(inputs.transpose(1, 2).to(device), torch.zeros_like(mask), mask)
+            pred = output.transpose(1, 2)[missing.to(device)]
+            labels = target.transpose(1, 2)[missing]
+            if training:
+                loss = torch.nn.functional.mse_loss(pred, ((labels - center) / scale).to(device))
+                step(optimizer, loss)
+            else:
+                errors.append(pred.cpu() * scale + center - labels)
+        if not training:
+            error = torch.cat(errors)
+            return {"MAE": error.abs().mean().item(), "RMSE": error.square().mean().sqrt().item()}
+
+    info = dict(center=center.tolist(), scale=scale.tolist(), split_seed=42)
+    return model, train, val, lambda: load_gps(files["test"], slice(limit)), run, info
+
+
+class EventReader(pickle.Unpickler):
+    # The supplied Earthquake archives contain only nested lists and numbers.
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError("Earthquake input must be plain numeric sequences.")
+
+
+def events(path, limit):
+    with open(path, "rb") as stream:
+        rows = EventReader(stream).load()[:limit]
+    if not rows:
+        raise ValueError("Empty Earthquake split.")
+    result = []
+    for row in rows:
+        a = np.asarray(row, dtype=np.float64)
+        if a.ndim != 2 or a.shape[1] != 3 or len(a) < 2 or not np.isfinite(a).all():
+            raise ValueError("Expected at least two finite [time, longitude, latitude] events.")
+        gaps = np.diff(a[:, 0], prepend=0)
+        if (gaps <= 0).any():
+            raise ValueError("Earthquake timestamps must increase strictly.")
+        result.append(torch.tensor(np.insert(a, 1, gaps, axis=1), dtype=torch.float32))
+    return result
+
+
+def generation(files, cfg, limit, device):
+    from DSTPP import Transformer_ST, ST_Diffusion, GaussianDiffusion_ST, Model_all
+    train, val = (events(files[k], limit) for k in ("train", "val"))
+    values = torch.cat(train)[:, 1:]
+    low = values.amin(0)
+    span = (values.amax(0) - low).clamp_min(1e-7)
+    encoder = Transformer_ST(d_model=64, d_rnn=256, d_inner=cfg["d_inner"], n_layers=cfg["n_layers"],
+                             n_head=4, d_k=16, d_v=16, dropout=0.1, device=device, loc_dim=2, CosSin=True)
+    network = ST_Diffusion(n_steps=100, dim=3, condition=True, cond_dim=64)
+    diffusion = GaussianDiffusion_ST(network, loss_type="l2", seq_length=3, timesteps=100,
+                                     sampling_timesteps=100, objective="pred_noise", beta_schedule="cosine")
+    model = Model_all(encoder, diffusion).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, betas=(.9, .99))
+
+    def run(data, training):
+        model.train(training)
+        errors = []
+        for seq in DataLoader(data, batch_size=cfg["batch_size"], shuffle=training,
+                              collate_fn=lambda rows: pad_sequence(rows, batch_first=True)):
+            values = ((seq[:, :, 1:] - low) / span).to(device)
+            encoded, mask = model.transformer(values[:, :, 1:], seq[:, :, 0].to(device))
+            valid = mask[:, 1:, 0].bool()
+            cond = encoded[:, :-1][valid].unsqueeze(1)
+            target = values[:, 1:][valid].unsqueeze(1)
+            if training:
+                step(optimizer, model.diffusion(target, cond))
+            else:
+                sample = model.diffusion.sample(batch_size=len(cond), cond=cond)
+                errors.append((sample - target)[:, 0].cpu() * span)
+        if not training:
+            error = torch.cat(errors)
+            return {"MAE": error[:, 0].abs().mean().item(),
+                    "RMSE": error[:, 0].square().mean().sqrt().item(),
+                    "spatial_distance": error[:, 1:].norm(dim=1).mean().item()}
+
+    return model, train, val, lambda: events(files["test"], limit), run, dict(low=low.tolist(), span=span.tolist())
+
+
+def step(optimizer, loss):
+    if not torch.isfinite(loss):
+        raise ValueError("Non-finite loss.")
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+
+
+def save(name, data):
+    Path(name + ".json").write_text(json.dumps(data, allow_nan=False), encoding="utf8")
+
+
+def main(manifest, device, seed, weights):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but is unavailable.")
+    cfg = json.loads(Path("model.json").read_text(encoding="utf8"))
+    data = json.loads(Path(manifest).read_text(encoding="utf8"))
+    build = {"TrajBERT": recovery, "DSTPP": generation}[data["model"]]
+    model, train, val, test_loader, run, info = build(data["files"], cfg, data["sample_sequences"], device)
+    for epoch in range(cfg["epochs"]):
+        run(train, True)
+        print("Completed epoch", epoch + 1)
+    with torch.no_grad():
+        torch.manual_seed(seed)
+        save("validation", run(val, False))
+        if weights:
+            torch.save(model.state_dict(), "weights.pt")
+        test = test_loader()
+        save("test", run(test, False))
+    save("split_info", dict(train=len(train), validation=len(val), test=len(test), normalization=info))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))

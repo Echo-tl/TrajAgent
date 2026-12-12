@@ -1,0 +1,1 @@
+{"loc_emb_size": 600, "tim_emb_size": 15, "hidden_size": 600, "dropout_p": 0.4, "learning_rate": 0.01, "max_epoch": 30, "optimizer": "adam", "window_size": 72, "max_session_len": 10}

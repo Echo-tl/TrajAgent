@@ -1,0 +1,5 @@
+{
+  "policy_version": "po-first-turn-single-change-v1",
+  "parent_policy_version": "po-unrestricted-v1",
+  "system_guidance": "On the first parameter optimization turn, prefer changing just one hyperparameter to a value different from its parent value and leave the other hyperparameters at their parent values."
+}

@@ -1,0 +1,189 @@
+from enum import Enum
+from pathlib import Path
+from typing import Any, Dict, Literal, Optional, Tuple
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class CheckedModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class Stage(str, Enum):
+    PLAN = "plan"
+    SELECT_MODEL = "select_model"
+    FORMAT = "format"
+    PREPROCESS = "preprocess"
+    BASELINE = "baseline"
+    OPTIMIZE_DA = "optimize_da"
+    OPTIMIZE_PO = "optimize_po"
+    CRITIC = "critic"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class TaskSpec(CheckedModel):
+    task: str
+    dataset: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    city: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    model: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    mode: Literal["baseline", "da", "po", "joint"]
+    metric_name: str
+    higher_is_better: bool
+    request: str = Field(default="", max_length=4000)
+
+
+class FixedPartition(CheckedModel):
+    user_ids: Tuple[int, ...] = Field(min_length=1)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+LEGACY_DA_OPERATOR_NAMES = ("Ti-crop", "Ti-delete", "Ti-reorder", "Ti-replace", "Ti-insert")
+PAPER_DA_OPERATOR_NAMES = (
+    "Ti-crop", "Ti-insert_unvisited", "Ti-insert_memorybased", "Ti-insert_random",
+    "Ti-replace_unvisited", "Ti-replace_memorybased", "Ti-replace_random",
+    "Ti-mask", "Ti-reorder", "subset-split",
+)
+LegacyDAOperatorName = Literal[LEGACY_DA_OPERATOR_NAMES]
+PolicyDAOperatorName = Literal[LEGACY_DA_OPERATOR_NAMES + PAPER_DA_OPERATOR_NAMES]
+
+
+class OptimizerPolicy(CheckedModel):
+    policy_version: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    parent_policy_version: Optional[str] = None
+    patch_id: Optional[str] = None
+    # PO guardrails
+    max_effective_changes: Optional[int] = Field(default=None, ge=1, le=5)
+    skip_repeated_po: bool = False
+    avoid_noop_po: bool = False
+    # DA guardrails & guidance
+    da_enabled: bool = Field(default=True, strict=True)
+    da_guidance: str = Field(default="", max_length=600)
+    allowed_da_operators: Optional[Tuple[PolicyDAOperatorName, ...]] = None
+    skip_repeated_da: bool = False
+    # Prompt & context assembly
+    system_guidance: str = Field(default="", max_length=1200)
+    tool_description_hint: str = Field(default="", max_length=400)
+    include_parent_config: bool = True
+    include_previous_overrides: bool = False
+    recent_trials_window: int = Field(default=3, ge=1, le=10)
+    # Orchestration & experience memory
+    po_parent_mode: Literal["fixed_baseline", "best_overall"] = "fixed_baseline"
+    experience_top_k: int = Field(default=2, ge=0, le=5)
+
+    @model_validator(mode="after")
+    def check_da_operator_set(self):
+        names = set(self.allowed_da_operators or ())
+        if names - set(LEGACY_DA_OPERATOR_NAMES) and names - set(PAPER_DA_OPERATOR_NAMES):
+            raise ValueError("Choose operators from either the five-operator or the paper ten-operator set.")
+        return self
+
+
+class RunConfig(CheckedModel):
+    python: Path
+    formatted_input: Path
+    runs_dir: Path
+    epochs: int = Field(default=1, ge=1)
+    seed: int = Field(default=0, ge=0, le=2**32 - 1)
+    gpu_id: Optional[int] = Field(default=None, ge=0)
+    timeout_seconds: int = Field(default=1800, ge=1)
+    total_seconds: int = Field(default=7200, ge=1)
+    stage_turns: int = Field(default=1, ge=1, le=20)
+    sample_sequences: Optional[int] = Field(default=None, ge=1)
+    sample_users: Optional[int] = Field(default=None, ge=1)
+    fixed_partition: Optional[FixedPartition] = None
+    threads: int = Field(default=4, ge=1)
+    experience_runs: Tuple[Path, ...] = ()
+    experience_retrieval: bool = True
+    distilled_experiences: Optional[Path] = None
+    target_validation: Optional[float] = None
+    diagnosis_report: Optional[Path] = None
+    policy: Optional[OptimizerPolicy] = None
+    save_weights: bool = False
+    evaluation_id: Optional[str] = None
+    evaluation_purpose: Optional[Literal["diagnosis", "policy_selection", "post_release", "final_test"]] = None
+
+
+class CropArgs(CheckedModel):
+    length: int = Field(default=3, strict=True, ge=3, le=100)
+    time_sort: Literal["minimum", "maximum"] = "minimum"
+
+
+class AugmentationArgs(CheckedModel):
+    operator: LegacyDAOperatorName = "Ti-crop"
+    length: int = Field(default=3, strict=True, ge=3, le=100)
+    ratio: float = Field(default=0.2, ge=0.05, le=0.5)
+    time_sort: Literal["minimum", "maximum"] = "minimum"
+
+
+class PaperAugmentationArgs(AugmentationArgs):
+    operator: Literal[PAPER_DA_OPERATOR_NAMES] = Field(
+        default="Ti-crop",
+        description="Unvisited excludes the user's training POIs. Memorybased uses training-session co-occurrence. "
+                    "Ti-mask hides input locations. subset-split adds train-only subsequences.",
+    )
+
+    # A subset split can produce multiple views of one training session.
+    subset_split_n_times: Optional[int] = Field(default=None, strict=True, ge=1, le=5)
+
+    @model_validator(mode="after")
+    def check_subset_count(self):
+        if self.operator == "subset-split":
+            if self.subset_split_n_times is None:
+                self.subset_split_n_times = 2
+        elif self.subset_split_n_times is not None:
+            raise ValueError("subset_split_n_times is only used by subset-split.")
+        return self
+
+
+def augmentation_args(policy):
+    names = da_operator_names(policy)
+    return AugmentationArgs if set(names) - set(PAPER_DA_OPERATOR_NAMES) else PaperAugmentationArgs
+
+
+def effective_mode(mode, policy):
+    if policy and not policy.da_enabled:
+        if mode == "da":
+            raise ValueError("DA-only mode conflicts with da_enabled=false.")
+        if mode == "joint":
+            return "po"
+    return mode
+
+
+def da_operator_names(policy=None):
+    if policy and not policy.da_enabled:
+        return ()
+    return (policy.allowed_da_operators if policy else None) or PAPER_DA_OPERATOR_NAMES
+
+
+class EmptyArgs(CheckedModel):
+    pass
+
+
+class ToolResult(CheckedModel):
+    ok: bool = True
+    summary: str
+    data: Dict[str, Any] = Field(default_factory=dict)
+    artifacts: Dict[str, str] = Field(default_factory=dict)
+    error_type: Optional[str] = None
+
+
+class ExperimentRecord(CheckedModel):
+    exp_id: str
+    run_id: Optional[str] = None
+    snapshot_id: Optional[str] = None
+    evaluation_id: Optional[str] = None
+    policy_version: Optional[str] = None
+    patch_id: Optional[str] = None
+    parent_policy_version: Optional[str] = None
+    step_id: Optional[str] = None
+    parent_exp_id: Optional[str] = None
+    stage: Stage
+    status: Literal["success", "invalid_params", "train_failed", "timeout"]
+    augmentation: Optional[Dict[str, Any]] = None
+    overrides: Dict[str, Any] = Field(default_factory=dict)
+    validation: Dict[str, float] = Field(default_factory=dict)
+    test: Dict[str, float] = Field(default_factory=dict)
+    artifacts: Dict[str, str] = Field(default_factory=dict)
+    error: Optional[str] = None
+    duration_seconds: float

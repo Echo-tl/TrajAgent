@@ -1,0 +1,137 @@
+"""One bounded DeepMove NYC study, with no final-test execution."""
+import argparse
+import json
+from pathlib import Path
+from uuid import uuid4
+
+from eval_harness.runner import DEFAULT_SUITE, evaluate_suite
+from eval_harness.suite import Suite, digest_json, harness_source
+from harness.llm_provider import OpenAICompatibleProvider
+from harness.policy_registry import active_policy, read_json
+from harness.profile import load_catalog
+from harness.selection import RunnableSelection, select_from_query
+from harness.state import write_json
+from .__main__ import agent_report
+from .diagnosis import identify_patterns, report_runs
+from .evolution import cycle, parse_args
+from .strategy import check_suite_roles
+from .writeback import read_gated
+
+
+def prepare_suites(args, task):
+    suites = []
+    for role in ("diagnosis", "selection", "final"):
+        raw = read_json(DEFAULT_SUITE.with_name(f"foursquare_nyc_joint76_{role}.json"))
+        if any(raw[k] != v for k, v in task.model_dump(exclude={"request"}).items()):
+            raise ValueError("This workflow requires DeepMove / foursquare / NewYork / joint.")
+        raw.update(llm_model=args.llm_model, llm_tool_mode=args.llm_tool_mode, llm_extra_body=args.llm_extra_body)
+        if args.pilot:
+            raw["suite_id"] += "-pilot"
+            raw["budget"].update(epochs=1, stage_turns=1)
+            raw["cases"] = [c for c in raw["cases"] if c["seed"] == 10]
+        suites.append(Suite.model_validate(raw))
+    if suites[0].purpose != "diagnosis":
+        raise ValueError("Missing diagnosis role.")
+    check_suite_roles(*suites)
+    return suites
+
+
+def diagnose(report, directory, suite, output):
+    if (report["suite_purpose"] != "diagnosis" or report["llm_model"] != suite.llm_model
+            or report["suite_config_sha256"] != digest_json(suite.model_dump(mode="json"))
+            or {c["case_id"] for c in report["cases"]} != {c.case_id for c in suite.cases}
+            or not all(c["status"] == "done" for c in report["cases"])):
+        raise ValueError(f"Incomplete or mismatched diagnosis. See {directory}/report.json")
+    rows = report_runs([directory / "report.json"], [])
+    partitions = {c.case_id: c.partition.sha256 for c in suite.cases}
+    if not rows or any(r["suite_purpose"] != "diagnosis" or r["partition_sha256"] != partitions[r["case_id"]]
+                       or r["evaluation_id"] != report["evaluation_id"] for r in rows):
+        raise ValueError("Diagnosis evidence does not match its suite.")
+    hints = agent_report(identify_patterns(rows))
+    path = output / "optimizer_diagnosis.json"
+    write_json(path, hints.model_dump(mode="json"))
+    with (output / "trajectories.jsonl").open("w", encoding="utf-8") as stream:
+        for row in rows:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return path
+
+
+CANDIDATES_PER_ROUND = 5
+
+
+def run_workflow(args):
+    if not args.llm_model or not args.data_root or not isinstance(args.llm_extra_body, dict):
+        raise ValueError("Supply --llm-model, --data-root and a valid LLM configuration.")
+    provider = OpenAICompatibleProvider(args.llm_model, args.llm_tool_mode, args.llm_base_url, args.llm_extra_body)
+    result = select_from_query(args.query, provider, load_catalog())
+    print(result.model_dump_json(), flush=True)
+    if not isinstance(result, RunnableSelection):
+        return 1
+    suites = prepare_suites(args, result.selection)
+    criteria = DEFAULT_SUITE.with_name(
+        "criteria_joint76.json" if args.gate == "fixed" else "criteria_joint76_adaptive.json")
+    identity = {"candidates_per_round": CANDIDATES_PER_ROUND, "suites": [s.model_dump(mode="json") for s in suites],
+                "source": harness_source(), "criteria": read_json(criteria),
+                "device": args.gpu_id, "endpoint_hash": digest_json(provider.base_url)}
+    base = args.output_dir.resolve() / digest_json(identity)
+    registry = base / "real"
+    output = base / "workflows" / uuid4().hex
+    output.mkdir(parents=True)
+    print(f"Workflow: {output}", flush=True)
+    write_json(output / "selection.json", result.model_dump(mode="json"))
+    write_json(output / "protocol.json", identity)
+    paths = []
+    for role, suite in zip(("diagnosis", "selection", "final"), suites):
+        path = output / f"{role}_suite.json"
+        write_json(path, suite.model_dump(mode="json"))
+        paths.extend([f"--{role}-suite", str(path)])
+    memory = registry / "gated.json"
+    prior = memory if memory.is_file() else None
+    parent = active_policy(registry)
+    options = argparse.Namespace(
+        suite=output / "diagnosis_suite.json", backend="real", data_root=args.data_root,
+        gpu_id=args.gpu_id, version=parent.policy_version, mock_fault=None, llm_model=args.llm_model,
+        llm_base_url=args.llm_base_url, experience_retrieval=True, distilled_experiences=prior,
+        compare_to=None, output_dir=output / "diagnosis", save_weights=args.save_weights)
+    report, directory = evaluate_suite(options, parent)
+    diagnosis = diagnose(report, directory, suites[0], output)
+    config = parse_args([*paths, "--diagnosis-report", str(diagnosis), "--backend", "real",
+                         "--output-dir", str(base), "--rounds", str(args.rounds), "--criteria", str(criteria),
+                         "--experience-retrieval", "--auto-writeback", "--candidates-per-round", str(CANDIDATES_PER_ROUND)])
+    config.data_root, config.gpu_id = args.data_root, args.gpu_id
+    config.llm_base_url, config.save_weights = args.llm_base_url, args.save_weights
+    config.distilled_experiences = prior
+    study, summary = cycle(config)
+    rounds = summary["rounds"]
+    def complete_pair(record):
+        for arm in ("reference_report", "candidate_report"):
+            report = read_json(Path(record["decision_path"]).parent / record[arm])
+            if not all(case["status"] == "done" for case in report["cases"]):
+                return False
+        return "comparison_error" not in record and record.get("confirmation_complete", True)
+
+    success = len(rounds) == args.rounds and all(
+        complete_pair(r) and r["diagnosis_refresh"]["status"] == "refreshed"
+        and r["experience_writeback"]["status"] == "written" for r in rounds)
+    if success:
+        last = Path(rounds[-1]["experience_writeback"]["path"])
+        read_gated(last)
+        write_json(memory, read_json(last))
+    weights = {}
+    if rounds:
+        last = rounds[-1]
+        arm = "candidate" if last["acceptance_status"] == "accepted" else "reference"
+        folder = (Path(last["decision_path"]).parent / last[arm + "_report"]).parent
+        for path in folder.glob("cases/*/*/summary.json"):
+            info = read_json(path)
+            if "best_weights" in info:
+                weights[path.parent.parent.name] = str(path.parent / info["best_weights"])
+    write_json(output / "workflow.json", {
+        "study": str(study / "study.json"), "initial_policy": parent.policy_version,
+        "active_policy": summary["active_policy_version"], "rounds": len(rounds),
+        "candidates_per_round": CANDIDATES_PER_ROUND, "candidate_audits": [str(study / p) for p in summary["candidate_audits"]],
+        "stop_reason": summary["stop_reason"], "completed": success,
+        "best_weights_by_case": weights, "final_test_run": False,
+    })
+    print(f"Workflow result: {output / 'workflow.json'}", flush=True)
+    return 0 if success else 1

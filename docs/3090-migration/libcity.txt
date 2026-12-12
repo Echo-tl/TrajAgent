@@ -1,0 +1,4 @@
+ray[tune]==2.49.2
+hyperopt
+setuptools<81
+pyarrow==19.0.1

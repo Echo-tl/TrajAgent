@@ -1,0 +1,166 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from tempfile import TemporaryDirectory
+
+import pytest
+
+import cli
+from eval_harness.mock_env import MockBackend
+from eval_harness.runner import evaluate_suite
+from harness.experience import ExperienceMemory
+from harness.llm_provider import ToolCall
+from harness.context import build_context
+from harness.libcity_data import training_profile
+from harness.schemas import Stage, TaskSpec, OptimizerPolicy, effective_mode
+from traj_rsi.proposer import training_evidence
+from harness.skill_manager import stage_knowledge
+from traj_rsi import workflow
+from traj_rsi.distill import distill
+
+
+def task():
+    return TaskSpec(task="Next_Location_Prediction", dataset="foursquare", city="NewYork",
+                    model="DeepMove", mode="joint", metric_name="Recall@5", higher_is_better=True)
+
+
+@pytest.mark.parametrize("purpose", ["final_test", "post_release"])
+def test_reserved_evidence_blocked_before_catalog_read(purpose):
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        (root / "state.json").write_text(json.dumps({"config": {"evaluation_purpose": purpose}}))
+        (root / "experience_memory.json").write_text("invalid")
+        with pytest.raises(ValueError, match="Reserved"):
+            ExperienceMemory().import_run(root)
+        with pytest.raises(ValueError, match="Reserved"):
+            distill([{"suite_purpose": purpose}])
+
+
+def test_phase_documents():
+    da = stage_knowledge(task(), Stage.OPTIMIZE_DA)
+    po = stage_knowledge(task(), Stage.OPTIMIZE_PO)
+    assert "subset-split" in da["references/da_operators.md"]
+    assert "hidden_size" in po["references/models/DeepMove.md"]
+    assert "references/da_operators.md" not in po
+
+
+@pytest.mark.parametrize("toggle,gate", [(False, "fixed"), (False, "noise_aware"), (True, "noise_aware")])
+def test_evolve_two_rounds(monkeypatch, toggle, gate):
+    reports = []
+    original = MockBackend.preprocess
+
+    def preprocess(self):
+        stats, paths = original(self)
+        stats["training_profile"] = {"repeat_visit_rate": .375}
+        return stats, paths
+
+    monkeypatch.setattr(MockBackend, "preprocess", preprocess)
+    requests = []
+    feedback = []
+
+    def complete(self, messages, tools, turn, timeout):
+        assert "Foursquare NewYork" in messages[0]["content"]
+        return ToolCall("submit_selection", {"status": "runnable", "selection": task().model_dump()})
+
+    def evaluate(args, policy):
+        requests.append(json.loads(args.suite.read_text())["purpose"])
+        args.backend = "mock"
+        result = evaluate_suite(args, policy)
+        reports.append(result[0])
+        return result
+
+    def propose(messages, **kwargs):
+        payload = json.loads(messages[1]["content"])
+        feedback.append(len(payload["sim_evolution_ledger"]))
+        slot = len(payload.get("other_candidates_in_this_round", []))
+        changes = [{"skip_repeated_da": True} if feedback[-1] == 0 else {"skip_repeated_po": True},
+                   {"avoid_noop_po": True}, {"include_previous_overrides": True},
+                   {"po_parent_mode": "best_overall"}, {"recent_trials_window": 1}][slot]
+        if toggle and len(feedback) == 1:
+            payload = json.loads(messages[1]["content"])
+            assert payload["da_toggle_allowed"]
+            evidence = payload["train_profiles_and_validation_gains_vs_baseline"]
+            assert len(evidence) == 2
+            assert all(e["training_profile"]["repeat_visit_rate"] == .375 and e["da"] for e in evidence)
+            changes = {"da_enabled": False}
+        return json.dumps(dict(rationale="avoid repeats", expected_effect="save training", changes=changes))
+
+    monkeypatch.setattr(cli.OpenAICompatibleProvider, "complete", complete)
+    monkeypatch.setattr(workflow, "evaluate_suite", evaluate)
+    monkeypatch.setattr("traj_rsi.evolution.evaluate_suite", evaluate)
+    monkeypatch.setattr("traj_rsi.proposer.call_proposer_llm", propose)
+    with TemporaryDirectory() as directory:
+        assert cli.main(["evolve", "--query", "joint NYC", "--llm-model", "offline", "--pilot",
+                         "--gate", gate, "--data-root", directory, "--output-dir", directory, "--rounds", "2"]) == 0
+        manifest = json.loads(next(Path(directory).rglob("workflow.json")).read_text())
+        assert manifest["completed"] and not manifest["final_test_run"]
+        study = json.loads(Path(manifest["study"]).read_text())
+        assert feedback == [0] * 5 + [1] * 5
+        assert study["candidates_per_round"] == 5 and len(manifest["candidate_audits"]) == 2
+        for path, decision in zip(manifest["candidate_audits"], study["rounds"]):
+            audit = json.loads(Path(path).read_text(encoding="utf8"))
+            assert audit["valid_candidates"] == 5
+            assert sorted(c["rank"] for c in audit["candidates"]) == [1, 2, 3, 4, 5]
+            assert [c["patch_id"] for c in audit["candidates"] if c["status"] == "selected"] == [decision["patch_id"]]
+        assert next(Path(directory).rglob("gated.json")).is_file()
+        if gate == "fixed":
+            assert "calibration" not in study and study["max_train_calls"] == 24
+            assert requests == ["diagnosis"] + ["policy_selection"] * 4
+            return
+        assert len(study["calibration"]["absolute_net_deltas"]) == 10
+        assert study["calibration"]["noise_threshold"] == 0
+        extra = sum("confirmation_reports" in r for r in study["rounds"])
+        if toggle:
+            first = study["rounds"][0]
+            assert first.get("initial_status") == "reevaluate", first["reasons"]
+            assert first["acceptance_status"] == "accepted", first["reasons"]
+            assert len(first["cases"]) == 6 and first["train_calls"] == 30
+        assert requests == ["diagnosis"] + ["policy_selection"] * (6 + 2 * extra)
+        assert study["max_train_calls"] - study["remaining_train_calls"] == (
+            study["calibration"]["train_calls"] + sum(r["train_calls"] for r in study["rounds"]))
+        reports = reports[:1] + reports[3:]
+        if toggle:
+            assert reports[1]["effective_mode"] == "joint"
+            assert reports[2]["effective_mode"] == "po" and reports[2]["da_operators"] == []
+            for case in reports[2]["cases"]:
+                assert case["status"] == "done" and case["effective_mode"] == "po"
+                assert case["da_trials"] == [] and len(case["po_trials"]) == 1
+                assert case["train_attempts"] == 2
+
+
+def test_train_only_profile_and_context():
+    config = dict(min_sessions=1, min_session_len=2, max_session_len=10, train_rate=.5,
+                  eval_rate=.25, min_session_len_test=2, max_session_len_test=10)
+    def session(a, b):
+        return [[0, 0, "2025-01-01T00:00:00Z", 0, a], [0, 0, "2025-01-01T00:01:00Z", 0, b]]
+    mapping = {str(i): {"lat": 0, "lon": i} for i in range(3)}
+    train = [session(0, 1), session(1, 2)]
+    profile = training_profile({"1": train + [session(0, 0)] * 2}, config, mapping)
+    assert profile == training_profile({"1": train + [session(99, 98)] * 2}, config, mapping)
+    assert profile["visits"] == 4 and profile["repeat_visit_rate"] == .25
+    assert profile["singleton_poi_fraction"] == pytest.approx(2 / 3)
+    assert profile["mean_gap_seconds"] == 60 and profile["median_step_km"] == pytest.approx(111.195, abs=.01)
+    policy = OptimizerPolicy(policy_version="v", da_enabled=False)
+    state = SimpleNamespace(task=task(), config=SimpleNamespace(policy=policy), records=[], ranked=lambda: [],
+                            data={"preprocess": {"training_profile": profile, "test": 999}})
+    payload = json.loads(build_context(state, "", [])[1]["content"])
+    assert payload["data_summary"] == profile and not payload["da_enabled"]
+    with pytest.raises(ValueError):
+        effective_mode("da", policy)
+    with pytest.raises(ValueError):
+        OptimizerPolicy(policy_version="v", da_enabled="false")
+
+
+def test_partition_evidence_filters():
+    policy = OptimizerPolicy(policy_version="parent")
+    scope = {"higher_is_better": True}
+    row = dict(scope=scope, policy_version="parent", partition_sha256="a", suite_purpose="diagnosis",
+               da_enabled=True, stage="optimize_da", outcome="regressed", baseline_validation=.5,
+               validation=.25, training_profile={"users": 2, "test": 9})
+    rows = [row, dict(row, seed=11), dict(row, partition_sha256="b", suite_purpose="final_test"),
+            dict(row, partition_sha256="c", suite_purpose="post_release"),
+            dict(row, partition_sha256="d", policy_version="other"),
+            dict(row, partition_sha256="e", outcome="timeout")]
+    evidence = training_evidence(rows, scope, policy)
+    assert len(evidence) == 1 and evidence[0]["training_profile"] == {"users": 2}
+    assert evidence[0]["da"] == [-.25, -.25]

@@ -1,0 +1,118 @@
+{
+  "suite_id": "foursquare-nyc-po-release-selection-v1",
+  "task": "Next_Location_Prediction",
+  "dataset": "foursquare",
+  "city": "NewYork",
+  "model": "DeepMove",
+  "mode": "po",
+  "metric_name": "Recall@5",
+  "higher_is_better": true,
+  "data_sha256": "c5e42dd519c43d2a812cccbbec6733a1401587f13444182b0fbe22ac3437901d",
+  "llm_model": "qwen3.5-9b",
+  "llm_tool_mode": "auto",
+  "llm_extra_body": {
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "budget": {
+    "epochs": 1,
+    "stage_turns": 2,
+    "timeout_seconds": 180,
+    "total_seconds": 600,
+    "threads": 4
+  },
+  "cases": [
+    {
+      "case_id": "nyc-release-selection-1-seed-10",
+      "seed": 10,
+      "partition": {
+        "user_ids": [
+          52,
+          72,
+          76,
+          151,
+          164,
+          326
+        ],
+        "sha256": "50a7bd208f95062361d6fec3f21a574d5912b025410d6809c9be5e784abac163"
+      }
+    },
+    {
+      "case_id": "nyc-release-selection-1-seed-11",
+      "seed": 11,
+      "partition": {
+        "user_ids": [
+          52,
+          72,
+          76,
+          151,
+          164,
+          326
+        ],
+        "sha256": "50a7bd208f95062361d6fec3f21a574d5912b025410d6809c9be5e784abac163"
+      }
+    },
+    {
+      "case_id": "nyc-release-selection-1-seed-12",
+      "seed": 12,
+      "partition": {
+        "user_ids": [
+          52,
+          72,
+          76,
+          151,
+          164,
+          326
+        ],
+        "sha256": "50a7bd208f95062361d6fec3f21a574d5912b025410d6809c9be5e784abac163"
+      }
+    },
+    {
+      "case_id": "nyc-release-selection-2-seed-10",
+      "seed": 10,
+      "partition": {
+        "user_ids": [
+          4,
+          139,
+          152,
+          292,
+          376,
+          399
+        ],
+        "sha256": "f5ce9d5a455975763f4bf63df081f93d21bc0b077ec72ed4e185e297db0a3e16"
+      }
+    },
+    {
+      "case_id": "nyc-release-selection-2-seed-11",
+      "seed": 11,
+      "partition": {
+        "user_ids": [
+          4,
+          139,
+          152,
+          292,
+          376,
+          399
+        ],
+        "sha256": "f5ce9d5a455975763f4bf63df081f93d21bc0b077ec72ed4e185e297db0a3e16"
+      }
+    },
+    {
+      "case_id": "nyc-release-selection-2-seed-12",
+      "seed": 12,
+      "partition": {
+        "user_ids": [
+          4,
+          139,
+          152,
+          292,
+          376,
+          399
+        ],
+        "sha256": "f5ce9d5a455975763f4bf63df081f93d21bc0b077ec72ed4e185e297db0a3e16"
+      }
+    }
+  ],
+  "purpose": "policy_selection"
+}
