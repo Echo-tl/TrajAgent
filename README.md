@@ -247,6 +247,15 @@ worst-case training attempts for a full pair before each round, records the
 remaining budget, and stops at the round limit, insufficient budget, no new
 candidate, evaluation failure, or the configured consecutive rejection limit.
 
+Selection runs only decide acceptance. Diagnosis refresh, experience
+write-back, and the traces shown to the LLM proposer use the diagnosis suite:
+the initial diagnosis traces, plus one diagnosis-suite run of each newly
+accepted policy. That run is charged to the training budget and is skipped
+when the remaining budget cannot cover it. With the noise-aware gate, each
+round's confirmation block uses seeds not used by calibration or earlier rounds.
+Each LLM proposal may change at most `--max-policy-edits` policy fields
+(default 2).
+
 For a smaller CPU pilot, pass
 `--selection-suite eval_harness/foursquare_nyc_po_pilot_selection.json` and
 `--final-suite eval_harness/foursquare_nyc_po_pilot_final_test.json`.

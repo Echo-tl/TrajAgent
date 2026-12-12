@@ -103,9 +103,21 @@ def test_evolve_two_rounds(monkeypatch, toggle, gate):
             assert sorted(c["rank"] for c in audit["candidates"]) == [1, 2, 3, 4, 5]
             assert [c["patch_id"] for c in audit["candidates"] if c["status"] == "selected"] == [decision["patch_id"]]
         assert next(Path(directory).rglob("gated.json")).is_file()
+        # Accepted rounds rerun the new policy on the diagnosis suite; selection runs never feed evidence.
+        assert requests[0] == "diagnosis"
+        evidence = [r["evidence_run"] for r in study["rounds"] if "evidence_run" in r]
+        assert evidence or not toggle
+        assert all(r["acceptance_status"] == "accepted" for r in study["rounds"] if "evidence_run" in r)
+        assert all(e["policy_version"] == r["active_policy_version"]
+                   for r in study["rounds"] for e in [r.get("evidence_run")] if e)
+        evidence_reports = [r for r in reports[1:] if r["suite_purpose"] == "diagnosis"]
+        assert len(evidence_reports) == len(evidence)
+        reports = [r for r in reports if r not in evidence_reports]
+        requests = [r for r in requests if r == "policy_selection"]
+        evidence_calls = sum(e["train_calls"] for e in evidence)
         if gate == "fixed":
-            assert "calibration" not in study and study["max_train_calls"] == 24
-            assert requests == ["diagnosis"] + ["policy_selection"] * 4
+            assert "calibration" not in study and study["max_train_calls"] == 24 + 2 * 6
+            assert requests == ["policy_selection"] * 4
             return
         assert len(study["calibration"]["absolute_net_deltas"]) == 10
         assert study["calibration"]["noise_threshold"] == 0
@@ -115,9 +127,9 @@ def test_evolve_two_rounds(monkeypatch, toggle, gate):
             assert first.get("initial_status") == "reevaluate", first["reasons"]
             assert first["acceptance_status"] == "accepted", first["reasons"]
             assert len(first["cases"]) == 6 and first["train_calls"] == 30
-        assert requests == ["diagnosis"] + ["policy_selection"] * (6 + 2 * extra)
+        assert requests == ["policy_selection"] * (6 + 2 * extra)
         assert study["max_train_calls"] - study["remaining_train_calls"] == (
-            study["calibration"]["train_calls"] + sum(r["train_calls"] for r in study["rounds"]))
+            study["calibration"]["train_calls"] + sum(r["train_calls"] for r in study["rounds"]) + evidence_calls)
         reports = reports[:1] + reports[3:]
         if toggle:
             assert reports[1]["effective_mode"] == "joint"

@@ -16,6 +16,8 @@ def agent_report(patterns):
         if pattern["status"] != "recurring":
             continue
         identity = [pattern[key] for key in ("rule", "scope", "stage", "protocol_sha256", "llm_model", "version")]
+        if pattern.get("subject"):
+            identity.append(pattern["subject"])
         identifier = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
         exemplars = {}
         for row in pattern["evidence"]:
@@ -57,7 +59,8 @@ def render_markdown(rows, contrasts, patterns):
         lines.append("在输入日志中未触发预设诊断规则。")
     for pattern in patterns:
         lines.extend([
-            f"### {pattern['rule']}", "", pattern["observation"], "",
+            f"### {pattern['rule']}" + (f" · {pattern['subject']}" if pattern.get("subject") else ""), "",
+            pattern["observation"], "",
             f"- {pattern['observation_count']}/{pattern['reference_count']} 条相关观察，"
             f"覆盖 {len(pattern['supporting_partitions'])} 个已知划分，"
             f"记录 {len(pattern['counterexamples'])} 条反例。状态为 `{pattern['status']}`。",

@@ -33,6 +33,20 @@ EVOLVABLE_FIELDS = (
     "experience_top_k",
 )
 
+DEFAULT_MAX_POLICY_EDITS = 2
+
+# Policy fields that can plausibly address a finding from each diagnosis module.
+MODULE_FIELDS = {
+    "po_proposal": {"max_effective_changes", "skip_repeated_po", "avoid_noop_po", "system_guidance",
+                    "tool_description_hint", "include_parent_config", "include_previous_overrides",
+                    "recent_trials_window", "po_parent_mode"},
+    "proposal_and_memory": {"skip_repeated_po", "skip_repeated_da", "avoid_noop_po", "include_previous_overrides",
+                            "recent_trials_window", "experience_top_k", "system_guidance", "da_guidance"},
+    "tool_interface": {"tool_description_hint", "system_guidance", "da_guidance"},
+    "training_execution": {"max_effective_changes", "system_guidance", "tool_description_hint"},
+    "da_selection": {"allowed_da_operators", "da_guidance", "da_enabled", "skip_repeated_da"},
+}
+
 PROPOSER_SYSTEM_SKILL = """You are the outer-loop Harness Proposer for TrajRSI (a Recursive Self-Improvement system for trajectory modeling agents).
 Your job is to inspect historical execution diagnostics, concrete failure/regression trajectory snippets, and the Self-Improvement Memory (SIM) ledger of prior rounds, then propose ONE targeted, testable Harness policy update.
 
@@ -58,12 +72,13 @@ ALLOWED MODIFICATION SURFACE (only keys inside `changes`):
 FORBIDDEN (never attempt to modify):
 - Dataset splits, evaluation metrics, selector thresholds, training backend code, or test-set data.
 - Never repeat an already-tried policy configuration from the SIM ledger.
+- Never change more fields than `max_changed_fields`.
 - In `joint` mode, when enabled DA runs first and selects the best training data, then PO optimizes hyperparameters on top of it.
 
 OUTPUT CONTRACT:
 Reply with a single valid JSON object and nothing else:
 {
-  "diagnostic_id": "ID of the diagnostic finding supporting the edit, or null if none applies.",
+  "diagnostic_id": "ID of the diagnostic finding supporting the edit, or null if none applies. Uncited edits rank below cited ones.",
   "rationale": "Concise root-cause diagnosis grounded in the evidence and prior ledger.",
   "expected_effect": "Specific measurable improvement expected on validation Recall@5, reliability, or cost.",
   "changes": {
@@ -309,6 +324,7 @@ def propose_with_llm(
     max_retries: int = 2,
     round_candidates=(),
     audit=None,
+    max_policy_edits: Optional[int] = DEFAULT_MAX_POLICY_EDITS,
 ):
     """Generate a validated PolicyPatch using an LLM Proposer grounded in diagnostics, traces, and SIM ledger."""
     from .strategy import PolicyPatch
@@ -323,10 +339,6 @@ def propose_with_llm(
         if entry.scope.model_dump() == scope
     ]
     findings_to_show = scoped_findings[:6]
-    primary_finding = next(
-        (entry for entry in scoped_findings if entry.supporting_partitions >= 2 and entry.evidence),
-        findings_to_show[0] if findings_to_show else None,
-    )
 
     relevant_history = [item for item in history if item.get("selection_suite_sha256") == suite_hash]
     feedback = relevant_history[-1] if relevant_history else None
@@ -354,6 +366,7 @@ def propose_with_llm(
             "cases": len(suite.cases),
         },
         "selector_criteria": criteria.model_dump(mode="json"),
+        "max_changed_fields": max_policy_edits,
         "current_active_policy": policy_body(parent),
         "diagnostic_findings": [
             {
@@ -454,9 +467,17 @@ def propose_with_llm(
                         error_msg = "An equivalent policy configuration already exists in this round. Propose a distinct strategy."
                     elif frozenset(policy_diff(parent, preview)) in edit_sets:
                         error_msg = "Another candidate already targets these fields. Choose a different edit mechanism."
+                    elif max_policy_edits is not None and len(policy_diff(parent, preview)) > max_policy_edits:
+                        error_msg = (f"The proposal changes {len(policy_diff(parent, preview))} policy fields; "
+                                     f"at most {max_policy_edits} are allowed so the effect stays attributable.")
+                    elif cited_finding is not None and cited_finding.module in MODULE_FIELDS and not (
+                            set(policy_diff(parent, preview)) & MODULE_FIELDS[cited_finding.module]):
+                        error_msg = (f"The cited finding concerns module `{cited_finding.module}`; change at least one of "
+                                     f"{sorted(MODULE_FIELDS[cited_finding.module])} or cite a different finding.")
                     else:
                         actual_diff = policy_diff(parent, preview)
-                        finding = cited_finding or primary_finding
+                        # Only an explicitly cited finding counts as support; uncited edits carry none.
+                        finding = cited_finding
                         patch_key = digest_json([
                             parent.policy_version,
                             finding.model_dump(mode="json") if finding else None,

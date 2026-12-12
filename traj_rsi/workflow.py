@@ -110,7 +110,8 @@ def run_workflow(args):
                 return False
         return "comparison_error" not in record and record.get("confirmation_complete", True)
 
-    success = len(rounds) == args.rounds and all(
+    # Early stops after completed rounds (consecutive rejections, budget, no candidate) are normal outcomes.
+    success = bool(rounds) and summary["stop_reason"] not in ("evaluation_failed", "interrupted") and all(
         complete_pair(r) and r["diagnosis_refresh"]["status"] == "refreshed"
         and r["experience_writeback"]["status"] == "written" for r in rounds)
     if success:

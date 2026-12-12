@@ -30,6 +30,12 @@ RULES = {
         "hypothesis": "The tool schema or response interpretation may be contributing to invalid calls.",
         "suggestion": "Inspect the tool schema and the recorded rejection before selecting the next action.",
     },
+    "da_operator_regression": {
+        "module": "da_selection",
+        "observation": "DA operator `{operator}` lowered validation below its parent more often than it improved it.",
+        "hypothesis": "This operator may distort the training trajectories for this dataset and model.",
+        "suggestion": "Consider removing `{operator}` from allowed_da_operators or narrowing its parameters in da_guidance.",
+    },
     "training_failure": {
         "module": "training_execution",
         "observation": "A training invocation ended without a successful experiment record.",
@@ -182,16 +188,30 @@ def identify_patterns(rows):
             "training_failure": ([row for row in group if row["training_started"]
                                   and row["outcome"] in ("train_failed", "timeout")], []),
         }
-        for rule, (hits, counterexamples) in categories.items():
+        findings = [(rule, None, hits, counterexamples) for rule, (hits, counterexamples) in categories.items()]
+        if stage == Stage.OPTIMIZE_DA.value:
+            by_operator = defaultdict(list)
+            for row in group:
+                if row["outcome"] in ("improved", "regressed", "tied") and row["augmentation"]:
+                    by_operator[row["augmentation"].get("operator")].append(row)
+            for operator, trials in sorted(by_operator.items(), key=lambda item: str(item[0])):
+                regressed = [row for row in trials if row["outcome"] == "regressed"]
+                others = [row for row in trials if row["outcome"] != "regressed"]
+                if operator and len(regressed) > sum(row["outcome"] == "improved" for row in trials):
+                    findings.append(("da_operator_regression", operator, regressed, others))
+        for rule, subject, hits, counterexamples in findings:
             if not hits:
                 continue
             partitions = sorted({row["partition_sha256"] for row in hits if row["partition_sha256"]})
+            text = {key: value.replace("{operator}", subject) if subject else value
+                    for key, value in RULES[rule].items()}
             patterns.append({
-                "rule": rule, "scope": dict(scope), "stage": stage, "protocol_sha256": protocol,
-                "llm_model": model, "version": version, **RULES[rule],
+                "rule": rule, "subject": subject, "scope": dict(scope), "stage": stage, "protocol_sha256": protocol,
+                "llm_model": model, "version": version, **text,
                 "status": "recurring" if len(partitions) >= 2 and protocol and model and version else "observed",
                 "supporting_partitions": partitions, "observation_count": len(hits),
-                "reference_count": len(broad) if rule == "multi_parameter_regression" else len(group),
+                "reference_count": (len(broad) if rule == "multi_parameter_regression"
+                                    else len(hits) + len(counterexamples) if subject else len(group)),
                 "evidence": [evidence(row) for row in hits],
                 "counterexamples": [evidence(row) for row in counterexamples],
             })

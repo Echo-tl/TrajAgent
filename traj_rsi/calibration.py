@@ -6,13 +6,16 @@ from eval_harness.report import check_pair_identity, compare
 from eval_harness.suite import Suite, digest_json
 
 
-def seed_block(suite, criteria, phase):
+def seed_block(suite, criteria, phase, round_index=1):
+    """Calibration seeds come first; each round's confirmation then takes the next unused seeds."""
     if suite.purpose != "policy_selection" or phase not in ("calibration", "confirmation"):
         raise ValueError("Fresh seeds are only allowed on the policy-selection cohorts.")
+    if round_index < 1:
+        raise ValueError("Rounds are numbered from 1.")
     first = max(case.seed for case in suite.cases) + 1
     count = criteria.calibration_seeds
     if phase == "confirmation":
-        first += count
+        first += count + (round_index - 1) * criteria.additional_seeds
         count = criteria.additional_seeds
     partitions = {c.partition.sha256: c.partition for c in suite.cases}
     cases = [dict(case_id=f"{phase}-{i}-{seed}", partition=partition, seed=seed)
@@ -56,11 +59,11 @@ def estimate_noise(suite, criteria, policy, left, right):
             "train_calls": sum(c["train_attempts"] for r in (left, right) for c in r["cases"])}
 
 
-def pool_confirmation(patch, left, right, initial, suite, extra_left, extra_right):
+def pool_confirmation(patch, left, right, initial, suite, extra_left, extra_right, round_index=1):
     criteria = patch.validation_criteria
     if criteria.gate_mode != "noise_aware" or digest_json(suite.model_dump(mode="json")) != patch.selection_suite_sha256:
         raise ValueError("Confirmation requires the original adaptive suite.")
-    extra_suite = seed_block(suite, criteria, "confirmation")
+    extra_suite = seed_block(suite, criteria, "confirmation", round_index)
     merged = []
     for original, extra in ((left, extra_left), (right, extra_right)):
         verify_block(suite, original)

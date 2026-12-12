@@ -17,7 +17,7 @@ from .__main__ import agent_report
 from .calibration import estimate_noise, seed_block, verify_block
 from .diagnosis import identify_patterns, report_runs
 from .distill import distill
-from .proposer import PROPOSER_MAX_TOKENS, append_sim_entry, policy_diff, propose_with_llm, read_sim_ledger
+from .proposer import DEFAULT_MAX_POLICY_EDITS, PROPOSER_MAX_TOKENS, append_sim_entry, policy_diff, propose_with_llm, read_sim_ledger
 from .strategy import AcceptanceCriteria, check_suite_roles, count_repeated_trials, propose, select
 from .writeback import gate, merge, read_gated, write_gated
 
@@ -89,11 +89,11 @@ def evaluate_round(args, registry, study_id, index, parent, patch, suites, monit
     if decision["acceptance_status"] == "reevaluate":
         initial = decision
         write_json(root / "initial_decision.json", initial)
-        block = seed_block(suites[1], criteria, "confirmation")
+        block = seed_block(suites[1], criteria, "confirmation", index)
         (a, ad), (b, bd) = run_block(args, root, block, (parent, patch.changes), distilled,
                                       root / "evaluations", "confirmation")
         case_rows += a["cases"] + b["cases"]
-        decision = select(patch, reference, candidate, confirmation=(suites[1], a, b))
+        decision = select(patch, reference, candidate, confirmation=(suites[1], a, b, index))
         decision.update(initial_status="reevaluate", confirmation_reports=[
             (d / "report.json").relative_to(root).as_posix() for d in (ad, bd)])
         decision["confirmation_complete"] = all(c["status"] == "done" for c in a["cases"] + b["cases"])
@@ -159,10 +159,17 @@ def prior_feedback(registry):
     return history
 
 
-def study_rows(round_roots):
-    """Decision rows from the policy-selection evaluations run so far in this study."""
-    reports = [path for root in round_roots for path in sorted((root / "evaluations").glob("*/report.json"))]
-    return reports, report_runs(reports, [])
+def evidence_rows(directories):
+    """Decision rows from this study's diagnosis-suite runs; selection runs are never used as evidence."""
+    reports = [directory / "report.json" for directory in directories]
+    rows = report_runs(reports, []) if reports else []
+    if any(row["suite_purpose"] != "diagnosis" for row in rows):
+        raise ValueError("Evolution evidence must come from the diagnosis suite.")
+    return rows
+
+
+def evidence_cost(suite):
+    return len(suite.cases) * (1 + (2 if suite.mode == "joint" else 1) * suite.budget.stage_turns)
 
 
 def refresh_diagnosis(initial, rows, output, index):
@@ -200,19 +207,20 @@ def screen_round_candidates(parent, candidates, records):
         return None
     by_id = {record["patch_id"]: record for record in records if "patch_id" in record}
     for patch in candidates:
-        finding = patch.diagnostic
+        # patch.diagnostic is set only when the proposal cited a finding.
+        finding = patch.diagnostic if patch.diagnostic and patch.diagnostic.evidence else None
         by_id[patch.patch_id]["priority"] = [
-            finding.supporting_partitions if finding and finding.evidence else 0,
-            (patch.feedback or {}).get("cited_diagnostic_id") is not None,
+            finding.supporting_partitions if finding else 0,
             -finding.counterexample_count if finding else 0,
+            finding.observation_count if finding else 0,
             -len(policy_diff(parent, patch.changes)),
         ]
     ranked = sorted(candidates, key=lambda patch: by_id[patch.patch_id]["priority"], reverse=True)
     for rank, patch in enumerate(ranked, 1):
         by_id[patch.patch_id].update(
             rank=rank, status="selected" if rank == 1 else "screened_out",
-            reason=None if rank == 1 else "Ranked below the sole training slot by diagnostic support, "
-            "explicit evidence citation, counterexamples, edit size, and proposal order.",
+            reason=None if rank == 1 else "Ranked below the sole training slot by cited diagnostic support, "
+            "counterexamples, observation count, edit size, and proposal order.",
         )
     return ranked[0]
 
@@ -228,6 +236,13 @@ def cycle(args):
         args.criteria) else AcceptanceCriteria()
     stage_count = 2 if selection.mode == "joint" else 1
     per_round = 2 * len(selection.cases) * (1 + stage_count * selection.budget.stage_turns)
+    refresh = getattr(args, "refresh_diagnosis", True)
+    auto_writeback = getattr(args, "auto_writeback", False)
+    proposer_arg = getattr(args, "proposer", "auto")
+    proposer_mode = ("llm" if args.backend == "real" else "rule") if proposer_arg == "auto" else proposer_arg
+    collect_evidence = refresh or auto_writeback or proposer_mode == "llm"
+    # An accepted round reruns the new policy once on the diagnosis suite to collect fresh evidence.
+    per_evidence = evidence_cost(suites[0]) if collect_evidence else 0
     adaptive = criteria.gate_mode == "noise_aware"
     calibration_budget = 0
     if adaptive:
@@ -236,22 +251,19 @@ def cycle(args):
         confirmation = seed_block(selection, criteria, "confirmation")
         calibration_budget = 2 * len(calibration.cases) * train_limit
         per_round += 2 * len(confirmation.cases) * train_limit
-    limit = args.max_train_calls if args.max_train_calls is not None else calibration_budget + args.rounds * per_round
+    limit = args.max_train_calls if args.max_train_calls is not None else calibration_budget + args.rounds * (per_round + per_evidence)
     registry = args.output_dir.resolve() / args.backend
     study_id = uuid4().hex
     output = registry / "studies" / study_id
     output.mkdir(parents=True, exist_ok=False)
     use_feedback = getattr(args, "feedback", True)
-    refresh = getattr(args, "refresh_diagnosis", True)
-    auto_writeback = getattr(args, "auto_writeback", False)
     distilled = getattr(args, "distilled_experiences", None)
-    proposer_arg = getattr(args, "proposer", "auto")
-    proposer_mode = ("llm" if args.backend == "real" else "rule") if proposer_arg == "auto" else proposer_arg
     candidate_count = getattr(args, "candidates_per_round", None)
     if candidate_count is None:
         candidate_count = 5 if args.backend == "real" and proposer_mode == "llm" else 1
     if candidate_count > 1 and proposer_mode != "llm":
         raise ValueError("Multiple candidates per round require the LLM proposer.")
+    max_edits = getattr(args, "max_policy_edits", DEFAULT_MAX_POLICY_EDITS)
     proposer_model = getattr(args, "proposer_model", None) or selection.llm_model
     proposer_base_url = getattr(args, "proposer_base_url", None) or args.llm_base_url
     if (distilled is not None or auto_writeback) and not args.experience_retrieval:
@@ -261,19 +273,21 @@ def cycle(args):
     sibling_traces = args.diagnosis_report.with_name("trajectories.jsonl")
     initial_trace_rows = [
         row for row in (read_jsonl(sibling_traces) if sibling_traces.is_file() else [])
-        if row.get("suite_purpose") not in ("final_test", "post_release")
+        if row.get("suite_purpose") not in ("final_test", "post_release", "policy_selection")
     ]
     latest_trace_rows = list(initial_trace_rows)
-    round_roots = []
+    evidence_dirs = []
     summary = {"study_id": study_id, "backend": args.backend, "max_rounds": args.rounds,
                "proposer_mode": proposer_mode, "proposer_model": proposer_model if proposer_mode == "llm" else None,
                "proposer_max_tokens": PROPOSER_MAX_TOKENS if proposer_mode == "llm" else None,
                "use_feedback": use_feedback, "refresh_diagnosis": refresh, "auto_writeback": auto_writeback,
                "initial_distilled_experiences": str(distilled) if distilled is not None else None,
                "max_train_calls": limit, "reserved_train_calls_per_round": per_round,
+               "evidence_source": "diagnosis_suite", "evidence_train_calls_per_accepted_round": per_evidence,
                "max_consecutive_rejections": args.max_consecutive_rejections, "remaining_train_calls": limit,
                "stop_reason": "interrupted", "rounds": [], "candidate_audits": [],
-               "candidates_per_round": candidate_count, "max_evaluated_candidates_per_round": 1}
+               "candidates_per_round": candidate_count, "max_evaluated_candidates_per_round": 1,
+               "max_policy_edits": max_edits}
     rejections = 0
     write_json(output / "study.json", summary)
     if adaptive and limit >= calibration_budget + per_round:
@@ -311,6 +325,7 @@ def cycle(args):
                         sim_ledger=sim_ledger, trace_rows=latest_trace_rows,
                         proposer_model=proposer_model, proposer_base_url=proposer_base_url,
                         round_candidates=candidates, audit=record["attempts"],
+                        max_policy_edits=max_edits,
                     )
                 finally:
                     write_json(audit_path, audit)
@@ -347,15 +362,27 @@ def cycle(args):
         }
         write_json(audit_path, audit)
         append_sim_entry(registry, patch, decision, selection)
-        round_roots.append(root)
         print(f"Round {index} {decision['acceptance_status']}: {root / 'decision.json'}", flush=True)
         summary["remaining_train_calls"] -= decision["train_calls"]
         entry = {**decision, "decision_path": str(root / "decision.json"),
                  "remaining_train_calls": summary["remaining_train_calls"],
                  "distilled_experiences": str(distilled) if distilled is not None else None}
-        if refresh or auto_writeback or proposer_mode == "llm":
+        if collect_evidence:
             try:
-                _, rows = study_rows(round_roots)
+                if decision["acceptance_status"] == "accepted" and summary["remaining_train_calls"] < per_evidence:
+                    entry["evidence_run"] = {"status": "skipped_train_budget"}
+                elif decision["acceptance_status"] == "accepted":
+                    current = active_policy(registry)
+                    ((evidence, evidence_dir),) = run_block(
+                        args, output, suites[0], (current,), distilled, output / "evidence", f"evidence_round_{index:02d}")
+                    evidence_dirs.append(evidence_dir)
+                    used = sum(case["train_attempts"] for case in evidence["cases"])
+                    summary["remaining_train_calls"] -= used
+                    entry["remaining_train_calls"] = summary["remaining_train_calls"]
+                    entry["evidence_run"] = {"status": "done", "policy_version": current.policy_version,
+                                             "train_calls": used,
+                                             "report": str(evidence_dir / "report.json")}
+                rows = evidence_rows(evidence_dirs)
             except (OSError, ValueError, KeyError, TypeError) as error:
                 rows, failure = None, {"status": "failed", "error": str(error)[:500]}
             if rows is not None:
@@ -370,7 +397,7 @@ def cycle(args):
                     entry["experience_writeback"] = failure
                 else:
                     distilled, entry["experience_writeback"] = write_back(
-                        initial_experiences, rows, args, selection.llm_model, output, index)
+                        initial_experiences, latest_trace_rows, args, selection.llm_model, output, index)
         if adaptive and "reference_score" in decision:
             retained = decision["candidate_score"] if decision["acceptance_status"] == "accepted" else decision["reference_score"]
             best = max(retained, decision["reference_score"], summary.get("best_retained_score", retained))
@@ -437,6 +464,8 @@ def parse_args(argv=None):
     parser.add_argument("--candidates-per-round", type=int, choices=(1, 5),
                         help="Proposal slots per round (default: 5 for real LLM runs, otherwise 1). "
                         "One eligible patch receives the training slot.")
+    parser.add_argument("--max-policy-edits", type=int, choices=range(1, 15), default=DEFAULT_MAX_POLICY_EDITS,
+                        help="Maximum policy fields one LLM proposal may change.")
     parser.add_argument("--max-train-calls", type=int)
     parser.add_argument("--max-consecutive-rejections", type=int, default=2)
     parser.add_argument("--output-dir", type=Path, required=True)

@@ -174,6 +174,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
                          "turn": 1, "outcome": "regressed", "validation_delta": -0.02}],
             llm_callable=fake_llm,
             max_retries=2,
+            max_policy_edits=3,
         )
         self.assertIsNotNone(patch_obj)
         self.assertEqual(len(captured), 3)
@@ -485,6 +486,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
                 "--final-suite", str(fin_small),
                 "--proposer", "llm",
                 "--rounds", "1",
+                "--max-policy-edits", "3",
                 "--output-dir", str(root / "out"),
             ])
             self.assertEqual(code, 0)
