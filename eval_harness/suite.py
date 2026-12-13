@@ -19,10 +19,11 @@ class EvaluationCase(CheckedModel):
 
 
 class Budget(CheckedModel):
+    sample_sequences: Optional[int] = Field(default=None, ge=1, exclude_if=lambda v: v is None)
     epochs: int = Field(ge=1)
     stage_turns: int = Field(ge=1, le=20)
-    timeout_seconds: int = Field(ge=1)
-    total_seconds: int = Field(ge=1)
+    timeout_seconds: Optional[int] = Field(ge=1)
+    total_seconds: Optional[int] = Field(ge=1)
     threads: int = Field(ge=1)
 
 
@@ -79,7 +80,7 @@ def digest_file(path):
 def harness_source():
     roots = ["harness", "preprocess", "data_format/utils", "data_augmentation/da_operator",
              "data_augmentation/utils", "UniEnv/etc", "UniEnv/model_lib/libcity",
-             "UniEnv/model_lib/DSTPP", "UniEnv/model_lib/TrajBERT"]
+             "UniEnv/model_lib/MulT-TTE", "UniEnv/model_lib/DSTPP", "UniEnv/model_lib/TrajBERT"]
     excluded = {"__pycache__", "log", "logs", "cache", "tmp"}
     files = [
         path for name in roots for path in (REPO / name).rglob("*")

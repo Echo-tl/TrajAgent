@@ -6,6 +6,6 @@
   "max_extra_train_calls": 0,
   "max_extra_tool_calls": 0,
   "max_mean_extra_tokens": 1500,
-  "max_mean_extra_seconds": 180.0,
+  "max_mean_extra_seconds": null,
   "max_baseline_validation_diff": 0.005
 }

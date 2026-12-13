@@ -2,7 +2,8 @@
 
 - **任务大类**：轨迹恢复（`Trajectory_Recovery`）
 - **子任务**：稀疏轨迹恢复（`Trajectory_Recovery`）
-- **数据类别**：GPS 轨迹（`gps`）｜推荐数据集：`Porto`、`Chengdu`
+- **数据类别**：位置序列，目录按 `gps` 登记｜推荐数据集：仓库现有的 `Porto`、`Chengdu`（Harness 适配版直接运行）｜论文原用数据（仅作参考，仓库未包含）：`T-Drive`、`Geolife`，另有 CDR 基站记录
+- **Baseline 角色**：轨迹恢复的**首选**模型（IEEE TMC 2023/2024，OpenAlex 引用 70）。飞书基线表标注为 POI 轨迹恢复。官方模型把轨迹位置离散成词表 token（`vocab_size`、word2vec 初始化嵌入、掩码 token 预测），与 POI 序列同构，作者用 T-Drive、Geolife 和 CDR 基站记录验证。当前 Harness 里的 AugMove 实现则是对 Porto、Chengdu 连续坐标做回归，属于适配版本，目录里按 `gps` 登记，两者口径不同。GPS 自由空间补充模型为 [TERI](TERI.md)。官方仓库：[TrajResearch/TrajBERT](https://github.com/TrajResearch/TrajBERT)。
 - **论文模式与接入候选**：TrajAgent 表 1 在 Porto 报告 `baseline` / `po`，表 7 在 Porto、Chengdu 另报告 `joint`。
 - **评测指标**：`MAE`（位置恢复误差，**越低越好**）
 - **当前接入状态** Porto 和 Chengdu 均支持 `baseline`、`po`。当前 AugMove 实现用连续坐标投影和双向 BERT 回归缺失坐标。仅训练集可见点参与坐标标准化，按缺失点原坐标计算 MAE（度）。
@@ -18,11 +19,27 @@ TrajBERT 是基于 **BERT 双向掩码语言模型范式** 的轨迹恢复框架
 ## 二、输入数据与数据增强方式
 
 - **输入格式**：预制 NPZ 中的 traj、attn_mask、miss_mask、miss_label。
-- **数据增强（DA）**：用掩码缺失点构造恢复监督。TrajAgent 表 7 的 JO 属于独立实验配置，复现时核实 GPS 增强与监督标签。
+- **数据增强（DA）**：**不需要外部增强**。掩码缺失点本身就是训练监督，官方还提供 `remask` 开关（0 不重掩、1 重掩、2 读取预存 pickle）。TrajAgent 表 7 的 JO 属于独立实验配置，复现时核实 GPS 增强与监督标签。
 
 ---
 
-## 三、可调超参数与含义说明
+## 三、官方训练预算
+
+| 项目 | 值 | 出处 |
+|---|---|---|
+| epochs | 50（README 三个示例命令均为 50） | [README](https://github.com/TrajResearch/TrajBERT/blob/HEAD/README.md)、[run.py](https://github.com/TrajResearch/TrajBERT/blob/HEAD/run.py) |
+| 早停 | `--earlystop` 默认 0（关闭） | run.py |
+| batch size | 256 | run.py |
+| 学习率 | `run.py` 默认 1e-3，README 示例用 1e-4，学习率调整策略 `lradj=type0` | run.py、README |
+| 结构 | `d_model` 512、头数 2、层数 2、序列长度 50、预测长度 5 | run.py |
+| 作者示例 | `python run.py --data_type tdrive --remask 0 --d_model 512 --if_posiemb 1 --loss spatial_loss --use_his 1 --is_training 1 --gpu 0 --epoch 50 --lr 1e-4` | README |
+| 硬件、训练耗时 | 仓库与 README 未给出。论文训练时长未核实 | — |
+
+本地 AugMove 实现（`UniEnv/model_lib/TrajBERT`）的默认值是 `hidden_size` 128、4 个头、2 层，与作者仓库的 512 维、2 个头不同，复现论文数字时以作者设置为准。
+
+---
+
+## 四、可调超参数与含义说明
 
 > 对齐 `UniEnv/etc/model_config/TrajBERT.json` 与 `param_optimize/utils/params.py`。
 
@@ -34,7 +51,7 @@ TrajBERT 是基于 **BERT 双向掩码语言模型范式** 的轨迹恢复框架
 
 ---
 
-## 四、约束条件
+## 五、约束条件
 
 1. **硬结构约束**：`hidden_size` 必须能被 `num_attention_heads` 整除（`hidden_size % num_attention_heads == 0`），否则 Transformer 多头切分会直接报错。
 2. 仅适用于 `gps` 轨迹恢复任务，指标 `MAE` 越低越好（`higher_is_better = false`）。

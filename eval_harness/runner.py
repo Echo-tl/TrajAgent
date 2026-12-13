@@ -16,6 +16,7 @@ from harness.profile import load_profile
 from harness.schemas import OptimizerPolicy, RunConfig, TaskSpec, da_operator_names, effective_mode
 from harness.state import write_json
 
+from . import porto
 from .mock_env import MockBackend
 from .report import aggregate, check_pair_identity, collect_case, save_comparison
 from .suite import REPO, Suite, digest_file, digest_json, harness_source
@@ -46,7 +47,7 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
                        gpu_id=getattr(args, "gpu_id", None),
                        experience_retrieval=args.experience_retrieval,
                        distilled_experiences=getattr(args, "distilled_experiences", None),
-                       save_weights=getattr(args, "save_weights", False),
+                       save_weights=suite.model == "MulT-TTE" or getattr(args, "save_weights", False),
                        evaluation_id=evaluation_id, evaluation_purpose=suite.purpose, policy=policy,
                        **suite.budget.model_dump())
     if args.backend == "mock":
@@ -61,6 +62,8 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
     error = None
     try:
         harness.run()
+        if suite.model == "MulT-TTE" and args.backend == "real":
+            porto.score(harness, suite, case, source)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"[:1200]
     return collect_case(harness.state.root, case, suite, monotonic() - start, error)
@@ -70,6 +73,7 @@ def evaluate_suite(args, policy=None):
     suite = Suite.model_validate_json(args.suite.read_text(encoding="utf-8"))
     llm_model = args.llm_model or suite.llm_model
     source = Path("mock")
+    source_digest = porto.fingerprint if suite.model == "MulT-TTE" else digest_file
     code = harness_source()
     if args.version == "H0":
         if policy is not None:
@@ -84,9 +88,13 @@ def evaluate_suite(args, policy=None):
             raise ValueError("Supply --data-root or AUGMOVE_DATA_ROOT.")
         if not endpoint:
             raise ValueError("Supply --llm-base-url or TRAJAGENT_LLM_BASE_URL.")
-        source = (args.data_root / "dataset/input_format/target" / f"target_{suite.dataset}_{suite.city}.csv").resolve()
-        if digest_file(source) != suite.data_sha256:
-            raise ValueError("The input CSV differs from the fixed evaluation suite.")
+        if suite.model == "MulT-TTE":
+            source = porto.source_dir(args.data_root)
+            porto.verify(source, suite)
+        else:
+            source = (args.data_root / "dataset/input_format/target" / f"target_{suite.dataset}_{suite.city}.csv").resolve()
+        if source_digest(source) != suite.data_sha256:
+            raise ValueError("Input differs from the frozen evaluation suite.")
     gpu_id = getattr(args, "gpu_id", None)
     if gpu_id is not None and gpu_id < 0:
         raise ValueError("--gpu-id must be non-negative.")
@@ -133,7 +141,7 @@ def evaluate_suite(args, policy=None):
             row = run_case(args, suite, case, source, output, evaluation_id, llm_model, policy)
             rows.append(row)
             print(f"{case.case_id}: {row['status']}", flush=True)
-    if harness_source() != code or (args.backend == "real" and digest_file(source) != suite.data_sha256):
+    if harness_source() != code or (args.backend == "real" and source_digest(source) != suite.data_sha256):
         raise ValueError("Harness source or input CSV changed during evaluation.")
     report = {
         **report_metadata, "evaluation_id": evaluation_id,

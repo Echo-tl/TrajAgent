@@ -41,7 +41,11 @@ CLI 可通过 `--formatted-input` 读取现成 CSV。用数据根目录时，纽
 
 需要接入 GETNext 时单独核对 Brightkite 的 POI 类别来源及预处理。
 
+TrajBERT 论文另用 CDR（运营商基站记录，位置是离散基站 ID）。该数据未公开，目录暂未登记，需要时单独核对来源与字段。T-Drive、GeoLife 同样不在目录内，只在模型卡中作为论文数据记录。
+
 ## 当前序列后端的实际数据
+
+- `{porto,chengdu}/MulTTTE/` 使用原始 train.npy、val.npy、test.npy 和城市路网。按训练、验证、测试顺序，Porto 为 93,817、11,837、11,840 条，Chengdu 为 95,361、11,933、11,911 条。目录结构和参数见 [MulT-TTE 模型卡](models/MulT-TTE.md)。
 
 - `Earthquake/data_{train,val,test}.pkl` 为 950、50、50 条时空事件序列，按既有边界读取。事件为时间、经度、纬度。
 - `{porto,chengdu}/TrajBERT/TrajBERT_{dataset}_{train,test}.npz` 每个城市各有 16,000 条训练序列和 4,000 条测试序列。使用 NumPy default_rng(42) 排列训练行，前 1,600 条作验证，其余 14,400 条训练。文件不提供用户 ID，无法据此保证按用户隔离。

@@ -21,11 +21,11 @@ class AcceptanceCriteria(CheckedModel):
     best_retained_score: Optional[float] = None
     train_limit: Optional[int] = Field(default=None, ge=1)
     min_mean_validation_gain: float = Field(default=0.01, ge=0, le=1)
-    max_case_validation_regression: float = Field(default=0.02, ge=0, le=1)
+    max_case_validation_regression: float = Field(default=0.02, ge=0)
     max_extra_train_calls: int = Field(default=0, ge=0)
     max_extra_tool_calls: int = Field(default=0, ge=0)
     max_mean_extra_tokens: int = Field(default=1500, ge=0)
-    max_mean_extra_seconds: float = Field(default=30, ge=0)
+    max_mean_extra_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     max_baseline_validation_diff: float = Field(default=1e-9, ge=0, le=1)
     # 验证增益严格大于 0 的 case 占比下限;0 表示不启用,保持旧行为。
     min_positive_case_fraction: float = Field(default=0.0, ge=0, le=1)
@@ -129,6 +129,17 @@ def check_suite_roles(diagnosis, selection, final, monitoring=None):
     if any(len(values) != 1 for values in datasets):
         raise ValueError("All suites must describe the same underlying task and data.")
     settings = ("mode", "llm_model", "budget", "llm_tool_mode", "llm_extra_body")
+    if selection.model == "MulT-TTE":
+        from eval_harness.porto import protocol
+        spec = protocol()
+        tier = "pilot" if "-pilot-" in selection.suite_id else "formal"
+        for suite in suites[:3]:
+            expected = spec["final_budget"] if suite is final else spec[tier][suite.purpose]
+            if (suite.budget.epochs != expected["epochs"]
+                    or suite.budget.sample_sequences != expected.get("sample_sequences")
+                    or {c.seed for c in suite.cases} != set(spec["seeds"][suite.purpose])):
+                raise ValueError("Unexpected Porto budget or seeds.")
+        settings = tuple(k for k in settings if k != "budget")
     for other in suites[2:]:
         if any(getattr(other, key) != getattr(selection, key) for key in settings):
             raise ValueError("Selection, final and monitoring suites must use the same experiment settings.")
@@ -372,8 +383,11 @@ def select(patch: PolicyPatch, reference, candidate, *, confirmation=None):
             if not adaptive and fraction < criteria.min_positive_case_fraction:
                 reasons.append(f"Only {positive}/{len(result['cases'])} cases improved ({gain_key}); "
                                "the predeclared positive-case fraction was not reached.")
-        if result["mean_token_delta"] > criteria.max_mean_extra_tokens or delta["seconds"] > criteria.max_mean_extra_seconds:
-            reasons.append("Mean token or wall-clock cost exceeded the predeclared limit.")
+        if result["mean_token_delta"] > criteria.max_mean_extra_tokens:
+            reasons.append("Mean token cost exceeded the predeclared limit.")
+        limit = criteria.max_mean_extra_seconds
+        if limit is not None and result["mean_seconds_delta"] > limit:
+            reasons.append("Mean wall-clock cost exceeded the predeclared limit.")
     if adaptive and not reasons:
         result["acceptance_status"], reason = adaptive_verdict(
             result, criteria, net_gains, sum(c["train_attempts"] for c in by_case.values()),

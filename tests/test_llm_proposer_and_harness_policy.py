@@ -250,6 +250,22 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         candidate["cases"][0]["po_trials"] = [base_trial, second_trial_climbed]
         self.assertEqual(select(patch_obj, reference, candidate)["acceptance_status"], "accepted")
 
+        slow = deepcopy(candidate)
+        slow["cases"][0]["seconds"] += 3600
+        for arm in (reference, slow):
+            arm["cases"][0]["baseline_validation"] = 0.25
+        for mode in ("fixed", "noise_aware"):
+            for limit, expected in ((None, "accepted"), (3600, "accepted"), (0, "rejected"), (1800, "rejected")):
+                gate = AcceptanceCriteria(gate_mode=mode, train_limit=3, noise_threshold=.001,
+                                          max_mean_extra_seconds=limit)
+                patch = patch_obj.model_copy(update={"validation_criteria": gate})
+                result = select(patch, reference, slow)
+                self.assertEqual(result["mean_seconds_delta"], 3600)
+                self.assertEqual(result["acceptance_status"], expected, result["reasons"])
+        expensive = deepcopy(slow)
+        expensive["cases"][0]["input_tokens"] += 5000
+        self.assertEqual(select(patch_obj, reference, expensive)["acceptance_status"], "rejected")
+
         # Violating dynamic limit=2 (3 changes) must be rejected
         too_many = deepcopy(candidate)
         too_many["cases"][0]["po_trials"][1]["effective_changes"].append(
@@ -574,7 +590,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
 
         eh = Path(__file__).resolve().parents[1] / "eval_harness"
         criteria = AcceptanceCriteria.model_validate_json((eh / "criteria_joint76.json").read_text(encoding="utf-8"))
-        self.assertEqual(criteria.max_mean_extra_seconds, 180.0)
+        self.assertIsNone(criteria.max_mean_extra_seconds)
         self.assertEqual(criteria.max_baseline_validation_diff, 0.005)
         self.assertEqual(criteria.min_positive_case_fraction, 0.5)
         self.assertEqual(criteria.min_mean_net_validation_gain, 0.01)

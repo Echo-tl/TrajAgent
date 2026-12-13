@@ -84,6 +84,18 @@ def collect_case(root, case, suite, seconds, error=None):
                 or (mode == "po" and row["da_trials"])):
             row.update(status="incomplete", error="Executed stages do not match the active policy or an expected training failed.")
         sign = 1 if suite.higher_is_better else -1
+        if suite.model == "MulT-TTE" and (root / "outer_metrics.json").exists():
+            outer = json.loads((root / "outer_metrics.json").read_text())
+            selected = outer[summary["best_exp_id"]]
+            row.update(data=summary["data"], selected_exp_id=summary["best_exp_id"],
+                       inner_validation=summary["best_validation"], effective_mode=mode)
+            if suite.purpose == "final_test":
+                row.update(validation=summary["best_validation"], baseline_validation=summary["baseline_validation"],
+                           test=selected["MAE"], test_metrics=selected)
+            else:
+                row.update(validation=selected["MAE"], validation_metrics=selected,
+                           baseline_validation=outer[baseline["exp_id"]]["MAE"])
+            return row
         score = summary["test"][suite.metric_name]
         best_record = next((item for item in ledger if item["exp_id"] == summary["best_exp_id"]), None)
         row.update({
@@ -171,10 +183,10 @@ def aggregate(rows):
         "proposal_pass_rate": sum(row["valid_args_count"] for row in rows) / total_proposals if total_proposals else None,
         "mean_validation": mean(row["validation"] for row in completed) if completed else None,
         "std_validation": (stdev([row["validation"] for row in completed]) if len(completed) >= 2 else 0.0) if completed else None,
-        "mean_test": mean(row["test"] for row in completed) if completed else None,
-        "std_test": (stdev([row["test"] for row in completed]) if len(completed) >= 2 else 0.0) if completed else None,
-        "mean_test_gain": mean(row["test_gain"] for row in completed) if completed else None,
-        "std_test_gain": (stdev([row["test_gain"] for row in completed]) if len(completed) >= 2 else 0.0) if completed else None,
+        "mean_test": mean(row["test"] for row in completed) if all("test" in row for row in completed) and completed else None,
+        "std_test": (stdev([row["test"] for row in completed]) if len(completed) >= 2 else 0.0) if completed and all("test" in row for row in completed) else None,
+        "mean_test_gain": mean(row["test_gain"] for row in completed) if completed and all("test_gain" in row for row in completed) else None,
+        "std_test_gain": (stdev([row["test_gain"] for row in completed]) if len(completed) >= 2 else 0.0) if completed and all("test_gain" in row for row in completed) else None,
         "test_metrics_summary": test_metrics_summary,
         "mean_decisions": mean(row["decision_count"] for row in rows),
         "mean_train_attempts": mean(row["train_attempts"] for row in rows),
@@ -293,8 +305,11 @@ def compare(reference, candidate, kind="general", include_test=True):
 
 def save_comparison(reference_path, candidate, folder: Path, kind="general"):
     reference = json.loads(reference_path.read_text(encoding="utf-8"))
-    result = compare(reference, candidate, kind)
+    outer = candidate.get("metric") == "MAE" and candidate.get("suite_purpose") == "policy_selection"
+    result = compare(reference, candidate, kind, include_test=not outer)
     write_json(folder / "comparison.json", result)
+    if outer:
+        return result
     reference_id = result["reference"]["evaluation_id"]
     candidate_id = result["candidate"]["evaluation_id"]
     lines = [f"# Paired evaluation · {result['suite_id']}", "",

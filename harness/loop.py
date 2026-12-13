@@ -57,7 +57,7 @@ class UnifiedAgentLoop:
     def _memory(self, turn, remaining, error_type, moment="before"):
         state = self.state
         return working_memory(state.task, state.run_id, state.records, state.stage, turn,
-                              state.config.stage_turns, round(max(0, remaining), 3),
+                              state.config.stage_turns, None if remaining == float("inf") else round(max(0, remaining), 3),
                               error_type, state.config.target_validation, moment)
 
     def _step(self, allowed, instruction, observations, turn, remaining):

@@ -1,4 +1,4 @@
-"""One bounded DeepMove NYC study, with no final-test execution."""
+"""One bounded strategy study, with no final-test execution."""
 import argparse
 import json
 from pathlib import Path
@@ -19,6 +19,11 @@ from .writeback import read_gated
 
 
 def prepare_suites(args, task):
+    if task.model == "MulT-TTE":
+        from eval_harness.porto import suites as porto_suites
+        prepared = porto_suites(args, task)
+        check_suite_roles(*prepared)
+        return prepared
     suites = []
     for role in ("diagnosis", "selection", "final"):
         raw = read_json(DEFAULT_SUITE.with_name(f"foursquare_nyc_joint76_{role}.json"))
@@ -70,9 +75,15 @@ def run_workflow(args):
     suites = prepare_suites(args, result.selection)
     criteria = DEFAULT_SUITE.with_name(
         "criteria_joint76.json" if args.gate == "fixed" else "criteria_joint76_adaptive.json")
+    porto = result.selection.model == "MulT-TTE"
+    if porto:
+        criteria = DEFAULT_SUITE.with_name("criteria_porto_" + args.gate + ".json")
     identity = {"candidates_per_round": CANDIDATES_PER_ROUND, "suites": [s.model_dump(mode="json") for s in suites],
                 "source": harness_source(), "criteria": read_json(criteria),
                 "device": args.gpu_id, "endpoint_hash": digest_json(provider.base_url)}
+    if porto:
+        from eval_harness.porto import protocol
+        identity["porto_protocol"] = protocol()
     base = args.output_dir.resolve() / digest_json(identity)
     registry = base / "real"
     output = base / "workflows" / uuid4().hex
@@ -85,9 +96,17 @@ def run_workflow(args):
         path = output / f"{role}_suite.json"
         write_json(path, suite.model_dump(mode="json"))
         paths.extend([f"--{role}-suite", str(path)])
+    if porto:
+        from eval_harness.porto import partitions, source_dir
+        write_json(output / "trajectory_ids.json", partitions(source_dir(args.data_root)))
     memory = registry / "gated.json"
     prior = memory if memory.is_file() else None
     parent = active_policy(registry)
+    if porto:
+        write_json(output / "initial_policy.json", parent.model_dump(mode="json"))
+        write_json(output / "initial_memory.json", read_json(prior) if prior else None)
+        if prior:
+            prior = output / "initial_memory.json"
     options = argparse.Namespace(
         suite=output / "diagnosis_suite.json", backend="real", data_root=args.data_root,
         gpu_id=args.gpu_id, version=parent.policy_version, mock_fault=None, llm_model=args.llm_model,
@@ -98,6 +117,8 @@ def run_workflow(args):
     config = parse_args([*paths, "--diagnosis-report", str(diagnosis), "--backend", "real",
                          "--output-dir", str(base), "--rounds", str(args.rounds), "--criteria", str(criteria),
                          "--experience-retrieval", "--auto-writeback", "--candidates-per-round", str(CANDIDATES_PER_ROUND)])
+    if porto:
+        config.writeback_min_gain = 1.0
     config.data_root, config.gpu_id = args.data_root, args.gpu_id
     config.llm_base_url, config.save_weights = args.llm_base_url, args.save_weights
     config.distilled_experiences = prior
@@ -118,6 +139,11 @@ def run_workflow(args):
         last = Path(rounds[-1]["experience_writeback"]["path"])
         read_gated(last)
         write_json(memory, read_json(last))
+    if porto and success:
+        write_json(output / "frozen_policy.json", active_policy(registry).model_dump(mode="json"))
+        write_json(output / "frozen_memory.json", read_json(memory))
+        files = ("initial_policy", "initial_memory", "frozen_policy", "frozen_memory", "protocol", "final_suite")
+        freeze = {name: digest_json(read_json(output / (name + ".json"))) for name in files}
     weights = {}
     if rounds:
         last = rounds[-1]
@@ -128,6 +154,7 @@ def run_workflow(args):
             if "best_weights" in info:
                 weights[path.parent.parent.name] = str(path.parent / info["best_weights"])
     write_json(output / "workflow.json", {
+        **({"freeze": freeze} if porto and success else {}),
         "study": str(study / "study.json"), "initial_policy": parent.policy_version,
         "active_policy": summary["active_policy_version"], "rounds": len(rounds),
         "candidates_per_round": CANDIDATES_PER_ROUND, "candidate_audits": [str(study / p) for p in summary["candidate_audits"]],

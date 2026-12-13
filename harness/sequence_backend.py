@@ -17,9 +17,15 @@ class SequenceBackend:
         self.baseline = state.root / "artifacts/splits.json"
 
     def format_data(self):
-        if self.config.sample_users or self.config.fixed_partition:
+        outer = self.task.model == "MulT-TTE" and self.config.fixed_partition is not None
+        if outer and (self.task.dataset != "porto" or self.config.evaluation_purpose not in
+                      ("diagnosis", "policy_selection", "final_test")):
+            raise ValueError("Expected Porto evolution protocol.")
+        if self.config.sample_users or (self.config.fixed_partition and not outer):
             raise ValueError("These sequence files have no Joint76 user IDs. Use --sample-sequences.")
         files = self.files(self.config.formatted_input)
+        if outer:
+            del files["test"]
         for path in files.values():
             if not path.is_file():
                 raise ValueError(f"Missing sequence input: {path}")
@@ -63,7 +69,22 @@ class SequenceBackend:
                 raise ValueError("Invalid sequence metrics.")
             return data
         paths["split_info"] = root / "split_info.json"
+        if self.task.model == "MulT-TTE" and cfg.fixed_partition:
+            del paths["test"]
+            return read("validation"), {}, {k: self.state.relative(p) for k, p in paths.items()}
         return read("validation"), read("test"), {k: self.state.relative(p) for k, p in paths.items()}
+
+
+class TravelTimeBackend(SequenceBackend):
+    supported_datasets = ("porto", "chengdu")
+    split = "original train/val/test with city road network"
+
+    def files(self, root):
+        city = self.task.dataset
+        network = root / f"network-{city}"
+        return {**{s: root / f"{s}.npy" for s in ("train", "val", "test")},
+                "edges": network / f"{city}_edges_new_simplify.pkl",
+                "nodes": network / f"{city}_nodes_new.pkl"}
 
 
 class RecoveryBackend(SequenceBackend):

@@ -3,7 +3,7 @@
   "min_positive_case_fraction": 0.5,
   "max_case_validation_regression": 0.02,
   "max_mean_extra_tokens": 1500,
-  "max_mean_extra_seconds": 180.0,
+  "max_mean_extra_seconds": null,
   "max_baseline_validation_diff": 0.005,
   "gate_mode": "noise_aware",
   "calibration_seeds": 5,

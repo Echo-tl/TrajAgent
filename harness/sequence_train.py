@@ -138,6 +138,50 @@ def save(name, data):
     Path(name + ".json").write_text(json.dumps(data, allow_nan=False), encoding="utf8")
 
 
+def travel_time(data, cfg, device, weights):
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+
+    library = Path(__file__).resolve().parents[1] / "UniEnv/model_lib/MulT-TTE"
+    sys.path.insert(0, str(library))
+    from train.training_main import test_model, train_model
+    from utils.prepare import create_loss, create_model, load_datadict, load_datadoct_pre
+
+    args = SimpleNamespace(**cfg, dataset=data["dataset"], device=device, model="MulT_TTE",
+                           loss="smoothL1", data_path=str(Path(data["files"]["train"]).parent))
+    load_datadoct_pre(args)
+    args.data_config["batch_size"] = cfg["batch_size"]
+    limit = data["sample_sequences"]
+    inner_ids = None
+    if "test" not in data["files"]:
+        from eval_harness.porto import partitions
+        inner_ids = partitions(Path(args.data_path))["inner"]
+    loaders, args.scaler = load_datadict(args, ("train", "val"), limit, inner_ids=inner_ids)
+    model = create_model(args).to(device)
+    if any(cfg[k] != v for k, v in args.model_config.items() if k != "pad_token_id"):
+        raise ValueError("MulT-TTE architecture differs from the selected model configuration.")
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    with TemporaryDirectory(dir=".") as folder:
+        history = train_model(model, loaders, create_loss(args), optimizer, folder, args)
+        best = torch.load(Path(folder) / "best_model.pkl", map_location="cpu")
+        model.load_state_dict(best["model_state_dict"])
+        epoch = best["epoch"]
+        del best
+    save("validation", {k: history[epoch][k] for k in ("MAE", "MAPE", "RMSE")})
+    if weights:
+        torch.save(model.state_dict(), "weights.pt")
+    if inner_ids is not None:
+        save("split_info", dict(train=len(loaders["train"].dataset), validation=len(inner_ids),
+                                best_epoch=epoch + 1, epochs_run=len(history), history=history,
+                                early_stopped=len(history) < args.epochs))
+        return
+    test, _ = load_datadict(args, ("test",), limit)
+    save("test", test_model(model, test["test"], args, metrics_only=True))
+    save("split_info", dict(train=len(loaders["train"].dataset), validation=len(loaders["val"].dataset),
+                            test=len(test["test"].dataset), best_epoch=epoch + 1, epochs_run=len(history),
+                            early_stopped=len(history) < args.epochs, history=history))
+
+
 def main(manifest, device, seed, weights):
     random.seed(seed)
     np.random.seed(seed)
@@ -146,6 +190,8 @@ def main(manifest, device, seed, weights):
         raise RuntimeError("CUDA was requested but is unavailable.")
     cfg = json.loads(Path("model.json").read_text(encoding="utf8"))
     data = json.loads(Path(manifest).read_text(encoding="utf8"))
+    if data["model"] == "MulT-TTE":
+        return travel_time(data, cfg, device, weights)
     build = {"TrajBERT": recovery, "DSTPP": generation}[data["model"]]
     model, train, val, test_loader, run, info = build(data["files"], cfg, data["sample_sequences"], device)
     for epoch in range(cfg["epochs"]):

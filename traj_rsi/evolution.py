@@ -219,13 +219,17 @@ def pilot_suite(diagnosis, index):
     if diagnosis.purpose != "diagnosis":
         raise ValueError("Pilot screening requires diagnosis data.")
     cases = diagnosis.cases
+    updates = {"epochs": 1}
+    if diagnosis.model == "MulT-TTE":
+        from eval_harness.porto import protocol
+        updates = protocol()["pilot" if "-pilot-" in diagnosis.suite_id else "formal"]["screen"]
     offset = (index - 1) % len(cases)
     unique = {}
     for case in cases[offset:] + cases[:offset]:
         unique.setdefault(case.partition.sha256, case)
     return diagnosis.model_copy(update={
         "cases": list(unique.values())[:2],
-        "budget": diagnosis.budget.model_copy(update={"epochs": 1}),
+        "budget": diagnosis.budget.model_copy(update=updates),
     })
 
 

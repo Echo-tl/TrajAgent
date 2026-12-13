@@ -76,6 +76,172 @@
         "weight_decay": {"type": "float", "ge": 0, "le": 0.1, "default": 0.0005, "description": "L2 权重衰减系数，抑制过拟合。"}
       }
     },
+    "MulT-TTE": {
+      "task_category": "Trajectory_Prediction",
+      "task": "Travel_Time_Estimation",
+      "data_type": "gps",
+      "card": "references/models/MulT-TTE.md",
+      "harness": {
+        "backend": "travel_time",
+        "backend_task": "Travel_Time_Estimation",
+        "datasets": [
+          "porto",
+          "chengdu"
+        ],
+        "modes": [
+          "baseline",
+          "po"
+        ],
+        "metric_name": "MAE",
+        "higher_is_better": false,
+        "da_operators": [],
+        "default_proposals": [
+          {
+            "lr": 0.0005
+          },
+          {
+            "mask_rate": 0.3
+          }
+        ]
+      },
+      "legacy_model_id": "MulTTTE",
+      "reference": {
+        "candidate_datasets": [
+          "porto",
+          "chengdu"
+        ],
+        "candidate_modes": [
+          "baseline",
+          "po"
+        ],
+        "da_family": "none",
+        "paper_routes": []
+      },
+      "metric": {
+        "name": "MAE",
+        "higher_is_better": false,
+        "legacy_key": "MAE"
+      },
+      "parameter_source": "UniEnv/model_lib/MulT-TTE/utils/model_config.json",
+      "parameter_section": "MulT_TTE",
+      "parameters": {
+        "input_dim": {
+          "type": "int",
+          "default": 120,
+          "choices": [
+            120
+          ],
+          "description": "Combined feature width"
+        },
+        "seq_input_dim": {
+          "type": "int",
+          "default": 120,
+          "choices": [
+            120
+          ],
+          "description": "GRU input width"
+        },
+        "seq_hidden_dim": {
+          "type": "int",
+          "default": 128,
+          "choices": [
+            128
+          ],
+          "description": "GRU hidden size"
+        },
+        "seq_layer": {
+          "type": "int",
+          "default": 2,
+          "choices": [
+            2
+          ],
+          "description": "GRU layers"
+        },
+        "bert_hiden_size": {
+          "type": "int",
+          "default": 64,
+          "choices": [
+            64
+          ],
+          "description": "BERT hidden size"
+        },
+        "decoder_layer": {
+          "type": "int",
+          "default": 3,
+          "choices": [
+            3
+          ],
+          "description": "Decoder layers"
+        },
+        "decode_head": {
+          "type": "int",
+          "default": 1,
+          "choices": [
+            1
+          ],
+          "description": "Decoder heads"
+        },
+        "bert_hidden_layers": {
+          "type": "int",
+          "default": 4,
+          "choices": [
+            4
+          ],
+          "description": "BERT layers"
+        },
+        "bert_attention_heads": {
+          "type": "int",
+          "default": 8,
+          "choices": [
+            8
+          ],
+          "description": "BERT attention heads"
+        },
+        "batch_size": {
+          "type": "int",
+          "default": 48,
+          "gt": 0,
+          "description": "batch size"
+        },
+        "patience": {
+          "type": "int",
+          "default": 10,
+          "gt": 0,
+          "description": "patience"
+        },
+        "lr": {
+          "type": "float",
+          "default": 0.001,
+          "gt": 0,
+          "description": "lr"
+        },
+        "beta": {
+          "type": "float",
+          "default": 0.7,
+          "gt": 0,
+          "description": "beta",
+          "lt": 1
+        },
+        "mask_rate": {
+          "type": "float",
+          "default": 0.4,
+          "gt": 0,
+          "description": "mask rate",
+          "lt": 1
+        },
+        "loss_val": {
+          "type": "float",
+          "default": 300.0,
+          "gt": 0,
+          "description": "loss val"
+        }
+      },
+      "training_defaults": {
+        "epochs": 50,
+        "timeout_seconds": null,
+        "total_seconds": null
+      }
+    },
     "DeepTTE": {
       "task_category": "Trajectory_Prediction",
       "task": "Travel_Time_Estimation",
@@ -317,6 +483,184 @@
       "divisibility": [
         {"dividend": "embedding_dim", "divisor": "trans_attention_head"}
       ]
+    },
+    "ROTAN": {
+      "task_category": "Trajectory_Prediction",
+      "task": "Next_Location_Prediction",
+      "data_type": "checkin",
+      "card": "references/models/ROTAN.md",
+      "harness": null,
+      "reference": {"candidate_datasets": ["foursquare", "gowalla"], "candidate_modes": ["baseline", "da", "po", "joint"], "da_family": "checkin_operators", "paper_routes": []},
+      "metric": {"name": "Acc@5", "higher_is_better": true, "legacy_key": null},
+      "parameter_source": "https://github.com/ruiwenfan/ROTAN/blob/HEAD/train_nyc.sh",
+      "parameters": {
+        "poi-embed-dim": {"type": "int", "ge": 16, "le": 512, "default": 128, "description": "POI 嵌入维度。"},
+        "user-embed-dim": {"type": "int", "ge": 16, "le": 512, "default": 128, "description": "用户长期偏好嵌入维度。"},
+        "time-embed-dim": {"type": "int", "ge": 8, "le": 128, "default": 64, "description": "时间（旋转）嵌入维度。"},
+        "cat-embed-dim": {"type": "int", "ge": 8, "le": 256, "default": 128, "description": "POI 类别嵌入维度。"},
+        "node-attn-nhid": {"type": "int", "ge": 16, "le": 512, "default": 128, "description": "节点注意力隐层维度。"},
+        "transformer-nhid": {"type": "int", "ge": 128, "le": 2048, "default": 1024, "description": "Transformer 前馈层宽度。"},
+        "transformer-nlayers": {"type": "int", "ge": 1, "le": 8, "default": 4, "description": "Transformer 层数。"},
+        "transformer-nhead": {"type": "int", "ge": 1, "le": 8, "default": 2, "description": "Transformer 注意力头数。"},
+        "transformer-dropout": {"type": "float", "ge": 0, "lt": 1, "default": 0.3, "description": "Transformer Dropout 比例。"},
+        "neg-num": {"type": "int", "ge": 10, "le": 200, "default": 80, "description": "负采样数量。"},
+        "time-units": {"type": "int", "choices": [48, 96], "default": 96, "description": "一天的时间槽数，96 对应 15 分钟。"},
+        "batch": {"type": "int", "ge": 4, "le": 256, "default": 128, "description": "每步训练批大小，受 24 GB 显存限制。"},
+        "lr": {"type": "float", "gt": 0, "le": 0.1, "default": 0.001, "description": "峰值学习率。"},
+        "warmup-lr-init": {"type": "float", "gt": 0, "le": 0.01, "default": 0.0001, "description": "warmup 起点学习率。"},
+        "weight_decay": {"type": "float", "ge": 0, "le": 0.1, "default": 0.0008, "description": "L2 权重衰减系数。"}
+      }
+    },
+    "HierETA": {
+      "task_category": "Trajectory_Prediction",
+      "task": "Travel_Time_Estimation",
+      "data_type": "gps",
+      "card": "references/models/HierETA.md",
+      "harness": null,
+      "reference": {"candidate_datasets": ["porto", "chengdu"], "candidate_modes": ["baseline", "po"], "da_family": "none", "paper_routes": []},
+      "metric": {"name": "MAE", "higher_is_better": false, "legacy_key": null},
+      "parameter_source": "https://github.com/YuejiaoGong/HierETA/blob/HEAD/main.py",
+      "parameters": {
+        "lr": {"type": "float", "gt": 0, "le": 0.01, "default": 0.0001, "description": "Adam 学习率。"},
+        "batch_size": {"type": "int", "ge": 8, "le": 256, "default": 32, "description": "每步训练批大小。"},
+        "Lambda": {"type": "float", "gt": 0, "lt": 1, "default": 0.4, "description": "解码器中链路级与路段级预测的加权系数。"},
+        "win_size": {"type": "int", "ge": 1, "le": 9, "default": 3, "description": "路段自注意力的邻域窗口尺度。"}
+      }
+    },
+    "TERI": {
+      "task_category": "Trajectory_Recovery",
+      "task": "Trajectory_Recovery",
+      "data_type": "gps",
+      "card": "references/models/TERI.md",
+      "harness": null,
+      "reference": {"candidate_datasets": ["porto", "chengdu"], "candidate_modes": ["baseline", "po"], "da_family": "none", "paper_routes": []},
+      "metric": {"name": "Recall", "higher_is_better": true, "legacy_key": null},
+      "parameter_source": "https://github.com/yileccc/TERI/blob/HEAD/recovery_stage/train.py",
+      "parameters": {
+        "hidden_size": {"type": "int", "ge": 32, "le": 512, "default": 128, "description": "编码器隐层、傅里叶特征与时间编码维度。"},
+        "num_heads": {"type": "int", "ge": 1, "le": 16, "default": 4, "description": "多头注意力头数，需整除 hidden_size。"},
+        "num_layers": {"type": "int", "ge": 1, "le": 8, "default": 4, "description": "编码器与解码器层数。"},
+        "dropout": {"type": "float", "ge": 0, "lt": 1, "default": 0.1, "description": "Dropout 比例。"},
+        "lr": {"type": "float", "gt": 0, "le": 0.01, "default": 0.0003, "description": "Adam 学习率。"},
+        "batch_size": {"type": "int", "ge": 4, "le": 256, "default": 128, "description": "每步训练批大小。"},
+        "cl_weight": {"type": "float", "ge": 0, "le": 1, "default": 0.2, "description": "对比损失权重。"},
+        "ce_weight": {"type": "float", "gt": 0, "le": 5, "default": 1.0, "description": "位置恢复交叉熵权重。"},
+        "temperature": {"type": "float", "gt": 0, "le": 1, "default": 0.3, "description": "对比损失温度。"},
+        "warm_up_epochs": {"type": "int", "ge": 0, "le": 50, "default": 10, "description": "仅用交叉熵预热的轮数。"}
+      },
+      "divisibility": [{"dividend": "hidden_size", "divisor": "num_heads"}]
+    },
+    "MainTUL": {
+      "task_category": "Trajectory_Classification",
+      "task": "Trajectory_User_Linkage",
+      "data_type": "checkin",
+      "card": "references/models/MainTUL.md",
+      "harness": null,
+      "reference": {"candidate_datasets": ["foursquare", "brightkite"], "candidate_modes": ["baseline", "po"], "da_family": "model_internal_long_term", "paper_routes": []},
+      "metric": {"name": "Acc@5", "higher_is_better": true, "legacy_key": "Acc@5"},
+      "parameter_source": "https://github.com/Onedean/MainTUL/blob/HEAD/project/main.py",
+      "parameters": {
+        "embed_size": {"type": "int", "ge": 32, "le": 1024, "default": 512, "description": "签到嵌入与编码器维度，需整除 num_heads。"},
+        "num_heads": {"type": "int", "ge": 1, "le": 16, "default": 8, "description": "Transformer 注意力头数。"},
+        "num_layers": {"type": "int", "ge": 1, "le": 6, "default": 3, "description": "Transformer 编码层数。"},
+        "lr": {"type": "float", "gt": 0, "le": 0.1, "default": 0.001, "description": "初始学习率。"},
+        "batch_size": {"type": "int", "ge": 16, "le": 1024, "default": 512, "description": "每步训练批大小。"},
+        "temperature": {"type": "float", "ge": 0.1, "le": 20, "default": 10.0, "description": "互蒸馏温度。"},
+        "lambda_parm": {"type": "float", "ge": 1, "le": 20, "default": 10.0, "description": "蒸馏损失权重。"},
+        "long_term_num": {"type": "int", "ge": 0, "le": 16, "default": 8, "description": "长期历史增强覆盖的天数。"}
+      },
+      "divisibility": [{"dividend": "embed_size", "divisor": "num_heads"}]
+    },
+    "VOLUNTEER": {
+      "task_category": "Trajectory_Generation",
+      "task": "Trajectory_Generation",
+      "data_type": "checkin",
+      "card": "references/models/VOLUNTEER.md",
+      "harness": null,
+      "reference": {"candidate_datasets": ["foursquare"], "candidate_modes": ["baseline", "po"], "da_family": "none", "paper_routes": []},
+      "metric": {"name": "JSD", "higher_is_better": false, "legacy_key": null},
+      "parameter_source": "https://github.com/tsinghua-fib-lab/VOLUNTEER/blob/HEAD/main.py",
+      "parameters": {
+        "loc_emb_size": {"type": "int", "ge": 32, "le": 512, "default": 256, "description": "地点嵌入维度。"},
+        "tim_emb_size": {"type": "int", "ge": 32, "le": 512, "default": 256, "description": "时间嵌入维度。"},
+        "usr_emb_size": {"type": "int", "ge": 16, "le": 512, "default": 128, "description": "用户嵌入维度。"},
+        "d_model": {"type": "int", "ge": 16, "le": 256, "default": 64, "description": "内部注意力维度。"},
+        "encoder_rnn_hidden_size": {"type": "int", "ge": 64, "le": 1024, "default": 512, "description": "编码 RNN 隐层维度。"},
+        "decoder_rnn_hidden_size": {"type": "int", "ge": 64, "le": 1024, "default": 512, "description": "解码 RNN 隐层维度。"},
+        "latent_size": {"type": "int", "ge": 32, "le": 1024, "default": 512, "description": "VAE 隐变量维度。"},
+        "dropout": {"type": "float", "ge": 0, "lt": 1, "default": 0.2, "description": "Dropout 比例。"},
+        "poi_weight": {"type": "float", "ge": 0, "le": 1, "default": 0.1, "description": "POI 相关损失权重。"},
+        "learning_rate": {"type": "float", "gt": 0, "le": 0.01, "default": 1e-05, "description": "初始学习率。"},
+        "L2": {"type": "float", "ge": 0, "le": 0.1, "default": 1e-05, "description": "L2 权重衰减系数。"},
+        "gamma": {"type": "float", "gt": 0, "le": 1, "default": 0.5, "description": "StepLR 学习率衰减系数。"},
+        "batchsize": {"type": "int", "ge": 1, "le": 64, "default": 1, "description": "每步训练批大小，官方为 1。"}
+      }
+    },
+    "TrajGPT": {
+      "task_category": "Trajectory_Generation",
+      "task": "Trajectory_Generation",
+      "data_type": "gps",
+      "card": "references/models/TrajGPT.md",
+      "harness": null,
+      "reference": {"candidate_datasets": ["porto", "chengdu"], "candidate_modes": ["baseline", "po"], "da_family": "none", "paper_routes": []},
+      "metric": {"name": "Acc@5", "higher_is_better": true, "legacy_key": null},
+      "parameter_source": "https://github.com/ktxlh/TrajGPT/blob/HEAD/modules/model.py",
+      "parameters": {
+        "num_heads": {"type": "int", "ge": 1, "le": 8, "default": 2, "description": "注意力头数，需整除 4 倍 d_embed。"},
+        "num_layers": {"type": "int", "ge": 1, "le": 8, "default": 4, "description": "因果编码器层数。"},
+        "num_gaussians": {"type": "int", "ge": 1, "le": 10, "default": 3, "description": "到达时间与停留时长 GMM 的分量数。"},
+        "d_feedforward": {"type": "int", "ge": 16, "le": 256, "default": 32, "description": "解码器前馈层宽度。"},
+        "d_embed": {"type": "int", "ge": 8, "le": 128, "default": 32, "description": "单字段嵌入维度，模型维度为其 4 倍。"},
+        "train_batch_size": {"type": "int", "ge": 16, "le": 256, "default": 64, "description": "训练批大小。"},
+        "patience": {"type": "int", "ge": 5, "le": 100, "default": 50, "description": "早停耐心轮数。"}
+      }
+    },
+    "MMTEC": {
+      "task_category": "Trajectory_Representation",
+      "task": "Trajectory_Representation",
+      "data_type": "gps",
+      "card": "references/models/MMTEC.md",
+      "harness": null,
+      "reference": {"candidate_datasets": ["porto", "chengdu"], "candidate_modes": ["baseline", "po"], "da_family": "none", "paper_routes": []},
+      "metric": {"name": "Acc@1", "higher_is_better": true, "legacy_key": null},
+      "parameter_source": "https://github.com/Logan-Lin/MMTEC/tree/HEAD/config",
+      "parameters": {
+        "d_model": {"type": "int", "ge": 16, "le": 256, "default": 64, "description": "诱导注意力编码器维度，需整除 num_heads。"},
+        "num_heads": {"type": "int", "ge": 1, "le": 16, "default": 8, "description": "注意力头数。"},
+        "anchor_length": {"type": "int", "ge": 2, "le": 32, "default": 8, "description": "诱导点数量。"},
+        "hidden_size": {"type": "int", "ge": 32, "le": 512, "default": 128, "description": "编码器与损失投影隐层维度。"},
+        "output_size": {"type": "int", "ge": 16, "le": 256, "default": 64, "description": "单个视角输出向量维度。"},
+        "n": {"type": "int", "ge": 1, "le": 10, "default": 5, "description": "MEC 损失展开阶数。"},
+        "eps": {"type": "float", "gt": 0, "le": 2048, "default": 512.0, "description": "MEC 损失平方误差上界相关系数。"},
+        "batch_size": {"type": "int", "ge": 32, "le": 1024, "default": 512, "description": "预训练批大小。"},
+        "lr": {"type": "float", "gt": 0, "le": 1, "default": 0.1, "description": "预训练学习率。"},
+        "teacher_momentum": {"type": "float", "ge": 0.9, "lt": 1, "default": 0.996, "description": "教师网络动量更新系数。"}
+      },
+      "divisibility": [{"dividend": "d_model", "divisor": "num_heads"}]
+    },
+    "TrajGAT": {
+      "task_category": "Trajectory_Retrieval",
+      "task": "Trajectory_Retrieval",
+      "data_type": "gps",
+      "card": "references/models/TrajGAT.md",
+      "harness": null,
+      "reference": {"candidate_datasets": ["porto", "chengdu"], "candidate_modes": ["baseline", "po"], "da_family": "none", "paper_routes": []},
+      "metric": {"name": "HR@10", "higher_is_better": true, "legacy_key": null},
+      "parameter_source": "https://github.com/HuHaonan-CHN/TrajGAT/blob/HEAD/model_config.yaml",
+      "parameters": {
+        "d_model": {"type": "int", "ge": 16, "le": 256, "default": 32, "description": "图 Transformer 隐层与输出向量维度，需整除 num_head。"},
+        "num_head": {"type": "int", "ge": 1, "le": 16, "default": 8, "description": "注意力头数。"},
+        "num_encoder_layers": {"type": "int", "ge": 1, "le": 6, "default": 3, "description": "编码层数。"},
+        "encoder_dropout": {"type": "float", "ge": 0, "lt": 1, "default": 0.01, "description": "编码器 Dropout 比例。"},
+        "d_lap_pos": {"type": "int", "ge": 0, "le": 32, "default": 8, "description": "拉普拉斯位置编码维度。"},
+        "max_nodes": {"type": "int", "ge": 10, "le": 200, "default": 50, "description": "四叉树叶子节点最大轨迹点数。"},
+        "max_depth": {"type": "int", "ge": 5, "le": 50, "default": 50, "description": "四叉树最大深度。"},
+        "sample_num": {"type": "int", "ge": 5, "le": 50, "default": 20, "description": "排序损失每个锚点的采样数。"},
+        "alpha": {"type": "float", "gt": 0, "le": 64, "default": 16.0, "description": "排序损失中距离到相似度的缩放系数。"},
+        "init_lr": {"type": "float", "gt": 0, "le": 0.1, "default": 0.001, "description": "初始学习率。"},
+        "train_batch_size": {"type": "int", "ge": 1, "le": 32, "default": 2, "description": "训练批大小。"}
+      },
+      "divisibility": [{"dividend": "d_model", "divisor": "num_head"}]
     }
   }
 }

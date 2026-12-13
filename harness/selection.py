@@ -128,6 +128,24 @@ def validate_catalog(catalog):
         configured = None
         if source and source.endswith(".json"):
             configured = read_json(ROOT / source)
+            if "parameter_section" in entry:
+                configured = configured[entry["parameter_section"]]
+            if name == "MulT-TTE":
+                cities = read_json((ROOT / source).with_name("data_config.json"))
+                batches = {c["batch_size"] for c in cities.values()}
+                if batches != {defaults["batch_size"]}:
+                    raise ValueError("MulT-TTE batch size differs from the city configuration.")
+                module = ast.parse((ROOT / source).parents[1].joinpath("main.py").read_text(encoding="utf8"))
+                for node in ast.walk(module):
+                    if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "add_argument":
+                        for flag in node.args:
+                            if isinstance(flag, ast.Constant) and flag.value.startswith("--"):
+                                for kw in node.keywords:
+                                    if kw.arg == "default":
+                                        configured[flag.value[2:]] = ast.literal_eval(kw.value)
+                configured["batch_size"] = defaults["batch_size"]
+                if entry["training_defaults"]["epochs"] != configured["epochs"]:
+                    raise ValueError("MulT-TTE epoch budget differs from main.py.")
         elif name == "LIMP":
             # Read the literal defaults without importing the legacy LLM stack.
             module = ast.parse((ROOT / source).read_text(encoding="utf-8"))

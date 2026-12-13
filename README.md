@@ -201,6 +201,11 @@ mean net gains to remain nonnegative. This is an exploratory rule, not a signifi
 See `calibration.json`, `initial_decision.json` (when confirmed) and `decision.json`.
 The standalone evolution command retains fixed criteria unless given the adaptive JSON.
 
+Both selector modes log the candidate minus reference mean elapsed time per case in
+`mean_seconds_delta`. The default `max_mean_extra_seconds` is `null` (also used when omitted).
+Set a nonnegative number of seconds to reject candidates above that limit. Zero permits
+no increase. Token budgets and run timeouts are independent of this setting.
+
 ### TrajRSI experiments
 
 Run both retrieval arms from this checkout with the same endpoint and WSL

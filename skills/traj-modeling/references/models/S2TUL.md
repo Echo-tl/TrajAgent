@@ -3,6 +3,7 @@
 - **任务大类**：轨迹分类（`Trajectory_Classification`）
 - **子任务**：轨迹用户关联（`Trajectory_User_Linkage`, TUL）
 - **数据类别**：签到轨迹（`checkin`）｜推荐数据集：`Foursquare`、`Brightkite`
+- **Baseline 角色**：POI 轨迹用户关联的**首选**模型（WSDM 2023，OpenAlex 引用 37）。备选为 [MainTUL](MainTUL.md)。官方仓库：[LIWEIDENG0830/S2TUL](https://github.com/LIWEIDENG0830/S2TUL)。
 - **论文模式与接入候选**：TrajAgent 表 2 在 Foursquare、Brightkite 报告 `baseline` / `da` / `po` / `joint`。
 - **评测指标**：TrajAgent 表 2 为 `Hit@5`，表 1 与旧 UniEnv 结果键为 `Acc@5`，均越高越好。
 - **当前接入状态**：参考选型，尚未注册到当前 Harness（原仓库脚本：`UniEnv/base_model/S2TUL.sh`、`UniEnv/param_optimize/base_model/S2TUL.sh`）
@@ -18,11 +19,27 @@ S2TUL（Semi-Supervised Trajectory-User Linking）是面向匿名签到轨迹用
 ## 二、输入数据与数据增强方式
 
 - **输入格式**：带用户身份标签（含少量未标注轨迹）的签到 POI 序列数据（`Foursquare`、`Brightkite`）。
-- **数据增强（DA）**：TrajAgent 表 2 报告训练集签到增强结果。当前 Harness 尚无 S2TUL 增强执行入口。
+- **数据增强（DA）**：**模型不内置增强，也不强制需要**。TrajAgent 表 2 报告了训练集签到增强的收益，因此 `da` / `joint` 是可选实验。增强只作用于训练轨迹。轨迹图依赖轨迹间的时空邻近关系，增强后须重建轨迹关系图。当前 Harness 尚无 S2TUL 增强执行入口。
 
 ---
 
-## 三、可调超参数与含义说明
+## 三、官方训练预算
+
+| 项目 | 值 | 出处 |
+|---|---|---|
+| epochs | 200 | [config.py](https://github.com/LIWEIDENG0830/S2TUL/blob/HEAD/config.py) |
+| 早停 | 无。每轮验证，验证集 Acc@1 刷新最高时保存最佳模型 | [batched_main.py](https://github.com/LIWEIDENG0830/S2TUL/blob/HEAD/batched_main.py) |
+| batch size | 64（`batched_main`） | config.py |
+| 优化器 / 学习率 | Adam，lr 1e-3，weight_decay 1e-4。注释说明 `batched_main` 应使用更小的学习率 | config.py、batched_main.py |
+| 其他 | `hidden_size` 32、`dropout` 0.1、`alpha_t` 0.8、`tau` 1、`gamma` 0.9、`steps` 30、`m` 1（稀疏性实验比例） | config.py |
+| 数据 | 仓库只带 Foursquare NYC（108 用户）。其他数据集因文件过大未上传 | [README](https://github.com/LIWEIDENG0830/S2TUL/blob/HEAD/README.md) |
+| 硬件、训练耗时 | 未给出。论文训练时长未核实 | — |
+
+不同模型变体对应不同入口脚本：`batched_main.py` 为 S2TUL-R，`batched_main_with_spatioinfo.py` 为 S2TUL-HRS，`batched_main_with_spatiotemporalinfo.py` 为 S2TUL-HRST。作者按数据集设置空间阈值 `spatio`：Foursquare 500、Brightkite 700、Gowalla 1500（单位米）。代码输出 ACC@1/5/10 以及 Macro-F、Macro-P、Macro-R。
+
+---
+
+## 四、可调超参数与含义说明
 
 > 对齐 `UniEnv/etc/model_config/S2TUL.json` 与 `param_optimize/utils/params.py`。
 
@@ -37,7 +54,7 @@ S2TUL（Semi-Supervised Trajectory-User Linking）是面向匿名签到轨迹用
 
 ---
 
-## 四、约束条件
+## 五、约束条件
 
 1. 仅适用于签到轨迹（`checkin`）的轨迹用户关联（TUL）任务。
 2. 调整 `spatio` / `temporal` 会改变轨迹关系图稠密度：阈值过大可能导致图过稠密引入噪声边，过小则图过稀疏失去半监督传播效果。

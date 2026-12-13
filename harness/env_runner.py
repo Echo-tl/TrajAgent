@@ -15,7 +15,7 @@ class ExecutionError(RuntimeError):
 class EnvRunner:
     def __init__(self, state):
         self.state = state
-        self.deadline = monotonic() + state.config.total_seconds
+        self.deadline = monotonic() + (state.config.total_seconds or float("inf"))
 
     def remaining(self):
         return self.deadline - monotonic()
@@ -56,8 +56,8 @@ class EnvRunner:
             except OSError as error:
                 raise ExecutionError("runtime_error", str(error)) from error
             try:
-                timeout = min(config.timeout_seconds, self.remaining()) if train else self.remaining()
-                process.wait(timeout=max(0, timeout))
+                timeout = min(config.timeout_seconds, self.remaining()) if train and config.timeout_seconds else self.remaining()
+                process.wait(timeout=None if timeout == float("inf") else max(0, timeout))
             except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
                 if os.name == "posix":
                     try:

@@ -1,0 +1,50 @@
+{
+  "sample_seed": 42,
+  "seeds": {
+    "diagnosis": [
+      10
+    ],
+    "policy_selection": [
+      20,
+      21
+    ],
+    "calibration_start": 30,
+    "confirmation_start": 40,
+    "final_test": [
+      100,
+      101,
+      102
+    ]
+  },
+  "final_budget": {
+    "epochs": 50
+  },
+  "pilot": {
+    "diagnosis": {
+      "sample_sequences": 1024,
+      "epochs": 2
+    },
+    "policy_selection": {
+      "sample_sequences": 1024,
+      "epochs": 2
+    },
+    "screen": {
+      "sample_sequences": 512,
+      "epochs": 1
+    }
+  },
+  "formal": {
+    "diagnosis": {
+      "sample_sequences": 20000,
+      "epochs": 20
+    },
+    "policy_selection": {
+      "sample_sequences": 20000,
+      "epochs": 20
+    },
+    "screen": {
+      "sample_sequences": 10000,
+      "epochs": 5
+    }
+  }
+}

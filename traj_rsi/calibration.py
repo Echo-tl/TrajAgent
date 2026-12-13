@@ -18,6 +18,15 @@ def seed_block(suite, criteria, phase, round_index=1):
     if phase == "confirmation":
         first += count + (round_index - 1) * criteria.additional_seeds
         count = criteria.additional_seeds
+    if suite.model == "MulT-TTE":
+        from eval_harness.porto import protocol
+        seeds = protocol()["seeds"]
+        first = seeds[phase + "_start"]
+        if phase == "confirmation":
+            first += (round_index - 1) * count
+        end = seeds["confirmation_start"] if phase == "calibration" else min(seeds["final_test"])
+        if first + count > end:
+            raise ValueError("Porto seed blocks would overlap.")
     partitions = {c.partition.sha256: c.partition for c in suite.cases}
     cases = [dict(case_id=f"{phase}-{i}-{seed}", partition=partition, seed=seed)
              for i, partition in enumerate(partitions.values())

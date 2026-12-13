@@ -80,7 +80,7 @@ Reply with a single valid JSON object and nothing else:
 {
   "diagnostic_id": "ID of the diagnostic finding supporting the edit, or null if none applies. Multi-candidate screening uses measured diagnosis gains.",
   "rationale": "Concise root-cause diagnosis grounded in the evidence and prior ledger.",
-  "expected_effect": "Specific measurable improvement expected on validation Recall@5, reliability, or cost.",
+  "expected_effect": "Specific measurable improvement expected on the task validation metric, reliability, or cost.",
   "changes": {
     "<allowed_field>": "<new_value>"
   }
@@ -297,7 +297,7 @@ def training_evidence(rows, scope, parent):
         stage = row.get("stage")
         if (row.get("suite_purpose") != "diagnosis"
                 or row.get("scope") != scope or row.get("policy_version") != parent.policy_version
-                or not key or row.get("da_enabled") != parent.da_enabled
+                or not key or (scope.get("model") != "MulT-TTE" and row.get("da_enabled") != parent.da_enabled)
                 or stage not in ("optimize_da", "optimize_po")
                 or row.get("outcome") not in ("improved", "regressed", "tied")
                 or row.get("validation") is None or row.get("baseline_validation") is None):
@@ -401,6 +401,8 @@ def propose_with_llm(
             for e in relevant_ledger[-8:]
         ],
     }
+    if suite.model == "MulT-TTE":
+        user_payload["objective"] = "PO only. Minimize Porto MAE in seconds. Positive gains mean lower MAE. Keep DA settings unchanged."
     if suite.mode in ("da", "joint"):
         user_payload["active_da_operators"] = list(da_operator_names(parent))
     if round_candidates:
@@ -450,6 +452,8 @@ def propose_with_llm(
             elif not set(changes.keys()) <= set(EVOLVABLE_FIELDS):
                 unknown = sorted(set(changes.keys()) - set(EVOLVABLE_FIELDS))
                 error_msg = f"Unsupported policy field(s) in `changes`: {unknown}. Allowed: {list(EVOLVABLE_FIELDS)}."
+            elif suite.mode == "po" and set(changes) & MODULE_FIELDS["da_selection"]:
+                error_msg = "PO-only studies cannot change DA settings."
             elif "da_enabled" in changes and (not can_toggle or len(changes) != 1):
                 error_msg = "Toggle da_enabled alone in joint mode with active-stage evidence from two partitions."
             elif not rationale or not expected:

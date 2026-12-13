@@ -3,6 +3,7 @@
 - **任务大类**：轨迹检索（`Trajectory_Retrieval`）
 - **子任务**：轨迹相似度检索（`Trajectory_Retrieval`）
 - **数据类别**：GPS 轨迹（`gps`）｜推荐数据集：`Porto`、`Chengdu`
+- **Baseline 角色**：GPS 轨迹检索的**首选**模型（ICDE 2023，OpenAlex 引用 163），完全不依赖路网。备选为 [TrajGAT](TrajGAT.md)。官方仓库：[changyanchuan/TrajCL](https://github.com/changyanchuan/TrajCL)，论文 [arXiv:2210.05155](https://arxiv.org/abs/2210.05155)。作者在 README 里推荐其后续工作 TSMini，但飞书基线表指定的是 TrajCL。
 - **论文模式与接入候选**：模型论文报告在 Porto、Chengdu 上的检索实验，`po` 为待验证接入候选。
 - **评测指标**：模型论文的独立检索用平均排名（越低越好），微调检索用 `HR@5`（越高越好）。旧 UniEnv 读取 `Hit@5`。
 - **当前接入状态**：参考选型，尚未注册到当前 Harness（原仓库脚本：`UniEnv/param_optimize/base_model/TrajCL.sh`）
@@ -18,11 +19,29 @@ TrajCL（Contrastive Trajectory Learning）是面向**GPS 轨迹相似度计算�
 ## 二、输入数据与数据增强方式
 
 - **输入格式**：连续采样的 GPS 坐标轨迹（经空间网格划分后同时输入空间坐标与结构网格特征，典型数据集为 `Porto`、`Chengdu`）。
-- **数据增强（DA）**：模型内训练构造对比视图。接入候选的 `po` 针对其 Transformer 与表征维度。
+- **数据增强（DA）**：**不需要外部增强，增强是模型内置的**。训练时对同一条轨迹生成两个视图，默认视图一为点掩码（`mask`，`traj_mask_ratio` 0.3），视图二为子轨迹裁剪（`subset`，保留比例 `traj_subset_ratio` 0.7）。另有简化（`simplify`，`traj_simp_dist` 100 米）、平移（`shift`，`traj_shift_dist` 200 米）和恒等（`straight`）三种变换可选，见 `utils/traj.py`。接入候选的 `po` 针对其 Transformer 与表征维度，也可以把视图组合与比例当作调参对象，不要再叠加外部轨迹增强。
 
 ---
 
-## 三、可调超参数与含义说明
+## 三、官方训练预算
+
+| 项目 | 值 | 出处 |
+|---|---|---|
+| epochs | 最多 20 | [config.py](https://github.com/changyanchuan/TrajCL/blob/HEAD/config.py)、[论文](https://arxiv.org/abs/2210.05155) |
+| 早停 | 连续 5 轮损失无改善即停（`trajcl_training_bad_patience`） | config.py、论文 |
+| batch size | 128 | config.py |
+| 优化器 / 学习率 | Adam，lr 0.001，每 5 轮衰减一半（`gamma` 0.5） | config.py、论文 |
+| 对比学习 | MoCo 队列 2048，温度 0.05，投影维度为序列嵌入维度的一半 | config.py |
+| 微调（拟合启发式距离） | 30 轮，patience 10，lr 1e-4，weight_decay 1e-4 | config.py |
+| 轨迹长度与网格 | 保留 20 到 200 点的轨迹，网格边长 100 米，网格缓冲 500 米 | config.py |
+| 硬件 | 32 核 Intel Xeon、NVIDIA Tesla V100、64 GB 内存 | 论文实验节 |
+| 训练耗时 | Porto、训练集 10 万条时约 181 秒一轮，18 轮累计约 3275 秒，约 55 分钟 | 论文图 5(a) |
+
+运行：`python train.py --dataset porto`。依赖 PyTorch Geometric 系列包，旧版 PyTorch 下安装容易失败，README 的 FAQ 给了按轮子安装的办法。
+
+---
+
+## 四、可调超参数与含义说明
 
 > 对齐 `UniEnv/etc/model_config/TrajCL.json` 与 `param_optimize/utils/params.py`。
 
@@ -33,10 +52,12 @@ TrajCL（Contrastive Trajectory Learning）是面向**GPS 轨迹相似度计算�
 | `trans_attention_layer` | `int` | `2` | `[1, 2, 3, 4]` | Transformer 编码器层数；更深层数可融合长轨迹全局结构，但会显著增大编码延迟。 |
 | `embedding_dim` | `int` | `128` | `[32, 64, 128, 256]` | 空间与结构特征联合嵌入维度（也是最终检索向量维度）；增大可提升细粒度区分度，同时增加检索存储与计算开销。 |
 
+官方 `config.py` 的默认值与上表（本地 UniEnv 配置）不同：`trans_attention_head` 为 4、`seq_embedding_dim` 为 256、`trans_attention_dropout` 为 0.1、`trans_attention_layer` 为 2。复现论文数字以官方值为准。
+
 ---
 
-## 四、约束条件
+## 五、约束条件
 
-1. **硬结构约束**：`embedding_dim % trans_attention_head == 0`。当前候选维度均不能被 3 整除，故搜索枚举保留 2、4。 [TrajCL 实现](https://github.com/changyanchuan/TrajCL/blob/master/model/dual_attention.py#L23-L33)
+1. **硬结构约束**：`embedding_dim % trans_attention_head == 0`。当前候选维度均不能被 3 整除，故搜索枚举保留 2、4。 [TrajCL 实现](https://github.com/changyanchuan/TrajCL/blob/HEAD/model/dual_attention.py#L23-L33)
 2. 仅适用于 `gps` 轨迹相似度检索与向量表征任务；PO 属于接入候选。
 3. 按检索实验设置选指标并保留其方向。 [TrajCL 论文 §V](https://people.eng.unimelb.edu.au/jianzhongq/papers/ICDE2023_TrajCL.pdf#page=7)

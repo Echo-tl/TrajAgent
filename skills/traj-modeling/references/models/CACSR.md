@@ -3,6 +3,7 @@
 - **任务大类**：轨迹表示（`Trajectory_Representation`）
 - **子任务**：签到轨迹对比表征（`Trajectory_Representation`）
 - **数据类别**：签到轨迹（`checkin`）｜推荐数据集：`Foursquare`、`Gowalla`
+- **Baseline 角色**：POI 通用轨迹表征的**首选**模型（AAAI 2023，OpenAlex 引用 25）。GPS 方向对应 [MMTEC](MMTEC.md)。官方仓库：[LetianGong/CACSR](https://github.com/LetianGong/CACSR)。
 - **论文模式与接入候选**：TrajAgent 表 1 在 Foursquare 报告 `baseline` / `da` / `po` / `joint`。Gowalla 为待验证候选。
 - **评测指标**：`Acc@5`（下游预测/TUL 表征评测准确率，越高越好）
 - **当前接入状态**：参考选型，尚未注册到当前 Harness（原仓库脚本：`UniEnv/base_model/CACSR.sh`、`UniEnv/param_optimize/base_model/CACSR.sh`）
@@ -18,11 +19,29 @@ CACSR（Contrastive Pre-training for Check-in Sequence Representation）是面�
 ## 二、输入数据与数据增强方式
 
 - **输入格式**：包含用户 ID、POI ID、时间戳及经纬度的签到序列（`Foursquare`、`Gowalla`）。
-- **数据增强（DA）**：TrajAgent 表 1 报告 Foursquare 的训练增强结果。当前 Harness 尚无 CACSR 增强执行入口。
+- **数据增强（DA）**：**模型内置隐空间对抗扰动，不强制需要外部增强**。配置项 `adv=1` 时，在嵌入空间加小幅噪声（`loc_noise_sigma` 等为 0.01、`pos_eps` 与 `neg_eps` 为 0.5）生成假正样本和难辨真样本，不手工删改原始轨迹。TrajAgent 表 1 报告了 Foursquare 上外部签到增强的收益，所以 `da` / `joint` 仍是可选实验，但只能作用于训练序列。当前 Harness 尚无 CACSR 增强执行入口。
+- **官方数据**：Gowalla、Foursquare NYC、Foursquare 雅加达（JKT）。预处理要求历史时间不超过 120 天，过滤少于 10 条记录的用户和少于 10 次访问的地点。
 
 ---
 
-## 三、可调超参数与含义说明
+## 三、官方训练预算
+
+以下为 NYC 位置预测配置 `config/CACSR_nyc_LP.conf`，其他数据集和 TUL 任务另有配置文件。
+
+| 项目 | 值 | 出处 |
+|---|---|---|
+| epochs | 最多 100 | [config/CACSR_nyc_LP.conf](https://github.com/LetianGong/CACSR/blob/HEAD/config/CACSR_nyc_LP.conf) |
+| 早停 | 有，`patience` 为 10 | 同上、[train_CACSR.py](https://github.com/LetianGong/CACSR/blob/HEAD/train_CACSR.py) |
+| batch size | 4（`train_batch`、`val_batch`、`test_batch`、`batch_size` 均为 4） | conf |
+| 优化器 / 学习率 | Adam（`amsgrad=True`），lr 1e-3，`regularization` 1e-5 | conf、train_CACSR.py |
+| 模型默认 | `loc_emb_size` 256、`tim_emb_size` 256、`user_emb_size` 1024、`hidden_size` 512、`num_layers` 3、`dropout_rate_1/2` 0.5、`tau` 4、`self_weight` 0.05、`rnn_type` BiLSTM | conf |
+| 硬件、训练耗时 | 未给出。论文训练时长未核实 | — |
+
+注意：本地 `UniEnv/etc/model_config/CACSR.json` 的默认值（`user_emb_size` 256、`hidden_size` 256）与官方 NYC 配置（1024、512）不同。复现论文数字以官方配置为准，下方表格沿用本地配置，以便与 Harness 对齐。
+
+---
+
+## 四、可调超参数与含义说明
 
 > 对齐 `UniEnv/etc/model_config/CACSR.json` 与 `param_optimize/utils/params.py`。
 
@@ -36,7 +55,7 @@ CACSR（Contrastive Pre-training for Check-in Sequence Representation）是面�
 
 ---
 
-## 四、约束条件
+## 五、约束条件
 
 1. 适用于 `checkin` 签到轨迹通用表征学习；若目标是 GPS 连续轨迹相似度检索表征，应选用 `TrajCL`。
 2. 对比学习预训练与下游评测均须严格在训练集内部执行增强，避免验证/测试集泄漏。
