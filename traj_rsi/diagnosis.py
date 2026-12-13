@@ -9,6 +9,7 @@ from eval_harness.suite import digest_json
 from harness.backend import config_diff, read_model_config
 from harness.memory import read_run, task_key
 from harness.schemas import Stage
+from . import porto_learning
 
 
 RULES = {
@@ -43,6 +44,11 @@ RULES = {
         "suggestion": "Use the linked training log to distinguish environment failure from parameter failure.",
     },
 }
+
+
+for name, (observation, hypothesis, suggestion) in porto_learning.RULES.items():
+    RULES[name] = dict(module="po_proposal", observation=observation,
+                       hypothesis=hypothesis, suggestion=suggestion)
 
 
 def read_json(path):
@@ -116,6 +122,15 @@ def extract_run(root, case_id, version=None, provider_model=None, protocol=None,
             action = json.dumps([stage, parent_id, chosen, trial.augmentation], sort_keys=True)
         earlier = by_action.get(action) if action else None
         repeated = earlier if earlier and earlier["outcome"] in ("regressed", "tied") else None
+        learning = False
+        if task.model == "MulT-TTE" and actual == "diagnosis" and trial and trial.status == "success":
+            path = root / "artifacts/experiments" / trial.exp_id / "split_info.json"
+            if path.is_file():
+                info = read_json(path)
+                history = info["history"]
+                learning = (len(history) >= 2 and not info["early_stopped"]
+                            and info["best_epoch"] == len(history)
+                            and history[-1]["MAE"] <= .99 * history[-2]["MAE"])
         recorded = step["recorded_retrieval"] or {}
         feedback = step["recorded_feedback"] or {}
         rows.append({
@@ -143,6 +158,7 @@ def extract_run(root, case_id, version=None, provider_model=None, protocol=None,
             "parent_config_sha256": digest_json(parent_config) if parent_config is not None else None,
             "augmentation": trial.augmentation if trial else None,
             "parent_augmentation": parent.augmentation if parent else None,
+            "still_learning": learning,
             "validation": score, "parent_validation": parent_score, "gain": delta, "outcome": outcome,
             "effective_changes": changes, "repeats_step_id": repeated["step_id"] if repeated else None,
             "experiment_log": trial.artifacts.get("log") if trial else None,
@@ -205,6 +221,8 @@ def identify_patterns(rows):
                 others = [row for row in trials if row["outcome"] != "regressed"]
                 if operator and len(regressed) > sum(row["outcome"] == "improved" for row in trials):
                     findings.append(("da_operator_regression", operator, regressed, others))
+        if dict(scope).get("model") == "MulT-TTE" and stage == Stage.OPTIMIZE_PO.value:
+            findings.extend(porto_learning.findings(group))
         for rule, subject, hits, counterexamples in findings:
             if not hits:
                 continue

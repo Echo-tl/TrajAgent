@@ -221,8 +221,8 @@ def pilot_suite(diagnosis, index):
     cases = diagnosis.cases
     updates = {"epochs": 1}
     if diagnosis.model == "MulT-TTE":
-        from eval_harness.porto import protocol
-        updates = protocol()["pilot" if "-pilot-" in diagnosis.suite_id else "formal"]["screen"]
+        from eval_harness.porto import protocol, tier_for
+        updates = protocol()[tier_for(diagnosis)]["screen"]
     offset = (index - 1) % len(cases)
     unique = {}
     for case in cases[offset:] + cases[:offset]:
@@ -341,6 +341,7 @@ def cycle(args):
     ]
     latest_trace_rows = list(initial_trace_rows)
     evidence_dirs = []
+    rejection_history = []
     proposer_tokens = max(PROPOSER_MAX_TOKENS, int(selection.llm_extra_body.get("max_tokens", PROPOSER_MAX_TOKENS))
                           if proposer_model == selection.llm_model else PROPOSER_MAX_TOKENS)
     summary = {"study_id": study_id, "backend": args.backend, "max_rounds": args.rounds,
@@ -384,6 +385,12 @@ def cycle(args):
                          2 if index > 1 else max_edits)
         audit["max_policy_edits"] = edit_limit
         candidates = []
+        memory = None
+        if selection.model == "MulT-TTE" and use_feedback:
+            from .porto_learning import study_memory
+            memory = study_memory(latest_trace_rows, rejection_history)
+            audit["study_memory"] = memory
+            write_json(output / f"study_memory_round_{index}.json", memory)
         if proposer_mode == "llm":
             sim_ledger = read_sim_ledger(registry) if use_feedback else ()
             for slot in range(1, candidate_count + 1):
@@ -392,7 +399,7 @@ def cycle(args):
                 try:
                     proposal = propose_with_llm(
                         report, selection, parent, criteria, history,
-                        sim_ledger=sim_ledger, trace_rows=latest_trace_rows,
+                        sim_ledger=sim_ledger, trace_rows=latest_trace_rows, study_memory=memory,
                         proposer_model=proposer_model, proposer_base_url=proposer_base_url,
                         round_candidates=candidates, audit=record["attempts"],
                         max_policy_edits=edit_limit,
@@ -436,6 +443,9 @@ def cycle(args):
         }
         write_json(audit_path, audit)
         append_sim_entry(registry, patch, decision, selection)
+        if decision["acceptance_status"] == "rejected":
+            rejection_history.append(dict(round_index=index, patch_id=patch.patch_id,
+                                          changes=policy_diff(parent, patch.changes), status="rejected"))
         print(f"Round {index} {decision['acceptance_status']}: {root / 'decision.json'}", flush=True)
         summary["remaining_train_calls"] -= decision["train_calls"]
         entry = {**decision, "decision_path": str(root / "decision.json"),
@@ -479,6 +489,10 @@ def cycle(args):
             best = max(retained, decision["reference_score"], summary.get("best_retained_score", retained))
             summary["best_retained_score"] = best
             criteria = criteria.model_copy(update={"best_retained_score": best})
+        if memory is not None and collect_evidence and rows is not None:
+            snapshot = study_memory(latest_trace_rows, rejection_history)
+            write_json(output / f"study_memory_after_{index}.json", snapshot)
+            entry["study_memory_counts"] = {k: len(v) for k, v in snapshot.items()}
         summary["rounds"].append(entry)
         write_json(output / "study.json", summary)
         if not decision["any_case_completed"] or (collect_evidence and rows is None):

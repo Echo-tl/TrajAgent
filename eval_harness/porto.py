@@ -54,6 +54,13 @@ def train_subset(rows, count):
     return rows[np.argsort(priority)[:count]]
 
 
+def tier_for(suite):
+    for tier in ("pilot", "medium", "formal"):
+        if f"-{tier}-" in suite.suite_id:
+            return tier
+    raise ValueError("Missing Porto training tier.")
+
+
 def suites(args, task):
     if (task.dataset, task.city, task.mode, task.metric_name, task.higher_is_better) != (
             "porto", "Porto", "po", "MAE", False):
@@ -67,7 +74,7 @@ def suites(args, task):
     digest = fingerprint(root)
     result = []
     spec = protocol()
-    tier = "pilot" if args.pilot else "formal"
+    tier = "pilot" if args.pilot else "medium" if getattr(args, "medium", False) else "formal"
     for role in ("diagnosis", "policy_selection", "final_test"):
         budget = spec[tier][role] if role != "final_test" else spec["final_budget"]
         cases = [dict(case_id=f"porto-{role}-{i}-{seed}", seed=seed,
@@ -77,7 +84,7 @@ def suites(args, task):
                             suite_id=f"porto-po-v2-{tier}-{role}", data_sha256=digest, cases=cases,
                             llm_model=args.llm_model, llm_tool_mode=args.llm_tool_mode,
                             llm_extra_body=args.llm_extra_body,
-                            budget=dict(**budget, stage_turns=2,
+                            budget=dict(**budget, stage_turns=spec[tier].get("stage_turns", 2),
                                         threads=4, timeout_seconds=None, total_seconds=None)))
     return result
 

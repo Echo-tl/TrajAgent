@@ -19,6 +19,8 @@ from .writeback import read_gated
 
 
 def prepare_suites(args, task):
+    if getattr(args, "medium", False) and task.model != "MulT-TTE":
+        raise ValueError("--medium requires MulT-TTE Porto PO.")
     if task.model == "MulT-TTE":
         from eval_harness.porto import suites as porto_suites
         prepared = porto_suites(args, task)
@@ -119,6 +121,8 @@ def run_workflow(args):
                          "--experience-retrieval", "--auto-writeback", "--candidates-per-round", str(CANDIDATES_PER_ROUND)])
     if porto:
         config.writeback_min_gain = 1.0
+        if getattr(args, "medium", False):
+            config.max_consecutive_rejections = args.rounds
     config.data_root, config.gpu_id = args.data_root, args.gpu_id
     config.llm_base_url, config.save_weights = args.llm_base_url, args.save_weights
     config.distilled_experiences = prior

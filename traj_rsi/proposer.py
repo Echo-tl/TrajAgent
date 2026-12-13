@@ -324,6 +324,7 @@ def propose_with_llm(
     *,
     sim_ledger=(),
     trace_rows=(),
+    study_memory=None,
     proposer_model: Optional[str] = None,
     proposer_base_url: Optional[str] = None,
     llm_callable: Optional[Callable[[List[Dict[str, str]], int], str]] = None,
@@ -402,6 +403,11 @@ def propose_with_llm(
         ],
     }
     if suite.model == "MulT-TTE":
+        if study_memory is not None:
+            user_payload["study_memory"] = study_memory
+            user_payload["memory_use"] = ("Temporary actions and regressions have single-partition support only. "
+                "Use them as hypotheses, avoid rejected patches, cite any used memory ID in the rationale. "
+                "Do not assume a multi-field action establishes an individual parameter effect.")
         user_payload["objective"] = "PO only. Minimize Porto MAE in seconds. Positive gains mean lower MAE. Keep DA settings unchanged."
     if suite.mode in ("da", "joint"):
         user_payload["active_da_operators"] = list(da_operator_names(parent))

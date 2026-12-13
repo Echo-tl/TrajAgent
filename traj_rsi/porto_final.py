@@ -43,7 +43,7 @@ def evaluate(args):
     if (suite.model != "MulT-TTE" or suite.purpose != "final_test"
             or suite.model_dump(mode="json") != protocol["suites"][-1]
             or protocol["porto_protocol"] != porto_protocol()
-            or "-pilot-" in suite.suite_id
+            or "-formal-" not in suite.suite_id
             or protocol["source"] != harness_source()
             or protocol["endpoint_hash"] != digest_json(args.llm_base_url)
             or fingerprint(root) != suite.data_sha256):

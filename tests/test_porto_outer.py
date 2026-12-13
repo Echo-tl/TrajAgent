@@ -46,6 +46,13 @@ def test_porto_protocol(tmp_path):
     assert quick[1].budget.sample_sequences == 1024
     assert pilot_suite(quick[0], 1).budget.epochs == 1
     assert selection.budget.epochs == 20 and selection.budget.timeout_seconds is None
+    args.pilot, args.medium = False, True
+    diag, select, seal = prepare_suites(args, task)
+    assert select.budget.stage_turns == 3
+    assert (diag.budget.sample_sequences, select.budget.epochs) == (10000, 10)
+    assert pilot_suite(diag, 1).budget.sample_sequences == 5000
+    assert pilot_suite(diag, 1).budget.epochs == 5
+    assert seal.budget.sample_sequences is None
     groups = porto.partitions(root)
     assert len(groups["inner"]) == 60
     ids = groups["inner"] + sum(groups["diagnosis"] + groups["policy_selection"], [])
@@ -85,3 +92,37 @@ def test_nested_train_and_paired_final():
     summary = summarize(scores)
     assert summary["metrics"]["initial"]["MAE"]["std"] == 1
     assert summary["paired_mae_gain_seconds"] == {"mean": 2, "std": 0}
+
+
+def test_porto_study_memory_and_diagnostics():
+    from traj_rsi.porto_learning import study_memory, findings
+    from traj_rsi.distill import distill
+    from traj_rsi.writeback import gate
+    from traj_rsi.diagnosis import identify_patterns
+    from traj_rsi.__main__ import agent_report
+    scope = dict(model="MulT-TTE", task="Travel_Time_Estimation", dataset="porto",
+                 city="Porto", metric="MAE", higher_is_better=False)
+    row = dict(suite_purpose="diagnosis", stage="optimize_po", scope=scope,
+               partition_sha256="a", parent_config_sha256="parent", protocol_sha256="proto",
+               effective_changes=[{"parameter":"lr", "before":.001, "after":.0005}],
+               policy_version="v1", version="v1", llm_model="llm", turn=1, seed=10, run_id="r1",
+               case_id="c1", exp_id="exp-002", step_id="po1", parent_exp_id="exp-001",
+               outcome="improved", gain=10., validation=90., parent_validation=100.,
+               baseline_validation=100., still_learning=True, snapshot_id="snap",
+               training_started=True, repeats_step_id=None, experiment_log=None, tool="po")
+    other = dict(row, run_id="r2", partition_sha256="b")
+    rejection = dict(round_index=1, patch_id="p", changes={"skip_repeated_po":True}, status="rejected")
+    memory = study_memory([row], [rejection])
+    assert len(memory["temporary"]) == len(memory["rejected_patches"]) == 1
+    assert not gate(distill([row]), llm_model="llm", min_mean_abs_gain=1)[0]
+    assert not study_memory([row, other], [])["temporary"]
+    assert gate(distill([row, other]), llm_model="llm", min_mean_abs_gain=1)[0]
+    assert len(agent_report(identify_patterns([row, other])).findings) == 3
+    bad = dict(other, gain=-10., validation=110., outcome="regressed")
+    assert study_memory([bad], [])["regressions"]
+    assert not study_memory([row, bad], [])["temporary"]
+    assert any(k=="po_unstable" and hits for k,_,hits,_ in findings([row,bad]))
+    assert any(k=="po_stalled" and hits for k,_,hits,_ in findings([bad,dict(bad,turn=2)]))
+    for role in ("policy_selection","final_test",None):
+        with pytest.raises(ValueError):
+            study_memory([dict(row,suite_purpose=role)], [])

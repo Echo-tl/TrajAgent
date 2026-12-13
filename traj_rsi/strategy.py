@@ -130,12 +130,13 @@ def check_suite_roles(diagnosis, selection, final, monitoring=None):
         raise ValueError("All suites must describe the same underlying task and data.")
     settings = ("mode", "llm_model", "budget", "llm_tool_mode", "llm_extra_body")
     if selection.model == "MulT-TTE":
-        from eval_harness.porto import protocol
+        from eval_harness.porto import protocol, tier_for
         spec = protocol()
-        tier = "pilot" if "-pilot-" in selection.suite_id else "formal"
+        tier = tier_for(selection)
         for suite in suites[:3]:
             expected = spec["final_budget"] if suite is final else spec[tier][suite.purpose]
-            if (suite.budget.epochs != expected["epochs"]
+            if (tier_for(suite) != tier or suite.budget.stage_turns != spec[tier].get("stage_turns", 2)
+                    or suite.budget.epochs != expected["epochs"]
                     or suite.budget.sample_sequences != expected.get("sample_sequences")
                     or {c.seed for c in suite.cases} != set(spec["seeds"][suite.purpose])):
                 raise ValueError("Unexpected Porto budget or seeds.")
