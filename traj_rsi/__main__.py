@@ -92,7 +92,9 @@ def main():
             raise ValueError("The input logs contain no optimizer decisions.")
         contrasts = compare_within_runs(rows)
         patterns = identify_patterns(rows)
-        hints = agent_report(patterns)
+        # Keep offline analyses separate from hints consumed by the optimizer.
+        eligible = [row for row in rows if row.get("suite_purpose") == "diagnosis"]
+        hints = agent_report(identify_patterns(eligible) if eligible else [])
         output = args.output_dir
         output.mkdir(parents=True, exist_ok=False)
         with (output / "trajectories.jsonl").open("w", encoding="utf-8") as stream:

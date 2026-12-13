@@ -121,7 +121,7 @@ class HarnessTest(unittest.TestCase):
     def test_live_working_memory_and_experience_trace(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(BACKENDS, fake=FakeBackend):
             workspace = Path(folder)
-            prior = self.make_harness(workspace, "po")
+            prior = self.make_harness(workspace, "po", evaluation_purpose="diagnosis")
             historical = prior.run()
             provider = FeedbackProvider()
             harness = self.make_harness(workspace, "po", provider, turns=2,
@@ -156,8 +156,8 @@ class HarnessTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder, patch.dict(BACKENDS, fake=FakeBackend):
             workspace = Path(folder)
-            prior = self.make_harness(workspace, "po").run()
-            root = self.make_harness(workspace, "po", CitingProvider(), experience_runs=(prior,)).run()
+            prior = self.make_harness(workspace, "po", evaluation_purpose="diagnosis").run()
+            root = self.make_harness(workspace, "po", CitingProvider(), experience_runs=(prior,), evaluation_purpose="diagnosis").run()
             events = [json.loads(line) for line in (root / "trace.jsonl").read_text(encoding="utf-8").splitlines()]
             decision = next(event for event in events if event["event"] == "decision")
             feedback = next(event for event in events if event["event"] == "experience_feedback")

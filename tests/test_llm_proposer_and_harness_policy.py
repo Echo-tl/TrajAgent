@@ -142,6 +142,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
             "eval_context": {"selection_suite_sha256": None},
         }]
 
+        sim_ledger.extend({"round_index": i} for i in range(2, 11))
         replies = [
             # Attempt 0: illegal key
             json.dumps({"rationale": "bad", "expected_effect": "bad", "changes": {"eval_metric": "hack"}}),
@@ -273,7 +274,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         ]
         seen_ledgers = []
 
-        def fake_call(messages, model, base_url=None, timeout=90, temperature=0.2):
+        def fake_call(messages, model, base_url=None, timeout=90, temperature=0.2, extra_body=None):
             payload = json.loads(messages[1]["content"])
             seen_ledgers.append(payload["sim_evolution_ledger"])
             return replies[len(seen_ledgers) - 1]
@@ -318,7 +319,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
             self.assertEqual(audit["valid_candidates"], 1)
             self.assertIsNone(audit["selected_patch_id"])
 
-    def test_evolution_screens_five_distinct_proposals_with_the_single_candidate_budget(self):
+    def test_evolution_screens_five_distinct_proposals_with_separate_pilot_budget(self):
         changes = [
             {"system_guidance": "Focus on learning rate.", "max_effective_changes": 2},
             {"skip_repeated_po": True},
@@ -353,7 +354,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
                 if count == 1:
                     budget = study["max_train_calls"]
                 else:
-                    self.assertEqual(study["max_train_calls"], budget)
+                    self.assertEqual(study["max_train_calls"], budget + study["pilot_budget_per_round"])
                     self.assertEqual(audit["candidates"][1]["attempts"][0]["status"], "screened_out")
                     self.assertIn("already exists in this round", audit["candidates"][1]["attempts"][0]["reason"])
                     self.assertIn("already targets these fields", audit["candidates"][1]["attempts"][1]["reason"])
@@ -453,7 +454,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         sel_path = eh / "foursquare_nyc_joint42_selection.json"
         fin_path = eh / "foursquare_nyc_joint42_final.json"
 
-        def fake_call(messages, model, base_url=None, timeout=90, temperature=0.2):
+        def fake_call(messages, model, base_url=None, timeout=90, temperature=0.2, extra_body=None):
             return json.dumps({
                 "rationale": "Guide joint DA+PO to avoid repeated augmentations and allow PO hill climbing.",
                 "expected_effect": "Improve end-to-end validation Recall@5.",

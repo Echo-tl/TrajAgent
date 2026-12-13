@@ -154,3 +154,31 @@ def test_selection_rows_are_rejected_as_evolution_evidence(monkeypatch):
     with pytest.raises(ValueError, match="diagnosis suite"):
         evolution.evidence_rows([Path("x")])
     assert evolution.evidence_rows([]) == []
+
+
+def test_pilot_front_excludes_failed_and_dominated_candidates(monkeypatch):
+    from types import SimpleNamespace
+    from eval_harness.suite import digest_json
+    from traj_rsi import evolution
+
+    original = Suite.model_validate_json(DEFAULT_SUITE.with_name("foursquare_nyc_joint76_diagnosis.json").read_text())
+    suite = evolution.pilot_suite(original, 1)
+    assert suite.budget.epochs == 1 and len(suite.cases) == 2
+    gains = {"weak": [0, .01], "specialist": [.1, 0], "balanced": [.06, .06], "failed": [.9, .9]}
+
+    def run(args, output, suite, policies, distilled, directory, name):
+        key, = policies
+        rows = [dict(case_id=c.case_id, validation=.1 + g, baseline_validation=.1,
+                     train_attempts=2, status="done", training_failures=int(key == "failed"))
+                for c, g in zip(suite.cases, gains[key])]
+        return [({"suite_purpose": "diagnosis", "suite_config_sha256": digest_json(suite.model_dump(mode="json")),
+                  "cases": rows}, directory / key)]
+
+    monkeypatch.setattr(evolution, "run_block", run)
+    patches = [SimpleNamespace(patch_id=k, changes=k) for k in gains]
+    audit = {"candidates": [{"patch_id": key} for key in gains]}
+    winner = evolution.measured_screen(None, Path("unused"), suite, patches, None, audit, 1)
+    assert winner.patch_id == "balanced"
+    assert audit["pareto_front"] == ["balanced", "specialist"]
+    assert audit["pilot_train_calls"] == 16
+    assert audit["candidates"][-1]["status"] == "screened_out"

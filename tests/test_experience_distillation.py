@@ -12,7 +12,7 @@ from traj_rsi.writeback import GATED_STATUS, gate, write_gated
 
 def observation(run, partition, step=1, outcome="improved", length=3):
     return {
-        "scope": {"task": "task", "dataset": "dataset", "city": "city", "model": "model",
+        "suite_purpose": "diagnosis", "scope": {"task": "task", "dataset": "dataset", "city": "city", "model": "model",
                   "metric": "score", "higher_is_better": True},
         "stage": "optimize_da", "run_id": run, "step_id": f"optimize_da:{step}", "exp_id": f"exp-{step + 1:03d}",
         "partition_sha256": partition, "seed": 7, "parent_exp_id": "exp-001", "parent_config_sha256": "config",
@@ -66,7 +66,7 @@ class ExperienceDistillationTest(unittest.TestCase):
         case = {"experience": {"candidate": {"injected_ids": ["online-1"], "cited_ids": ["online-1"],
                                              "injection_steps": {"optimize_da:1": ["online-1"]}}},
                 "changed_decisions": [{"stage": "optimize_da", "turn": 1}], "validation": 0.03, "test": 0.01}
-        comparison = {"kind": "retrieval", "higher_is_better": True, "excluded": [],
+        comparison = {"suite_purpose": "diagnosis", "kind": "retrieval", "higher_is_better": True, "excluded": [],
                       "candidate": {"backend": "real", "experience_retrieval": True, "evaluation_id": "on"},
                       "reference": {"backend": "real", "experience_retrieval": False, "evaluation_id": "off"},
                       "pairs": [dict(case, case_id="one", partition_sha256="a")]}
@@ -87,7 +87,7 @@ class ExperienceDistillationTest(unittest.TestCase):
         case = {"experience": {"candidate": {"injected_ids": ["online-1"], "cited_ids": ["online-1"],
                                              "injection_steps": {"optimize_da:1": ["online-1"]}}},
                 "changed_decisions": [{"stage": "optimize_da", "turn": 1}], "validation": 0.03, "test": 0.01}
-        comparison = {"kind": "retrieval", "higher_is_better": True, "excluded": [],
+        comparison = {"suite_purpose": "diagnosis", "kind": "retrieval", "higher_is_better": True, "excluded": [],
                       "candidate": {"backend": "real", "experience_retrieval": True, "evaluation_id": "on"},
                       "reference": {"backend": "real", "experience_retrieval": False, "evaluation_id": "off"},
                       "pairs": [dict(case, case_id="one", partition_sha256="a"),

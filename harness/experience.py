@@ -71,6 +71,13 @@ class DistilledExperience(CheckedModel):
     quality: Literal["helpful", "neutral", "harmful", "unverified"] = "unverified"
     quality_evidence: List[Dict[str, Any]] = Field(default_factory=list)
 
+    def require_diagnosis(self):
+        if (not self.supporting_evidence or any(item.suite_purpose != "diagnosis"
+                for item in self.supporting_evidence + self.counterexamples + self.contrasts)
+                or any(item.get("suite_purpose") != "diagnosis" for item in self.quality_evidence)):
+            raise ValueError("Only diagnosis evidence can supply online experiences.")
+        return self
+
     def prompt_item(self):
         return {
             "experience_id": self.experience_id, "source": "distilled", "rule": self.rule,
@@ -92,7 +99,7 @@ class ExperienceMemory:
         catalog = json.loads(path.read_text(encoding="utf-8"))
         if catalog.get("schema_version") != 1 or catalog.get("status") != "gated_online":
             raise ValueError(f"Only gated distilled catalogs can be loaded online: {path}")
-        self.distilled = [DistilledExperience.model_validate(raw) for raw in catalog["entries"]]
+        self.distilled = [DistilledExperience.model_validate(raw).require_diagnosis() for raw in catalog["entries"]]
 
     def observe(self, task, trial, config, problem_type=None):
         if config.get("evaluation_purpose") in ("final_test", "post_release"):
@@ -155,7 +162,7 @@ class ExperienceMemory:
         from .memory import read_run
 
         meta = json.loads((root / "state.json").read_text(encoding="utf-8"))
-        if meta["config"].get("evaluation_purpose") in ("final_test", "post_release"):
+        if meta["config"].get("evaluation_purpose") != "diagnosis":
             raise ValueError("Reserved runs cannot supply experience.")
         path = root / "experience_memory.json"
         if path.is_file():
@@ -165,6 +172,8 @@ class ExperienceMemory:
             for raw in catalog["entries"]:
                 entry = Experience.model_validate(raw)
                 for item in entry.evidence:
+                    if item.suite_purpose != "diagnosis":
+                        raise ValueError("Only diagnosis evidence can be imported.")
                     self._record(entry.conditions, item)
         state, task, records = read_run(root)
         self.ingest(task, state["run_id"], records, state["config"])

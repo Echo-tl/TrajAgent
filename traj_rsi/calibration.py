@@ -1,6 +1,7 @@
 """Selection-only A/A noise estimation and a single predeclared confirmation block."""
 from math import ceil, isfinite
 from statistics import mean
+from random import Random
 
 from eval_harness.report import check_pair_identity, compare
 from eval_harness.suite import Suite, digest_json
@@ -33,7 +34,24 @@ def verify_block(suite, report):
         raise ValueError("Report does not match the frozen selection cases.")
 
 
-def estimate_noise(suite, criteria, policy, left, right):
+def aggregate_samples(deltas, selection, extra=0):
+    """Resample whole seeds, preserving cohort correlations and the actual case weights."""
+    groups = {}
+    for case in selection.cases:
+        groups.setdefault(case.seed, []).append(case.partition.sha256)
+    partitions = sorted({c.partition.sha256 for c in selection.cases})
+    layout = list(groups.values()) + [partitions] * extra
+    seeds = sorted(deltas)
+    if len(layout) == 1:
+        draws = [(seed,) for seed in seeds]
+    else:
+        rng = Random(0)
+        draws = (rng.choices(seeds, k=len(layout)) for _ in range(2000))
+    return [abs(mean(deltas[seed][part] for seed, parts in zip(draw, layout) for part in parts))
+            for draw in draws]
+
+
+def estimate_noise(suite, criteria, policy, left, right, selection=None):
     for report in (left, right):
         verify_block(suite, report)
         if report["policy"] != policy.model_dump(mode="json"):
@@ -42,7 +60,7 @@ def estimate_noise(suite, criteria, policy, left, right):
     if left["evaluation_id"] == right["evaluation_id"] or paired["excluded"]:
         raise ValueError("A/A requires two independent complete evaluations.")
     other = {row["case_id"]: row for row in right["cases"]}
-    samples = []
+    deltas = {}
     for a in left["cases"]:
         b = other[a["case_id"]]
         if (a["run_id"] == b["run_id"] or any(
@@ -51,10 +69,22 @@ def estimate_noise(suite, criteria, policy, left, right):
                 for r in (a, b)) or abs(a["baseline_validation"] - b["baseline_validation"])
                 > criteria.max_baseline_validation_diff):
             raise ValueError("Invalid A/A training or baseline mismatch.")
-        samples.append(abs((b["validation"] - b["baseline_validation"])
-                           - (a["validation"] - a["baseline_validation"])))
-    threshold = sorted(samples)[ceil(len(samples) * criteria.noise_quantile) - 1]
-    return {"noise_threshold": threshold, "absolute_net_deltas": samples,
+        deltas.setdefault(a["seed"], {})[a["partition_sha256"]] = (
+            (b["validation"] - b["baseline_validation"]) - (a["validation"] - a["baseline_validation"]))
+    if selection is None:
+        selection = suite.model_copy(update={"cases": [c for c in suite.cases if c.seed == min(deltas)]})
+    elif seed_block(selection, criteria, "calibration") != suite:
+        raise ValueError("Calibration must match the original selection layout.")
+    samples = aggregate_samples(deltas, selection)
+    pooled = aggregate_samples(deltas, selection, criteria.additional_seeds)
+
+    def quantile(values):
+        return sorted(values)[ceil(len(values) * criteria.noise_quantile) - 1]
+
+    return {"noise_threshold": quantile(samples), "confirmation_noise_threshold": quantile(pooled),
+            "absolute_net_deltas": samples, "independent_seed_count": len(deltas),
+            "aggregation": "absolute_mean_paired_net_delta_seed_block_bootstrap",
+            "confirmation_bootstrap_draws": len(pooled),
             "quantile": criteria.noise_quantile, "policy_version": policy.policy_version,
             "train_calls": sum(c["train_attempts"] for r in (left, right) for c in r["cases"])}
 

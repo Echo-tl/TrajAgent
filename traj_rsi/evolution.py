@@ -2,6 +2,8 @@
 
 import argparse
 import os
+from math import isfinite
+from statistics import mean
 from pathlib import Path
 from uuid import uuid4
 
@@ -140,22 +142,9 @@ def prior_feedback(registry):
                 continue
             item = {**item, "selection_suite_sha256": read_json(old_patch)["selection_suite_sha256"],
                     "policy_rule": "single_change"}
-        arm = "candidate" if item["acceptance_status"] == "accepted" else "reference"
-        candidate_failures = {}
-        reference_failures = {}
-        for case in item.get("cases") or []:
-            for kind, count in (case.get("candidate_tool_failures") or {}).items():
-                candidate_failures[kind] = candidate_failures.get(kind, 0) + count
-            for kind, count in (case.get("reference_tool_failures") or {}).items():
-                reference_failures[kind] = reference_failures.get(kind, 0) + count
-        history.append({
-            **{key: item.get(key) for key in ("round_id", "patch_id", "parent_policy_version", "policy_rule",
-                                             "selection_suite_sha256", "acceptance_status", "reasons",
-                                             "reference_evaluation_id", "candidate_evaluation_id", "mean_validation_gain")},
-            "active_repeated_trials": item.get("repeated_po_trials", {}).get(arm),
-            "candidate_tool_failures": candidate_failures,
-            "reference_tool_failures": reference_failures,
-        })
+        history.append({key: item.get(key) for key in (
+            "round_id", "patch_id", "parent_policy_version", "policy_rule",
+            "selection_suite_sha256", "acceptance_status")})
     return history
 
 
@@ -186,7 +175,7 @@ def refresh_diagnosis(initial, rows, output, index):
 
 
 def write_back(initial, rows, args, llm_model, output, index):
-    """Distill this study's selection runs, gate them, and merge with the initial gated catalog."""
+    """Distill this study's diagnosis runs, gate them, and merge with the initial gated catalog."""
     min_gain = getattr(args, "writeback_min_gain", None)
     if min_gain is not None and min_gain < 0:
         min_gain = None
@@ -225,12 +214,80 @@ def screen_round_candidates(parent, candidates, records):
     return ranked[0]
 
 
+def pilot_suite(diagnosis, index):
+    """Rotate through two diagnosis cohorts and preserve the decision horizon."""
+    if diagnosis.purpose != "diagnosis":
+        raise ValueError("Pilot screening requires diagnosis data.")
+    cases = diagnosis.cases
+    offset = (index - 1) % len(cases)
+    unique = {}
+    for case in cases[offset:] + cases[:offset]:
+        unique.setdefault(case.partition.sha256, case)
+    return diagnosis.model_copy(update={
+        "cases": list(unique.values())[:2],
+        "budget": diagnosis.budget.model_copy(update={"epochs": 1}),
+    })
+
+
+def pareto_front(scores):
+    return {key for key, values in scores.items() if not any(
+        all(x >= y for x, y in zip(other, values)) and any(x > y for x, y in zip(other, values))
+        for other in scores.values())}
+
+
+def measured_screen(args, output, suite, candidates, distilled, audit, index):
+    records = {r["patch_id"]: r for r in audit["candidates"]}
+    scores = {}
+    used = 0
+    for patch in candidates:
+        record = records[patch.patch_id]
+        ((report, directory),) = run_block(
+            args, output, suite, (patch.changes,), distilled, output / "pilots", f"pilot_{index}")
+        calls = sum(c["train_attempts"] for c in report["cases"])
+        used += calls
+        record.update(pilot_report=str(directory / "report.json"), pilot_train_calls=calls,
+                      status="screened_out", reason="Incomplete or invalid diagnosis pilot.")
+        rows = {c["case_id"]: c for c in report["cases"]}
+        if (report["suite_purpose"] != "diagnosis" or
+                report["suite_config_sha256"] != digest_json(suite.model_dump(mode="json")) or
+                len(rows) != len(report["cases"]) or set(rows) != {c.case_id for c in suite.cases} or
+                any(c["status"] != "done" or c["training_failures"] or
+                    any(v is None or not isfinite(v) for v in (c["validation"], c["baseline_validation"]))
+                    for c in rows.values())):
+            continue
+        sign = 1 if suite.higher_is_better else -1
+        gains = [sign * (rows[c.case_id]["validation"] - rows[c.case_id]["baseline_validation"])
+                 for c in suite.cases]
+        scores[patch.patch_id] = gains
+        record.update(pilot_gains=gains, reason="Dominated on diagnosis cases.")
+    front = pareto_front(scores)
+    audit.update(pilot_train_calls=used, pareto_front=sorted(front),
+                 pilot_cases=[c.case_id for c in suite.cases])
+
+    def priority(key):
+        return (key in front, mean(scores[key]), min(scores[key]), -records[key]["pilot_train_calls"])
+
+    ranked = sorted(scores, key=priority, reverse=True)
+    for rank, key in enumerate(ranked, 1):
+        records[key].update(rank=rank, on_front=key in front)
+        if key in front:
+            records[key]["reason"] = "Lower priority by mean gain, worst gain, training cost or slot."
+    if not ranked:
+        return None
+    records[ranked[0]].update(status="selected", reason=None)
+    return next(p for p in candidates if p.patch_id == ranked[0])
+
+
 def cycle(args):
     suites = [Suite.model_validate_json(path.read_text(encoding="utf-8"))
               for path in (args.diagnosis_suite, args.selection_suite, args.final_suite)]
     monitor = Suite.model_validate_json(args.monitoring_suite.read_text(encoding="utf-8")) if args.monitoring_suite else None
     check_suite_roles(*suites, monitor)
     selection = suites[1]
+    if suites[0].purpose is None and args.diagnosis_suite.resolve() == DEFAULT_SUITE.resolve():
+        suites[0] = suites[0].model_copy(update={"purpose": "diagnosis"})
+    pilot_base = selection.model_copy(update={"cases": suites[0].cases, "purpose": suites[0].purpose,
+                                              "suite_id": suites[0].suite_id + "-screen"})
     report = DiagnosticReport.model_validate_json(args.diagnosis_report.read_text(encoding="utf-8"))
     criteria = AcceptanceCriteria.model_validate_json(args.criteria.read_text(encoding="utf-8")) if (
         args.criteria) else AcceptanceCriteria()
@@ -251,7 +308,6 @@ def cycle(args):
         confirmation = seed_block(selection, criteria, "confirmation")
         calibration_budget = 2 * len(calibration.cases) * train_limit
         per_round += 2 * len(confirmation.cases) * train_limit
-    limit = args.max_train_calls if args.max_train_calls is not None else calibration_budget + args.rounds * (per_round + per_evidence)
     registry = args.output_dir.resolve() / args.backend
     study_id = uuid4().hex
     output = registry / "studies" / study_id
@@ -263,6 +319,10 @@ def cycle(args):
         candidate_count = 5 if args.backend == "real" and proposer_mode == "llm" else 1
     if candidate_count > 1 and proposer_mode != "llm":
         raise ValueError("Multiple candidates per round require the LLM proposer.")
+    pilot_budget = candidate_count * evidence_cost(pilot_suite(pilot_base, 1)) if candidate_count > 1 else 0
+    per_round += pilot_budget
+    limit = args.max_train_calls if args.max_train_calls is not None else (
+        calibration_budget + args.rounds * (per_round + per_evidence))
     max_edits = getattr(args, "max_policy_edits", DEFAULT_MAX_POLICY_EDITS)
     proposer_model = getattr(args, "proposer_model", None) or selection.llm_model
     proposer_base_url = getattr(args, "proposer_base_url", None) or args.llm_base_url
@@ -273,13 +333,15 @@ def cycle(args):
     sibling_traces = args.diagnosis_report.with_name("trajectories.jsonl")
     initial_trace_rows = [
         row for row in (read_jsonl(sibling_traces) if sibling_traces.is_file() else [])
-        if row.get("suite_purpose") not in ("final_test", "post_release", "policy_selection")
+        if row.get("suite_purpose") == "diagnosis"
     ]
     latest_trace_rows = list(initial_trace_rows)
     evidence_dirs = []
+    proposer_tokens = max(PROPOSER_MAX_TOKENS, int(selection.llm_extra_body.get("max_tokens", PROPOSER_MAX_TOKENS))
+                          if proposer_model == selection.llm_model else PROPOSER_MAX_TOKENS)
     summary = {"study_id": study_id, "backend": args.backend, "max_rounds": args.rounds,
                "proposer_mode": proposer_mode, "proposer_model": proposer_model if proposer_mode == "llm" else None,
-               "proposer_max_tokens": PROPOSER_MAX_TOKENS if proposer_mode == "llm" else None,
+               "proposer_max_tokens": proposer_tokens if proposer_mode == "llm" else None,
                "use_feedback": use_feedback, "refresh_diagnosis": refresh, "auto_writeback": auto_writeback,
                "initial_distilled_experiences": str(distilled) if distilled is not None else None,
                "max_train_calls": limit, "reserved_train_calls_per_round": per_round,
@@ -287,16 +349,17 @@ def cycle(args):
                "max_consecutive_rejections": args.max_consecutive_rejections, "remaining_train_calls": limit,
                "stop_reason": "interrupted", "rounds": [], "candidate_audits": [],
                "candidates_per_round": candidate_count, "max_evaluated_candidates_per_round": 1,
-               "max_policy_edits": max_edits}
+               "max_policy_edits": max_edits, "pilot_budget_per_round": pilot_budget}
     rejections = 0
     write_json(output / "study.json", summary)
     if adaptive and limit >= calibration_budget + per_round:
         initial = active_policy(registry)
         (a, ad), (b, bd) = run_block(args, output, calibration, (initial, initial), distilled,
                                       output / "calibration", "calibration")
-        measured = estimate_noise(calibration, criteria, initial, a, b)
+        measured = estimate_noise(calibration, criteria, initial, a, b, selection)
         measured["reports"] = [str(d / "report.json") for d in (ad, bd)]
         criteria = criteria.model_copy(update={"noise_threshold": measured["noise_threshold"],
+                                               "confirmation_noise_threshold": measured["confirmation_noise_threshold"],
                                                "train_limit": train_limit})
         summary["calibration"] = measured
         summary["remaining_train_calls"] -= measured["train_calls"]
@@ -313,6 +376,9 @@ def cycle(args):
                  "requested_candidates": candidate_count, "candidates": []}
         summary["candidate_audits"].append(audit_path.name)
         write_json(output / "study.json", summary)
+        edit_limit = min(max_edits, 1 if args.rounds >= 3 and index == args.rounds else
+                         2 if index > 1 else max_edits)
+        audit["max_policy_edits"] = edit_limit
         candidates = []
         if proposer_mode == "llm":
             sim_ledger = read_sim_ledger(registry) if use_feedback else ()
@@ -325,7 +391,7 @@ def cycle(args):
                         sim_ledger=sim_ledger, trace_rows=latest_trace_rows,
                         proposer_model=proposer_model, proposer_base_url=proposer_base_url,
                         round_candidates=candidates, audit=record["attempts"],
-                        max_policy_edits=max_edits,
+                        max_policy_edits=edit_limit,
                     )
                 finally:
                     write_json(audit_path, audit)
@@ -348,11 +414,15 @@ def cycle(args):
             write_json(audit_path, audit)
             summary["stop_reason"] = "insufficient_distinct_candidates"
             break
-        patch = screen_round_candidates(parent, candidates, audit["candidates"])
+        if pilot_budget:
+            patch = measured_screen(args, output, pilot_suite(pilot_base, index), candidates, distilled, audit, index)
+            summary["remaining_train_calls"] -= audit["pilot_train_calls"]
+        else:
+            patch = screen_round_candidates(parent, candidates, audit["candidates"])
         audit.update(valid_candidates=len(candidates), selected_patch_id=patch.patch_id if patch else None)
         write_json(audit_path, audit)
         if patch is None:
-            summary["stop_reason"] = "no_new_candidate"
+            summary["stop_reason"] = "evaluation_failed" if pilot_budget else "no_new_candidate"
             break
         root, decision = evaluate_round(args, registry, study_id, index, parent, patch, suites, monitor, distilled)
         audit["evaluation"] = {
@@ -375,10 +445,12 @@ def cycle(args):
                     current = active_policy(registry)
                     ((evidence, evidence_dir),) = run_block(
                         args, output, suites[0], (current,), distilled, output / "evidence", f"evidence_round_{index:02d}")
-                    evidence_dirs.append(evidence_dir)
                     used = sum(case["train_attempts"] for case in evidence["cases"])
                     summary["remaining_train_calls"] -= used
                     entry["remaining_train_calls"] = summary["remaining_train_calls"]
+                    if not evidence["cases"] or any(c["status"] != "done" for c in evidence["cases"]):
+                        raise ValueError("Incomplete diagnosis rerun.")
+                    evidence_dirs.append(evidence_dir)
                     entry["evidence_run"] = {"status": "done", "policy_version": current.policy_version,
                                              "train_calls": used,
                                              "report": str(evidence_dir / "report.json")}
@@ -405,7 +477,7 @@ def cycle(args):
             criteria = criteria.model_copy(update={"best_retained_score": best})
         summary["rounds"].append(entry)
         write_json(output / "study.json", summary)
-        if not decision["any_case_completed"]:
+        if not decision["any_case_completed"] or (collect_evidence and rows is None):
             summary["stop_reason"] = "evaluation_failed"
             break
         rejections = rejections + 1 if decision["acceptance_status"] == "rejected" else 0
@@ -448,7 +520,7 @@ def parse_args(argv=None):
     parser.add_argument("--feedback", action=argparse.BooleanOptionalAction, default=True,
                         help="Pass prior round decisions from the registry to the proposer (disable for ablation).")
     parser.add_argument("--refresh-diagnosis", action=argparse.BooleanOptionalAction, default=True,
-                        help="Re-diagnose this study's selection runs after each round and use the merged report next.")
+                        help="Re-diagnose this study's diagnosis runs after each round and use the merged report next.")
     parser.add_argument("--distilled-experiences", type=Path,
                         help="Initial gated experience catalog from traj_rsi.writeback (requires retrieval).")
     parser.add_argument("--auto-writeback", action="store_true",
@@ -463,9 +535,9 @@ def parse_args(argv=None):
     parser.add_argument("--rounds", type=int, choices=range(1, 21), default=1)
     parser.add_argument("--candidates-per-round", type=int, choices=(1, 5),
                         help="Proposal slots per round (default: 5 for real LLM runs, otherwise 1). "
-                        "One eligible patch receives the training slot.")
+                        "Five proposals run diagnosis pilots before one receives full paired evaluation.")
     parser.add_argument("--max-policy-edits", type=int, choices=range(1, 15), default=DEFAULT_MAX_POLICY_EDITS,
-                        help="Maximum policy fields one LLM proposal may change.")
+                        help="First-round edit cap. Later rounds allow at most two fields and the last one for 3+ rounds.")
     parser.add_argument("--max-train-calls", type=int)
     parser.add_argument("--max-consecutive-rejections", type=int, default=2)
     parser.add_argument("--output-dir", type=Path, required=True)

@@ -47,6 +47,8 @@ def main(argv=None):
     run.add_argument("--timeout", type=int, default=1800, help="Time limit for one training process in seconds.")
     run.add_argument("--total-time", type=int, default=7200, help="Time budget for the run in seconds.")
     run.add_argument("--stage-turns", type=int, default=1)
+    run.add_argument("--evaluation-purpose", choices=("diagnosis", "policy_selection", "post_release", "final_test"),
+                     help="Only explicitly marked diagnosis runs may supply experience to later runs.")
     run.add_argument("--experience-run", action="append", type=Path, default=[],
                      help="Earlier run directory to retrieve validation-based experience from. May be repeated.")
     run.add_argument("--experience-retrieval", action=argparse.BooleanOptionalAction, default=True)
@@ -128,6 +130,7 @@ def main(argv=None):
             python=args.python.absolute(), formatted_input=source.resolve(), runs_dir=args.runs_dir.resolve(),
             epochs=args.epochs, seed=args.seed, gpu_id=args.gpu_id, timeout_seconds=args.timeout,
             total_seconds=args.total_time, stage_turns=args.stage_turns, sample_users=args.sample_users,
+            evaluation_purpose=args.evaluation_purpose,
             experience_runs=tuple(path.resolve() for path in args.experience_run),
             experience_retrieval=args.experience_retrieval,
             target_validation=args.target_validation,

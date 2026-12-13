@@ -166,7 +166,7 @@ class StrategyEvolutionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disjoint"):
             check_suite_roles(base, selection, final.model_copy(update={"cases": selection.cases}))
 
-    def test_noop_rejection_routes_to_avoid_noop_without_manual_flag(self):
+    def test_selection_tool_failures_are_private(self):
         selection = Suite.model_validate_json(DEFAULT_SUITE.with_name(
             "foursquare_nyc_po_policy_selection.json").read_text(encoding="utf-8"))
         report = DiagnosticReport.model_validate(diagnosis_input())
@@ -195,12 +195,11 @@ class StrategyEvolutionTest(unittest.TestCase):
             }
             commit_decision(registry, first, rejection)
             history = prior_feedback(registry)
-            self.assertEqual(history[-1]["candidate_tool_failures"], {"po_no_change": 1})
+            self.assertNotIn("candidate_tool_failures", history[-1])
+            self.assertNotIn("reasons", history[-1])
             second = propose(report, selection, active_policy(registry), first.validation_criteria, history)
-            self.assertEqual(second.rule, "single_change_avoid_noop")
-            self.assertEqual(second.changes.max_effective_changes, 1)
-            self.assertTrue(second.changes.avoid_noop_po)
-            self.assertIn("po_no_change", second.reason)
+            self.assertEqual(second.rule, "skip_repeated_po")
+            self.assertNotIn("po_no_change", second.reason)
 
     def test_no_feedback_flag_disables_history_and_changes_second_round_behavior(self):
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()):

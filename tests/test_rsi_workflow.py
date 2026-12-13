@@ -24,7 +24,7 @@ def task():
                     model="DeepMove", mode="joint", metric_name="Recall@5", higher_is_better=True)
 
 
-@pytest.mark.parametrize("purpose", ["final_test", "post_release"])
+@pytest.mark.parametrize("purpose", ["final_test", "post_release", "policy_selection", None])
 def test_reserved_evidence_blocked_before_catalog_read(purpose):
     with TemporaryDirectory() as folder:
         root = Path(folder)
@@ -71,6 +71,9 @@ def test_evolve_two_rounds(monkeypatch, toggle, gate):
 
     def propose(messages, **kwargs):
         payload = json.loads(messages[1]["content"])
+        assert all(set(entry["observed_outcome"]) == {"acceptance_status"}
+                   for entry in payload["sim_evolution_ledger"])
+        assert "noise_threshold" not in payload["selector_criteria"]
         feedback.append(len(payload["sim_evolution_ledger"]))
         slot = len(payload.get("other_candidates_in_this_round", []))
         changes = [{"skip_repeated_da": True} if feedback[-1] == 0 else {"skip_repeated_po": True},
@@ -97,9 +100,13 @@ def test_evolve_two_rounds(monkeypatch, toggle, gate):
         study = json.loads(Path(manifest["study"]).read_text())
         assert feedback == [0] * 5 + [1] * 5
         assert study["candidates_per_round"] == 5 and len(manifest["candidate_audits"]) == 2
+        pilot_calls = 0
         for path, decision in zip(manifest["candidate_audits"], study["rounds"]):
             audit = json.loads(Path(path).read_text(encoding="utf8"))
             assert audit["valid_candidates"] == 5
+            assert audit["selected_patch_id"] in audit["pareto_front"]
+            pilot_calls += audit["pilot_train_calls"]
+            assert all(len(r["pilot_gains"]) == 2 for r in audit["candidates"])
             assert sorted(c["rank"] for c in audit["candidates"]) == [1, 2, 3, 4, 5]
             assert [c["patch_id"] for c in audit["candidates"] if c["status"] == "selected"] == [decision["patch_id"]]
         assert next(Path(directory).rglob("gated.json")).is_file()
@@ -110,16 +117,19 @@ def test_evolve_two_rounds(monkeypatch, toggle, gate):
         assert all(r["acceptance_status"] == "accepted" for r in study["rounds"] if "evidence_run" in r)
         assert all(e["policy_version"] == r["active_policy_version"]
                    for r in study["rounds"] for e in [r.get("evidence_run")] if e)
+        pilots = [r for r in reports if r["suite_id"].endswith("-screen")]
+        assert len(pilots) == 10 and all(r["suite_purpose"] == "diagnosis" for r in pilots)
+        reports = [r for r in reports if r not in pilots]
         evidence_reports = [r for r in reports[1:] if r["suite_purpose"] == "diagnosis"]
         assert len(evidence_reports) == len(evidence)
         reports = [r for r in reports if r not in evidence_reports]
         requests = [r for r in requests if r == "policy_selection"]
         evidence_calls = sum(e["train_calls"] for e in evidence)
         if gate == "fixed":
-            assert "calibration" not in study and study["max_train_calls"] == 24 + 2 * 6
+            assert "calibration" not in study and study["max_train_calls"] == 24 + 2 * 6 + 2 * 30
             assert requests == ["policy_selection"] * 4
             return
-        assert len(study["calibration"]["absolute_net_deltas"]) == 10
+        assert len(study["calibration"]["absolute_net_deltas"]) == 5
         assert study["calibration"]["noise_threshold"] == 0
         extra = sum("confirmation_reports" in r for r in study["rounds"])
         if toggle:
@@ -129,7 +139,7 @@ def test_evolve_two_rounds(monkeypatch, toggle, gate):
             assert len(first["cases"]) == 6 and first["train_calls"] == 30
         assert requests == ["policy_selection"] * (6 + 2 * extra)
         assert study["max_train_calls"] - study["remaining_train_calls"] == (
-            study["calibration"]["train_calls"] + sum(r["train_calls"] for r in study["rounds"]) + evidence_calls)
+            study["calibration"]["train_calls"] + sum(r["train_calls"] for r in study["rounds"]) + evidence_calls + pilot_calls)
         reports = reports[:1] + reports[3:]
         if toggle:
             assert reports[1]["effective_mode"] == "joint"

@@ -31,10 +31,10 @@ def retrieval_quality(comparison):
     if not comparison:
         return {}
     reference, candidate = comparison["reference"], comparison["candidate"]
-    if (comparison.get("kind") != "retrieval" or comparison.get("suite_purpose") in ("final_test", "post_release")
+    if (comparison.get("kind") != "retrieval" or comparison.get("suite_purpose") != "diagnosis"
             or any(arm["backend"] != "real" for arm in (reference, candidate))
             or comparison["excluded"]):
-        raise ValueError("Quality assessment requires a complete real retrieval comparison outside the final test.")
+        raise ValueError("Quality assessment requires a complete real retrieval comparison on diagnosis data.")
     on_is_candidate = candidate["experience_retrieval"]
     arm = "candidate" if on_is_candidate else "reference"
     factor = (1 if on_is_candidate else -1) * (1 if comparison["higher_is_better"] else -1)
@@ -54,6 +54,7 @@ def retrieval_quality(comparison):
         else:
             label = "neutral"
         quality[injected[0]].append({
+            "suite_purpose": "diagnosis",
             "reference_evaluation_id": reference["evaluation_id"],
             "candidate_evaluation_id": candidate["evaluation_id"], "case_id": pair["case_id"],
             "partition_sha256": pair["partition_sha256"], "validation_gain": validation_gain,
@@ -65,7 +66,7 @@ def retrieval_quality(comparison):
 def distill(rows, quality_by_experience=None):
     groups, siblings = defaultdict(list), defaultdict(list)
     for row in rows:
-        if row.get("suite_purpose") in ("final_test", "post_release"):
+        if row.get("suite_purpose") != "diagnosis":
             raise ValueError("Reserved trajectories cannot be distilled.")
         action = measured_action(row)
         if action is None:

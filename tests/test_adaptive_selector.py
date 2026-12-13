@@ -55,9 +55,24 @@ def test_seed_blocks_and_calibration(monkeypatch):
 
     monkeypatch.setattr("traj_rsi.calibration.compare", compare)
     left, right = report("a", 0), report("b", .001)
-    assert estimate_noise(aa, c, policy, left, right)["noise_threshold"] == pytest.approx(.008)
+    measured = estimate_noise(aa, c, policy, left, right, base)
+    assert measured["noise_threshold"] == pytest.approx(.0055)
+    assert measured["confirmation_noise_threshold"] <= measured["noise_threshold"]
+    assert len(measured["absolute_net_deltas"]) == 2000
+    assert measured["independent_seed_count"] == 5
     with pytest.raises(ValueError):
         estimate_noise(aa, c, policy, left, left)
     right["cases"][0]["baseline_validation"] = .7
     with pytest.raises(ValueError):
         estimate_noise(aa, c, policy, left, right)
+
+
+def test_noise_cancels_opposite_cohort_drifts_and_uses_pooled_band():
+    from traj_rsi.calibration import aggregate_samples
+    base = Suite.model_validate_json(DEFAULT_SUITE.with_name("foursquare_nyc_joint76_selection.json").read_text())
+    a, b = sorted({c.partition.sha256 for c in base.cases})
+    assert set(aggregate_samples({1: {a: .02, b: -.02}, 2: {a: -.01, b: .01}}, base)) == {0}
+    config = criteria().model_copy(update={"noise_threshold": .01, "confirmation_noise_threshold": .002})
+    result = dict(cases=[{}, {}], positive_case_fraction=1, mean_validation_gain=.005)
+    assert adaptive_verdict(result, config, [.005, .005], 10, 10, False)[0] == "reevaluate"
+    assert adaptive_verdict(result, config, [.005, .005], 10, 10, True)[0] == "accepted"

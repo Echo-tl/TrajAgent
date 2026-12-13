@@ -15,6 +15,7 @@ class AcceptanceCriteria(CheckedModel):
     calibration_seeds: int = Field(default=5, ge=2, le=30)
     noise_quantile: float = Field(default=0.90, ge=0.5, le=1)
     additional_seeds: int = Field(default=2, ge=1, le=10)
+    confirmation_noise_threshold: Optional[float] = Field(default=None, ge=0)
     noise_threshold: Optional[float] = Field(default=None, ge=0)
     min_training_saving: float = Field(default=0.20, gt=0, le=1)
     best_retained_score: Optional[float] = None
@@ -173,7 +174,9 @@ def count_repeated_trials(case):
 
 def adaptive_verdict(result, criteria, net, train_left, train_right, confirmed):
     """Called only after protocol, reliability and cost checks pass."""
-    noise = criteria.noise_threshold
+    noise = (criteria.confirmation_noise_threshold if confirmed and criteria.confirmation_noise_threshold is not None
+             else criteria.noise_threshold)
+    result["applied_noise_threshold"] = noise
     if noise is None or not net or len(net) != len(result["cases"]):
         return "rejected", "Missing calibration or baseline evidence."
     gain = mean(net)

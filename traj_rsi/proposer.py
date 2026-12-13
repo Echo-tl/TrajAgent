@@ -78,7 +78,7 @@ FORBIDDEN (never attempt to modify):
 OUTPUT CONTRACT:
 Reply with a single valid JSON object and nothing else:
 {
-  "diagnostic_id": "ID of the diagnostic finding supporting the edit, or null if none applies. Uncited edits rank below cited ones.",
+  "diagnostic_id": "ID of the diagnostic finding supporting the edit, or null if none applies. Multi-candidate screening uses measured diagnosis gains.",
   "rationale": "Concise root-cause diagnosis grounded in the evidence and prior ledger.",
   "expected_effect": "Specific measurable improvement expected on validation Recall@5, reliability, or cost.",
   "changes": {
@@ -185,6 +185,8 @@ def extract_failure_snippets(rows: Iterable[Dict[str, Any]], max_items: int = 4)
             raise ValueError("Monitoring trajectories are reserved for rollback.")
         if row.get("suite_purpose") == "final_test":
             raise ValueError("Final-test trajectories must never be exposed to the Proposer.")
+        if row.get("suite_purpose") != "diagnosis":
+            continue
         outcome = row.get("outcome")
         delta = row.get("validation_delta")
         if delta is None:
@@ -234,10 +236,12 @@ def extract_json_object(text: str) -> Optional[Dict[str, Any]]:
 
 
 def call_proposer_llm(messages: List[Dict[str, str]], model: str, base_url: Optional[str] = None,
-                      timeout: int = 90, temperature: float = 0.2) -> str:
+                      timeout: int = 90, temperature: float = 0.2, extra_body=None) -> str:
     from openai import OpenAI, OpenAIError
 
     load_dotenv_file()
+    options = dict(extra_body or {})
+    maximum = max(PROPOSER_MAX_TOKENS, int(options.pop("max_tokens", PROPOSER_MAX_TOKENS)))
     endpoint = base_url or os.environ.get("TRAJAGENT_LLM_BASE_URL")
     key = resolve_api_key()
     if not key and endpoint:
@@ -249,11 +253,13 @@ def call_proposer_llm(messages: List[Dict[str, str]], model: str, base_url: Opti
             model=model,
             messages=messages,
             temperature=temperature,
-            max_tokens=PROPOSER_MAX_TOKENS,
+            max_tokens=maximum, **({"extra_body": options} if options else {}),
             timeout=timeout,
         )
     except OpenAIError as error:
         raise RuntimeError(f"Proposer LLM call failed ({type(error).__name__}).") from None
+    if reply.choices and getattr(reply.choices[0], "finish_reason", None) == "length":
+        return "Truncated response (finish_reason=length). Reduce reasoning or raise max_tokens."
     message = reply.choices[0].message if reply.choices else None
     return (message.content or "") if message else ""
 
@@ -289,7 +295,7 @@ def training_evidence(rows, scope, parent):
     for row in rows:
         key = row.get("partition_sha256")
         stage = row.get("stage")
-        if (row.get("suite_purpose") not in ("diagnosis", "policy_selection")
+        if (row.get("suite_purpose") != "diagnosis"
                 or row.get("scope") != scope or row.get("policy_version") != parent.policy_version
                 or not key or row.get("da_enabled") != parent.da_enabled
                 or stage not in ("optimize_da", "optimize_po")
@@ -345,11 +351,11 @@ def propose_with_llm(
     relevant_ledger = [
         entry for entry in sim_ledger
         if (entry.get("eval_context") or {}).get("selection_suite_sha256") in (None, suite_hash)
-    ][-8:]
+    ]
     tried_fps = _collect_tried_fingerprints(parent, relevant_history, relevant_ledger, suite_hash)
     round_fps = {policy_fingerprint(patch.changes) for patch in round_candidates}
     edit_sets = {frozenset(policy_diff(parent, patch.changes)) for patch in round_candidates}
-    trace_rows = list(trace_rows or ())
+    trace_rows = [row for row in trace_rows or () if row.get("suite_purpose") == "diagnosis"]
     snippets = extract_failure_snippets(trace_rows, max_items=4) if trace_rows else []
 
     evidence = training_evidence(trace_rows, scope, parent)
@@ -365,7 +371,8 @@ def propose_with_llm(
             "stage_turns": suite.budget.stage_turns,
             "cases": len(suite.cases),
         },
-        "selector_criteria": criteria.model_dump(mode="json"),
+        "selector_criteria": criteria.model_dump(mode="json", exclude={
+            "noise_threshold", "confirmation_noise_threshold", "best_retained_score"}),
         "max_changed_fields": max_policy_edits,
         "current_active_policy": policy_body(parent),
         "diagnostic_findings": [
@@ -389,9 +396,9 @@ def propose_with_llm(
                 "policy_diff": e.get("policy_diff"),
                 "rationale": e.get("rationale"),
                 "expected_effect": e.get("expected_effect"),
-                "observed_outcome": e.get("observed_outcome"),
+                "observed_outcome": {"acceptance_status": (e.get("observed_outcome") or {}).get("acceptance_status")},
             }
-            for e in relevant_ledger
+            for e in relevant_ledger[-8:]
         ],
     }
     if suite.mode in ("da", "joint"):
@@ -421,6 +428,7 @@ def propose_with_llm(
             raw_reply = call_proposer_llm(
                 messages, model=model, base_url=proposer_base_url,
                 temperature=min(0.6, 0.2 + 0.15 * attempt),
+                **({"extra_body": suite.llm_extra_body} if suite.llm_extra_body and model == suite.llm_model else {}),
             )
         parsed = extract_json_object(raw_reply)
         review = {"attempt": attempt + 1, "proposal": parsed or raw_reply}
