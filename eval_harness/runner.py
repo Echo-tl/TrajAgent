@@ -16,7 +16,7 @@ from harness.profile import load_profile
 from harness.schemas import OptimizerPolicy, RunConfig, TaskSpec, da_operator_names, effective_mode
 from harness.state import write_json
 
-from . import porto
+from . import porto, sequence
 from .mock_env import MockBackend
 from .report import aggregate, check_pair_identity, collect_case, save_comparison
 from .suite import REPO, Suite, digest_file, digest_json, harness_source
@@ -73,7 +73,9 @@ def evaluate_suite(args, policy=None):
     suite = Suite.model_validate_json(args.suite.read_text(encoding="utf-8"))
     llm_model = args.llm_model or suite.llm_model
     source = Path("mock")
-    source_digest = porto.fingerprint if suite.model == "MulT-TTE" else digest_file
+    adapter = {"travel_time": porto, "generation": sequence, "recovery": sequence}.get(
+        load_profile(suite.task, suite.dataset, suite.model, mode=suite.mode)[0]["backend"])
+    source_digest = adapter.fingerprint if adapter else digest_file
     code = harness_source()
     if args.version == "H0":
         if policy is not None:
@@ -88,9 +90,10 @@ def evaluate_suite(args, policy=None):
             raise ValueError("Supply --data-root or AUGMOVE_DATA_ROOT.")
         if not endpoint:
             raise ValueError("Supply --llm-base-url or TRAJAGENT_LLM_BASE_URL.")
-        if suite.model == "MulT-TTE":
-            source = porto.source_dir(args.data_root)
-            porto.verify(source, suite)
+        if adapter:
+            source = (porto.source_dir(args.data_root) if adapter is porto
+                      else sequence.source_dir(args.data_root, suite))
+            adapter.verify(source, suite)
         else:
             source = (args.data_root / "dataset/input_format/target" / f"target_{suite.dataset}_{suite.city}.csv").resolve()
         if source_digest(source) != suite.data_sha256:

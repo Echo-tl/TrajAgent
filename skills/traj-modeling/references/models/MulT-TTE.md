@@ -55,25 +55,18 @@ PO 可调整 lr、batch_size、patience、beta、mask_rate 和 loss_val。网络
 在仓库根目录配置底座模型服务后运行。DATA 指向含 dataset/input_format 的数据目录。
 
 ```bash
-python cli.py evolve --query "用 MulT-TTE 在 Porto 做行程时间估计，仅用 PO 优化 MAE" --llm-model MODEL --data-root DATA --gpu-id 0 --rounds 2 --pilot --gate fixed
+python cli.py evolve --query "用 MulT-TTE 在 Porto 做行程时间估计，仅用 PO 优化 MAE" --llm-model MODEL --data-root DATA --gpu-id 0 --rounds 2 --pilot
 ```
 
-- 独立 baseline 和正式终测使用全量 train.npy。演化时按路段数量与行程时间的分位数组合分层，固定种子 42 生成嵌套子集，各策略共享样本。对 val.npy 的轨迹 ID 排序后用种子 42 打乱，60% 用于早停、选权重和 PO 参数，20% 分两组诊断与预筛，20% 分两组做策略选择。各轮复用选择组，只有诊断组可提供外层训练证据。单独 run 的全验证集基线不能用于配对。
-- 每轮请求 5 个候选，合法候选在诊断组短训，按帕累托前沿选出一个与父策略配对。MAE 增益为父策略减候选，单位秒。fixed 要求平均至少改善 1 秒，至少半数案例改善，单案例退步不超过 5 秒，基线漂移上限 0.1 秒，默认只记录平均额外耗时。以上是实验设定。
-- pilot 和正式档每次最多两次 PO 决策。预算由仓库 eval_harness/porto_po_protocol.json 配置。正式运行去掉 --pilot 和 --gate fixed，使用噪声校准。训练种子与分区、抽样种子各自独立。
+- 独立 baseline 和正式终测使用全量 train.npy。演化时按路段数量与行程时间的分位数组合分层，固定种子 42 生成嵌套子集，各策略共享样本。对 val.npy 的轨迹 ID 排序后用种子 42 打乱，60% 用于早停、选权重和 PO 参数，其余 40% 分成四个演进分区。诊断与正式配对使用种子 20、21，预筛轮换两个分区，各取一个种子。每轮从五个提案选一个进行配对，接受后复用执行轨迹。
+- MAE 增益按父策略减候选计算。质量通道要求平均表现不下降、平均净增益至少 1 秒、至少半数案例改善。效率通道要求训练次数节省至少 20%、平均表现和平均净增益不下降，至少半数案例持平或改善。单案例退步上限 5 秒，基线偏差上限 0.1 秒。
+- 预算见 `eval_harness/porto_po_protocol.json`。正式运行去掉 `--pilot`。中等规模使用 `--medium --rounds 3`，每次最多 3 个 PO 决策，其他两档最多 2 个。只有正式档允许终测。
 
-| 阶段 | pilot 样本 × Epoch 上限 | 正式样本 × Epoch 上限 | 训练种子 |
+| 阶段 | pilot 样本 × Epoch 上限 | medium 样本 × Epoch 上限 | 正式样本 × Epoch 上限 |
 |---|---|---|---|
-| 诊断与刷新 | 1024 × 2 | 20000 × 20 | 10 |
-| 候选预筛 | 512 × 1 | 10000 × 5 | 10 |
-| 策略验收 | 1024 × 2 | 20000 × 20 | 20、21 |
-| A/A 校准 | 同验收 | 同验收 | 30 至 34 |
-| 额外复核 | 同验收 | 同验收 | 40 起，每轮两个新种子 |
-| 终测 | 禁止 | 全量 × 50 | 100、101、102 |
-
-固定门控跳过校准和额外复核。
-
-中等规模验证使用 --medium --rounds 3 --gate noise_aware，替换示例中的 --pilot --rounds 2 --gate fixed。该档每次最多 3 个 PO 决策，诊断和验收使用 10000 条 × 10 epoch，预筛使用 5000 条 × 5 epoch，校准和复核沿用验收预算。连续拒绝的停止上限等于请求轮数。pilot 和 medium 均禁止正式终测。
+| 诊断与配对 | 1024 × 2 | 10000 × 10 | 20000 × 20 |
+| 候选预筛 | 512 × 1 | 5000 × 5 | 10000 × 5 |
+| 终测 | 禁止 | 禁止 | 全量 × 50 |
 
 诊断关注末轮仍有改善、连续停滞、参数敏感性、跨组不稳定和正向调参方向。单分区经验只在本次研究内供外层提案器作为假设使用。拒绝记录保留策略差异，长期记忆仍须满足独立分区和质量要求。study_memory_round_N.json 记录每轮输入，study_memory_after_N.json 记录轮末快照。建议先核对成本。检查 study.json 的 experience_writeback 和后续 report.json 中 experience_steps 的 injected、links。
 - 演化不读 test.npy。确认正式策略冻结后，以下命令让初始和冻结策略使用相同初始记忆分别重新执行 PO，按内层验证选定权重后才评测 test.npy。仅允许创建一次 final 目录，结果在 final/comparison.json，按三个种子汇报 MAE、RMSE、MAPE 的均值和样本标准差，以及配对 MAE 增益，正增益表示改善。该对照不衡量新增记忆的独立贡献。

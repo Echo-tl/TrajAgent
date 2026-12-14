@@ -7,7 +7,6 @@ from eval_harness import porto
 from eval_harness.runner import DEFAULT_SUITE
 from harness.schemas import TaskSpec
 from harness.state import write_json
-from traj_rsi.calibration import seed_block
 from traj_rsi.strategy import AcceptanceCriteria, check_suite_roles
 from traj_rsi.workflow import prepare_suites
 from traj_rsi.porto_final import evaluate
@@ -35,6 +34,8 @@ def test_porto_protocol(tmp_path):
                            llm_extra_body={}, pilot=False)
     diagnosis, selection, final = prepare_suites(args, task)
     check_suite_roles(diagnosis, selection, final)
+    assert diagnosis == selection and len(selection.cases) == 8
+    porto.verify(root, selection)
     from traj_rsi.evolution import pilot_suite
     assert pilot_suite(diagnosis, 1).budget.sample_sequences == 10000
     assert selection.budget.sample_sequences == 20000
@@ -60,13 +61,13 @@ def test_porto_protocol(tmp_path):
     np.save(root / "val.npy", np.arange(100)[::-1].reshape(-1, 1))
     assert groups == porto.partitions(root)
     with pytest.raises(ValueError, match="Unauthorized"):
-        porto.verify(root, selection.model_copy(update={"cases": diagnosis.cases}))
-    for gate in ("fixed", "noise_aware"):
-        criteria = AcceptanceCriteria.model_validate_json(
-            DEFAULT_SUITE.with_name(f"criteria_porto_{gate}.json").read_text())
-        blocks = [seed_block(selection, criteria, "confirmation", i) for i in (1, 2)]
-        assert not {c.seed for c in blocks[0].cases} & {c.seed for c in blocks[1].cases}
-        porto.verify(root, blocks[0])
+        porto.verify(root, selection.model_copy(update={"cases": final.cases}))
+    criteria = AcceptanceCriteria.model_validate_json(
+        DEFAULT_SUITE.with_name("criteria_porto_fixed.json").read_text())
+    assert criteria.min_mean_validation_gain == 0
+    assert criteria.min_mean_net_validation_gain == 1
+    assert criteria.min_training_saving == 0.2
+    assert criteria.max_case_validation_regression == 5
     np.save(root / "train.npy", [[13]])
     with pytest.raises(ValueError, match="overlap"):
         prepare_suites(args, task)

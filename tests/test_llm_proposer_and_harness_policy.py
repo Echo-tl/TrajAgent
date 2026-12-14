@@ -252,16 +252,13 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
 
         slow = deepcopy(candidate)
         slow["cases"][0]["seconds"] += 3600
+        slow["cases"][0]["train_attempts"] += 1
+        slow["cases"][0]["tool_calls"] += 1
         for arm in (reference, slow):
             arm["cases"][0]["baseline_validation"] = 0.25
-        for mode in ("fixed", "noise_aware"):
-            for limit, expected in ((None, "accepted"), (3600, "accepted"), (0, "rejected"), (1800, "rejected")):
-                gate = AcceptanceCriteria(gate_mode=mode, train_limit=3, noise_threshold=.001,
-                                          max_mean_extra_seconds=limit)
-                patch = patch_obj.model_copy(update={"validation_criteria": gate})
-                result = select(patch, reference, slow)
-                self.assertEqual(result["mean_seconds_delta"], 3600)
-                self.assertEqual(result["acceptance_status"], expected, result["reasons"])
+        result = select(patch_obj, reference, slow)
+        self.assertEqual(result["mean_seconds_delta"], 3600)
+        self.assertEqual(result["acceptance_status"], "accepted", result["reasons"])
         expensive = deepcopy(slow)
         expensive["cases"][0]["input_tokens"] += 5000
         self.assertEqual(select(patch_obj, reference, expensive)["acceptance_status"], "rejected")
@@ -590,7 +587,6 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
 
         eh = Path(__file__).resolve().parents[1] / "eval_harness"
         criteria = AcceptanceCriteria.model_validate_json((eh / "criteria_joint76.json").read_text(encoding="utf-8"))
-        self.assertIsNone(criteria.max_mean_extra_seconds)
         self.assertEqual(criteria.max_baseline_validation_diff, 0.005)
         self.assertEqual(criteria.min_positive_case_fraction, 0.5)
         self.assertEqual(criteria.min_mean_net_validation_gain, 0.01)
@@ -648,6 +644,9 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         self.assertEqual(decision_ok["positive_case_metric"], "net_validation_gain")
         self.assertEqual(decision_ok["positive_case_fraction"], 1.0)
 
+        lower_start = make_multi_report("lower-start", cand, [(0.396, 0.418)])
+        self.assertEqual(select(patch_obj, ref, lower_start)["acceptance_status"], "accepted")
+
         # 2) Baseline drift illusion: raw gain +0.012 >= 0.01, baseline drift +0.004 <= 0.005, but net gain +0.008 < 0.01 -> rejected
         cand_illusion = make_multi_report("cand-illusion", cand, [(0.404, 0.422)])
         decision_illusion = select(patch_obj, ref, cand_illusion)
@@ -674,6 +673,26 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         decision_strict = select(strict_patch, ref, cand_ok)
         self.assertEqual(decision_strict["acceptance_status"], "rejected")
         self.assertTrue(any("same baseline validation" in r for r in decision_strict["reasons"]))
+
+        # 6) Efficiency saving pass: non-declining validation with >=20% train call saving -> accepted without gain
+        cand_efficient = make_multi_report("cand-eff", cand, [(0.400, 0.410)])
+        cand_efficient["cases"][0]["train_attempts"] = 4  # 20% saving vs ref's 5
+        decision_eff = select(patch_obj, ref, cand_efficient)
+        self.assertEqual(decision_eff["acceptance_status"], "accepted", decision_eff["reasons"])
+        self.assertAlmostEqual(decision_eff["training_saving_fraction"], 0.2, places=6)
+        for scores, expected, fraction in [
+            ([0.435, 0.410, 0.400, 0.400], "accepted", 0.5),
+            ([0.445, 0.400, 0.400, 0.400], "rejected", 0.25),
+        ]:
+            report = make_multi_report("eff-mixed", cand, [(0.40, score) for score in scores])
+            for case in report["cases"]:
+                case["train_attempts"] = 4
+            decision = select(patch_obj, ref_4, report)
+            self.assertEqual(decision["acceptance_status"], expected, decision["reasons"])
+            self.assertEqual(decision["nonnegative_case_fraction"], fraction)
+        cand_eff_decline = make_multi_report("cand-eff-bad", cand, [(0.400, 0.409)])
+        cand_eff_decline["cases"][0]["train_attempts"] = 4
+        self.assertEqual(select(patch_obj, ref, cand_eff_decline)["acceptance_status"], "rejected")
 
 
 if __name__ == "__main__":

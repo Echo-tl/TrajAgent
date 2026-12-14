@@ -62,7 +62,20 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 
 ### 遗留模型（不在新 Baseline 清单内）
 
-以下模型保留卡片与目录登记，用户明确指定时仍可选用。`DeepMove`、`DSTPP` 仍是已接入 Harness 的可执行路由。下文的 DeepMove 联合策略演化约束只适用于 DeepMove，MulT-TTE 的外层演化见其模型卡。
+以下模型保留卡片与目录登记，用户明确指定时仍可选用。`DeepMove`、`DSTPP` 仍是已接入 Harness 的可执行路由。
+
+### 跨模型自演进协议
+
+外层演进统一使用 Evolve Set 和 Held-out Set。前者用于诊断、预筛、配对评估和经验积累，后者封存至策略冻结。根据目录核对任务、指标方向、数据集和后端。仅在具备分区适配和训练后端时运行 `evolve`，参考模型保持 `reference_only`。
+
+| 可执行组合 | Evolve 分区单位 | Held-out | 质量通道平均净增益下限 |
+|---|---|---|---|
+| DeepMove · Foursquare NYC · po/joint | 4 组用户，每组 76 人 | 153 名独立用户 | Recall@5 增加 0.01 |
+| MulT-TTE · Porto · po | 验证轨迹的 40% 分成 4 组，其余 60% 留给内层 | 原始 test.npy | MAE 减少 1 秒 |
+| TrajBERT · Porto/Chengdu · po | 训练归档中固定留出的 10% 轨迹分成 4 组 | 原始测试归档 | 初始平均基线 MAE 的 1% |
+| DSTPP · Earthquake · po | 按原顺序将验证事件序列分成 4 组 | 原始测试序列 | 初始平均基线 MAE 的 1% |
+
+每轮用两个轮换分区各一个种子预筛 5 个提案，选 1 个与当前策略配对。正式演进使用四分区各两个种子。接受后复用候选轨迹。质量通道要求平均表现不降、平均净增益达标、至少半数 case 改善。效率通道要求训练尝试次数节省至少 20%、平均表现持平或改善、至少半数 case 持平或改善，基线齐全时平均净增益也须非负。两条通道均受单案退步、成本和可靠性限制。TrajBERT 和 DSTPP 的单案退步上限取初始平均基线 MAE 的 2%，首次诊断后固定本次研究的阈值。
 
 | 子任务 | 模型 | 接入状态 |
 |---|---|---|
@@ -133,5 +146,5 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 ### 恢复与生成训练
 
 - TrajBERT 用 `Trajectory_Recovery`，选 `porto/Porto` 或 `chengdu/Chengdu`。DSTPP 用 `Trajectory_Generation`，选 `earthquake/Unknown`。斜杠前后分别为 dataset 和 city。
-- 两个模型使用 `cli.py run`，支持 `baseline`、`po`，主指标 `MAE`，`higher_is_better=false`。仅 DeepMove 支持当前 Joint76 外层演化。新模型不使用签到算子或签到画像。
+- 两个模型使用 `cli.py run`，支持 `baseline`、`po`，主指标 `MAE`，`higher_is_better=false`。多轮演化使用 `cli.py evolve` 并明确指定 PO。新模型不使用签到算子或签到画像。
 - 使用 `--data-root` 指定 input_format 目录或其上两级的数据根目录。详见[数据集说明](references/datasets.md)。

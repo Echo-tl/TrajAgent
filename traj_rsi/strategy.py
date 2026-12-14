@@ -1,5 +1,3 @@
-from math import isfinite
-from statistics import mean
 from typing import Any, Dict, Literal, Optional
 
 from pydantic import Field
@@ -11,26 +9,15 @@ from harness.schemas import CheckedModel, OptimizerPolicy
 
 
 class AcceptanceCriteria(CheckedModel):
-    gate_mode: Literal["fixed", "noise_aware"] = "fixed"
-    calibration_seeds: int = Field(default=5, ge=2, le=30)
-    noise_quantile: float = Field(default=0.90, ge=0.5, le=1)
-    additional_seeds: int = Field(default=2, ge=1, le=10)
-    confirmation_noise_threshold: Optional[float] = Field(default=None, ge=0)
-    noise_threshold: Optional[float] = Field(default=None, ge=0)
-    min_training_saving: float = Field(default=0.20, gt=0, le=1)
-    best_retained_score: Optional[float] = None
-    train_limit: Optional[int] = Field(default=None, ge=1)
-    min_mean_validation_gain: float = Field(default=0.01, ge=0, le=1)
+    min_training_saving: Optional[float] = Field(default=None, gt=0, le=1)
+    min_mean_validation_gain: float = Field(default=0.01, ge=0)
     max_case_validation_regression: float = Field(default=0.02, ge=0)
-    max_extra_train_calls: int = Field(default=0, ge=0)
-    max_extra_tool_calls: int = Field(default=0, ge=0)
     max_mean_extra_tokens: int = Field(default=1500, ge=0)
-    max_mean_extra_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     max_baseline_validation_diff: float = Field(default=1e-9, ge=0, le=1)
-    # 验证增益严格大于 0 的 case 占比下限;0 表示不启用,保持旧行为。
+    # 质量通道统计严格改善，效率通道统计持平或改善。0 表示不启用。
     min_positive_case_fraction: float = Field(default=0.0, ge=0, le=1)
     # 扣除基线漂移后的平均净增益下限;None 表示不启用,保持旧行为。
-    min_mean_net_validation_gain: Optional[float] = Field(default=None, ge=0, le=1)
+    min_mean_net_validation_gain: Optional[float] = Field(default=None, ge=0)
 
 
 class PolicyPatch(CheckedModel):
@@ -119,7 +106,9 @@ def propose(report: DiagnosticReport, suite, parent: OptimizerPolicy, criteria: 
 def check_suite_roles(diagnosis, selection, final, monitoring=None):
     if diagnosis.purpose not in (None, "diagnosis"):
         raise ValueError("Expected a diagnosis suite.")
-    if selection.purpose != "policy_selection" or selection.mode not in ("po", "joint") or final.purpose != "final_test":
+    shared = diagnosis == selection and selection.purpose == "diagnosis"
+    if (not shared and selection.purpose != "policy_selection"
+            or selection.mode not in ("po", "joint") or final.purpose != "final_test"):
         raise ValueError("Supply a PO or joint policy-selection suite and a separate final-test suite.")
     suites = (diagnosis, selection, final) if monitoring is None else (diagnosis, selection, final, monitoring)
     if monitoring is not None and monitoring.purpose != "post_release":
@@ -134,18 +123,19 @@ def check_suite_roles(diagnosis, selection, final, monitoring=None):
         spec = protocol()
         tier = tier_for(selection)
         for suite in suites[:3]:
-            expected = spec["final_budget"] if suite is final else spec[tier][suite.purpose]
+            role = "policy_selection" if shared and suite is not final else suite.purpose
+            expected = spec["final_budget"] if suite is final else spec[tier][role]
             if (tier_for(suite) != tier or suite.budget.stage_turns != spec[tier].get("stage_turns", 2)
                     or suite.budget.epochs != expected["epochs"]
                     or suite.budget.sample_sequences != expected.get("sample_sequences")
-                    or {c.seed for c in suite.cases} != set(spec["seeds"][suite.purpose])):
+                    or {c.seed for c in suite.cases} != set(spec["seeds"][role])):
                 raise ValueError("Unexpected Porto budget or seeds.")
         settings = tuple(k for k in settings if k != "budget")
     for other in suites[2:]:
         if any(getattr(other, key) != getattr(selection, key) for key in settings):
             raise ValueError("Selection, final and monitoring suites must use the same experiment settings.")
     used = set()
-    for suite in suites:
+    for suite in (suites[1:] if shared else suites):
         cohort = {user for case in suite.cases for user in case.partition.user_ids}
         if used & cohort:
             raise ValueError("Evaluation cohorts for different purposes must be disjoint.")
@@ -184,31 +174,7 @@ def count_repeated_trials(case):
     return len(completed) - len(set(completed))
 
 
-def adaptive_verdict(result, criteria, net, train_left, train_right, confirmed):
-    """Called only after protocol, reliability and cost checks pass."""
-    noise = (criteria.confirmation_noise_threshold if confirmed and criteria.confirmation_noise_threshold is not None
-             else criteria.noise_threshold)
-    result["applied_noise_threshold"] = noise
-    if noise is None or not net or len(net) != len(result["cases"]):
-        return "rejected", "Missing calibration or baseline evidence."
-    gain = mean(net)
-    saving = 1 - train_right / train_left if train_left else 0
-    result["training_saving_fraction"] = saving
-    positive = result["positive_case_fraction"] >= criteria.min_positive_case_fraction
-    if gain > noise and positive and (noise > 0 or confirmed):
-        return "accepted", "Net validation gain exceeds calibrated noise."
-    # A zero empirical band may reflect a deterministic or underpowered A/A run.
-    efficient = saving >= criteria.min_training_saving - 1e-12 and gain >= 0 and result["mean_validation_gain"] >= 0
-    if confirmed:
-        if efficient:
-            return "accepted", "Confirmed non-declining validation and the required training savings."
-        return "rejected", "Pooled evidence did not confirm improvement above noise."
-    if efficient or (gain > 0 and positive):
-        return "reevaluate", "Confirm marginal gain or training savings on fresh paired seeds."
-    return "rejected", "Insufficient gain, positive coverage or training savings."
-
-
-def select(patch: PolicyPatch, reference, candidate, *, confirmation=None):
+def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
     reasons = []
     result = {
         "patch_id": patch.patch_id, "candidate_policy_version": patch.changes.policy_version,
@@ -217,7 +183,8 @@ def select(patch: PolicyPatch, reference, candidate, *, confirmation=None):
         "acceptance_status": "rejected", "reasons": reasons, "cases": [],
         "validation_criteria": patch.validation_criteria.model_dump(mode="json"),
     }
-    if any(report.get("suite_purpose") != "policy_selection"
+    expected_purpose = "diagnosis" if shared_evolve else "policy_selection"
+    if any(report.get("suite_purpose") != expected_purpose
            or report.get("suite_config_sha256") != patch.selection_suite_sha256
            for report in (reference, candidate)):
         reasons.append("Both reports must use the policy-selection suite frozen in the patch.")
@@ -242,36 +209,10 @@ def select(patch: PolicyPatch, reference, candidate, *, confirmation=None):
         reasons.append(str(error))
         return result
     criteria = patch.validation_criteria
-    adaptive = criteria.gate_mode == "noise_aware"
-    if adaptive and (criteria.noise_threshold is None or criteria.train_limit is None):
-        reasons.append("Adaptive selection needs measured A/A noise and a frozen stage budget.")
-        return result
-    if adaptive:
-        rows = reference["cases"] + candidate["cases"]
-        if not rows or any(r["status"] != "done" or r.get("baseline_validation") is None
-                           or not isfinite(r["validation"]) or not isfinite(r["baseline_validation"]) for r in rows):
-            reasons.append("Incomplete or invalid paired validation data.")
-            return result
-        # Track the high-water mark on the original seeds only, never on a different confirmation mix.
-        direction = 1 if reference["higher_is_better"] else -1
-        incumbent = mean(direction * r["validation"] for r in reference["cases"])
-        proposed = mean(direction * r["validation"] for r in candidate["cases"])
-        best = max(incumbent, criteria.best_retained_score) if criteria.best_retained_score is not None else incumbent
-        result.update(reference_score=incumbent, candidate_score=proposed, stability_floor=best - criteria.noise_threshold)
-        if proposed < result["stability_floor"]:
-            reasons.append("Candidate falls below the best retained score minus calibrated noise.")
-    if confirmation is not None:
-        from .calibration import pool_confirmation
-        try:
-            reference, candidate, comparison = pool_confirmation(
-                patch, reference, candidate, comparison, *confirmation)
-        except ValueError as error:
-            reasons.append(str(error))
-            return result
     if comparison["excluded"] or not comparison["pairs"]:
         reasons.append("At least one required pair did not complete successfully.")
-    higher_is_better = (patch.diagnostic.scope.higher_is_better if patch.diagnostic is not None
-                        else reference.get("higher_is_better", True))
+    higher_is_better = reference.get("higher_is_better", patch.diagnostic.scope.higher_is_better
+                                     if patch.diagnostic is not None else True)
     direction = 1 if higher_is_better else -1
     by_case = {case["case_id"]: case for case in reference["cases"]}
     candidates = {case["case_id"]: case for case in candidate["cases"]}
@@ -301,18 +242,6 @@ def select(patch: PolicyPatch, reference, candidate, *, confirmation=None):
         result["cases"].append(case_entry)
         if gain < -criteria.max_case_validation_regression:
             reasons.append(f"{case_id}: case validation regression exceeds the predeclared limit.")
-        if adaptive:
-            # Formatting, preprocessing and baseline take three mandatory tool calls.
-            for arm in (left, right):
-                if not 1 <= arm["train_attempts"] <= criteria.train_limit or arm["tool_calls"] > criteria.train_limit + 2:
-                    reasons.append(f"{case_id}: shared training or tool budget exceeded.")
-            if left["training_failures"] or right["training_failures"]:
-                reasons.append(f"{case_id}: training failure in adaptive comparison.")
-            if (not isfinite(gain) or base_delta is None or not isfinite(base_delta)
-                    or abs(base_delta) > criteria.max_baseline_validation_diff):
-                reasons.append(f"{case_id}: missing or mismatched baselines.")
-        elif pair["train_attempts"] > criteria.max_extra_train_calls or tool_delta > criteria.max_extra_tool_calls:
-            reasons.append(f"{case_id}: training or tool call budget increased beyond the limit.")
         unexpected_failures = [
             sum(count for kind, count in row["tool_failures"].items()
                 if kind not in ("po_duplicate", "da_duplicate"))
@@ -362,40 +291,49 @@ def select(patch: PolicyPatch, reference, candidate, *, confirmation=None):
     if comparison["mean_delta"]:
         delta = comparison["mean_delta"]
         mean_gain = direction * delta["validation"]
+        train_left = sum(c["train_attempts"] for c in by_case.values())
+        train_right = sum(c["train_attempts"] for c in candidates.values())
+        saving = 1 - train_right / train_left if train_left else 0.0
         result.update(mean_validation_gain=mean_gain, mean_token_delta=delta["input_tokens"] + delta["output_tokens"],
-                      mean_seconds_delta=delta["seconds"])
+                      mean_seconds_delta=delta["seconds"], training_saving_fraction=saving)
         if baseline_deltas:
             result["mean_baseline_validation_delta"] = sum(baseline_deltas) / len(baseline_deltas)
             result["mean_net_validation_gain"] = sum(net_gains) / len(net_gains)
-        if mean_gain < criteria.min_mean_validation_gain:
-            reasons.append("Mean validation gain did not reach the predeclared improvement threshold.")
-        if criteria.min_mean_net_validation_gain is not None:
-            if len(net_gains) != len(result["cases"]) or not net_gains:
-                reasons.append("Net validation gain is required but baseline validation values are missing.")
-            elif result["mean_net_validation_gain"] < criteria.min_mean_net_validation_gain:
-                reasons.append("Mean net validation gain (baseline drift removed) did not reach the predeclared threshold.")
-        if (adaptive or criteria.min_positive_case_fraction > 0) and result["cases"]:
-            use_net = len(net_gains) == len(result["cases"])
-            gain_key = "net_validation_gain" if use_net else "validation_gain"
+        has_all_net = bool(net_gains) and len(net_gains) == len(result["cases"])
+        efficient = (
+            criteria.min_training_saving is not None
+            and saving >= criteria.min_training_saving - 1e-12
+            and mean_gain >= 0
+            and (result["mean_net_validation_gain"] >= 0 if has_all_net else True)
+        )
+        if criteria.min_positive_case_fraction > 0 and result["cases"]:
+            gain_key = "net_validation_gain" if has_all_net else "validation_gain"
             positive = sum(1 for entry in result["cases"] if entry[gain_key] > 0)
             fraction = positive / len(result["cases"])
             result["positive_case_fraction"] = fraction
             result["positive_case_metric"] = gain_key
-            if not adaptive and fraction < criteria.min_positive_case_fraction:
-                reasons.append(f"Only {positive}/{len(result['cases'])} cases improved ({gain_key}); "
-                               "the predeclared positive-case fraction was not reached.")
+            if efficient:
+                nonnegative = sum(1 for entry in result["cases"] if entry[gain_key] >= 0)
+                result["nonnegative_case_fraction"] = nonnegative / len(result["cases"])
+                if result["nonnegative_case_fraction"] < criteria.min_positive_case_fraction:
+                    reasons.append(f"Only {nonnegative}/{len(result['cases'])} cases held steady or improved "
+                                   f"({gain_key}) in the efficiency channel.")
+        if not efficient:
+            if mean_gain < criteria.min_mean_validation_gain:
+                reasons.append("Mean validation gain did not reach the predeclared improvement threshold.")
+            if criteria.min_mean_net_validation_gain is not None:
+                if not has_all_net:
+                    reasons.append("Net validation gain is required but baseline validation values are missing.")
+                elif result["mean_net_validation_gain"] < criteria.min_mean_net_validation_gain:
+                    reasons.append("Mean net validation gain (baseline drift removed) did not reach the predeclared threshold.")
+            if criteria.min_positive_case_fraction > 0 and result["cases"]:
+                if result["positive_case_fraction"] < criteria.min_positive_case_fraction:
+                    reasons.append(f"Only {positive}/{len(result['cases'])} cases improved ({gain_key}); "
+                                   "the predeclared positive-case fraction was not reached.")
         if result["mean_token_delta"] > criteria.max_mean_extra_tokens:
             reasons.append("Mean token cost exceeded the predeclared limit.")
-        limit = criteria.max_mean_extra_seconds
-        if limit is not None and result["mean_seconds_delta"] > limit:
-            reasons.append("Mean wall-clock cost exceeded the predeclared limit.")
-    if adaptive and not reasons:
-        result["acceptance_status"], reason = adaptive_verdict(
-            result, criteria, net_gains, sum(c["train_attempts"] for c in by_case.values()),
-            sum(c["train_attempts"] for c in candidates.values()), confirmation is not None)
-        reasons.append(reason)
-        return result
     if not reasons:
         result["acceptance_status"] = "accepted"
-        reasons.append("All predeclared validation, reliability and cost checks passed.")
+        reasons.append("Non-declining validation and required training savings passed." if comparison["mean_delta"] and efficient
+                       else "All predeclared validation, reliability and cost checks passed.")
     return result

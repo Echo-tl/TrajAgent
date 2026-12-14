@@ -21,15 +21,18 @@ class SequenceBackend:
         if outer and (self.task.dataset != "porto" or self.config.evaluation_purpose not in
                       ("diagnosis", "policy_selection", "final_test")):
             raise ValueError("Expected Porto evolution protocol.")
-        if self.config.sample_users or (self.config.fixed_partition and not outer):
+        cohort = self.config.fixed_partition and self.config.evaluation_purpose == "diagnosis" and not outer
+        sealed = self.config.fixed_partition and self.config.evaluation_purpose == "final_test"
+        if self.config.sample_users or (self.config.fixed_partition and not (outer or cohort or sealed)):
             raise ValueError("These sequence files have no Joint76 user IDs. Use --sample-sequences.")
         files = self.files(self.config.formatted_input)
-        if outer:
+        if outer or cohort:
             del files["test"]
         for path in files.values():
             if not path.is_file():
                 raise ValueError(f"Missing sequence input: {path}")
-        write_json(self.baseline, {"files": {k: str(v) for k, v in files.items()},
+        write_json(self.baseline, {"validation_ids": list(self.config.fixed_partition.user_ids) if cohort else None,
+                                   "files": {k: str(v) for k, v in files.items()},
                                    "dataset": self.task.dataset, "model": self.task.model,
                                    "sample_sequences": self.config.sample_sequences})
         return self.baseline
@@ -69,7 +72,7 @@ class SequenceBackend:
                 raise ValueError("Invalid sequence metrics.")
             return data
         paths["split_info"] = root / "split_info.json"
-        if self.task.model == "MulT-TTE" and cfg.fixed_partition:
+        if cfg.fixed_partition and (self.task.model == "MulT-TTE" or cfg.evaluation_purpose == "diagnosis"):
             del paths["test"]
             return read("validation"), {}, {k: self.state.relative(p) for k, p in paths.items()}
         return read("validation"), read("test"), {k: self.state.relative(p) for k, p in paths.items()}

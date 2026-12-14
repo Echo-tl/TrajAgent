@@ -128,23 +128,11 @@ def test_workflow_early_stop_after_completed_rounds_counts_as_success(monkeypatc
     monkeypatch.setattr("traj_rsi.proposer.call_proposer_llm", propose)
     monkeypatch.setattr(workflow, "cycle", stopped_cycle)
     with TemporaryDirectory() as directory:
-        assert cli.main(["evolve", "--query", "joint NYC", "--llm-model", "offline", "--pilot", "--gate", "fixed",
+        assert cli.main(["evolve", "--query", "joint NYC", "--llm-model", "offline", "--pilot",
                          "--data-root", directory, "--output-dir", directory, "--rounds", "3"]) == 0
         manifest = json.loads(next(Path(directory).rglob("workflow.json")).read_text())
         assert manifest["completed"] and manifest["rounds"] == 1
         assert next(Path(directory).rglob("gated.json")).is_file()
-
-
-def test_confirmation_seeds_are_fresh_every_round():
-    from traj_rsi.calibration import seed_block
-    suite = Suite.model_validate_json(DEFAULT_SUITE.with_name("foursquare_nyc_joint76_selection.json").read_text())
-    criteria = AcceptanceCriteria(gate_mode="noise_aware", calibration_seeds=5, additional_seeds=2)
-    blocks = [seed_block(suite, criteria, "calibration")] + [
-        seed_block(suite, criteria, "confirmation", index) for index in (1, 2, 3)]
-    seeds = [{case.seed for case in block.cases} for block in blocks]
-    assert all(len(s) == n for s, n in zip(seeds, (5, 2, 2, 2)))
-    assert len(set().union(*seeds)) == 11
-    assert not set().union(*seeds) & {case.seed for case in suite.cases}
 
 
 def test_selection_rows_are_rejected_as_evolution_evidence(monkeypatch):

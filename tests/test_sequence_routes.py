@@ -83,3 +83,47 @@ def test_earthquake_numeric_archive(sequence_dir):
     path.write_bytes(pickle.dumps(Path("unexpected")))
     with pytest.raises(pickle.UnpicklingError):
         events(path, None)
+
+
+@pytest.mark.parametrize("model,dataset,city", [
+    ("TrajBERT", "porto", "Porto"), ("DSTPP", "earthquake", "Unknown"),
+])
+def test_sequence_evolve_without_test_archive(sequence_dir, model, dataset, city):
+    import json
+    import pickle
+    import numpy as np
+    from eval_harness import sequence
+    from harness.schemas import TaskSpec
+    from traj_rsi.evolution import pilot_suite
+    from traj_rsi.workflow import prepare_suites, gate_profile, scaled_criteria
+
+    task = TaskSpec(model=model, dataset=dataset, city=city, mode="po", metric_name="MAE",
+                    higher_is_better=False, task=load_catalog()["models"][model]["task"])
+    args = SimpleNamespace(data_root=sequence_dir, pilot=False, llm_model="offline",
+                           llm_tool_mode="auto", llm_extra_body={})
+    root = sequence.source_dir(sequence_dir, task)
+    root.mkdir(parents=True)
+    if model == "TrajBERT":
+        np.savez(root / "TrajBERT_porto_train.npz", traj=np.zeros((80, 2, 4)))
+    else:
+        for split in ("train", "val"):
+            (root / f"data_{split}.pkl").write_bytes(pickle.dumps([[[1, 2, 3], [4, 5, 6]]] * 8))
+    evolve, selection, final = prepare_suites(args, task)
+    assert evolve == selection and len(evolve.cases) == 8
+    sequence.verify(root, evolve)
+    sequence.verify(root, pilot_suite(evolve, 2))
+    with pytest.raises(ValueError, match="Unauthorized"):
+        sequence.verify(root, evolve.model_copy(update={"cases": final.cases}))
+    profile, model_profile = load_profile(task.task, dataset, model, mode="po")
+    config = SimpleNamespace(sample_users=None, fixed_partition=evolve.cases[0].partition,
+                             formatted_input=root, evaluation_purpose="diagnosis", sample_sequences=None)
+    state = SimpleNamespace(config=config, root=sequence_dir, task=task)
+    backend = BACKENDS[profile["backend"]](state, None, profile, model_profile)
+    manifest = json.loads(backend.format_data().read_text(encoding="utf8"))
+    assert "test" not in manifest["files"]
+    assert manifest["validation_ids"] == list(config.fixed_partition.user_ids)
+    filename, units = gate_profile(task)
+    assert units == "initial_baseline"
+    template = json.loads((Path(sequence.__file__).parent / filename).read_text())
+    resolved = scaled_criteria(template, [{"baseline_validation": 0.02}])
+    assert resolved["min_mean_net_validation_gain"] == pytest.approx(0.0002)

@@ -96,6 +96,10 @@ def collect_case(root, case, suite, seconds, error=None):
                 row.update(validation=selected["MAE"], validation_metrics=selected,
                            baseline_validation=outer[baseline["exp_id"]]["MAE"])
             return row
+        if suite.purpose == "diagnosis" and not summary["test"]:
+            row.update(data=summary["data"], selected_exp_id=summary["best_exp_id"],
+                       validation=summary["best_validation"], baseline_validation=summary["baseline_validation"])
+            return row
         score = summary["test"][suite.metric_name]
         best_record = next((item for item in ledger if item["exp_id"] == summary["best_exp_id"]), None)
         row.update({
@@ -305,7 +309,7 @@ def compare(reference, candidate, kind="general", include_test=True):
 
 def save_comparison(reference_path, candidate, folder: Path, kind="general"):
     reference = json.loads(reference_path.read_text(encoding="utf-8"))
-    outer = candidate.get("metric") == "MAE" and candidate.get("suite_purpose") == "policy_selection"
+    outer = candidate.get("metric") == "MAE" and candidate.get("suite_purpose") in ("diagnosis", "policy_selection")
     result = compare(reference, candidate, kind, include_test=not outer)
     write_json(folder / "comparison.json", result)
     if outer:

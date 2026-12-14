@@ -44,8 +44,8 @@ def test_phase_documents():
     assert "references/da_operators.md" not in po
 
 
-@pytest.mark.parametrize("toggle,gate", [(False, "fixed"), (False, "noise_aware"), (True, "noise_aware")])
-def test_evolve_two_rounds(monkeypatch, toggle, gate):
+@pytest.mark.parametrize("toggle", [False, True])
+def test_evolve_two_rounds(monkeypatch, toggle):
     reports = []
     original = MockBackend.preprocess
 
@@ -83,7 +83,7 @@ def test_evolve_two_rounds(monkeypatch, toggle, gate):
             payload = json.loads(messages[1]["content"])
             assert payload["da_toggle_allowed"]
             evidence = payload["train_profiles_and_validation_gains_vs_baseline"]
-            assert len(evidence) == 2
+            assert len(evidence) == 4
             assert all(e["training_profile"]["repeat_visit_rate"] == .375 and e["da"] for e in evidence)
             changes = {"da_enabled": False}
         return json.dumps(dict(rationale="avoid repeats", expected_effect="save training", changes=changes))
@@ -94,7 +94,7 @@ def test_evolve_two_rounds(monkeypatch, toggle, gate):
     monkeypatch.setattr("traj_rsi.proposer.call_proposer_llm", propose)
     with TemporaryDirectory() as directory:
         assert cli.main(["evolve", "--query", "joint NYC", "--llm-model", "offline", "--pilot",
-                         "--gate", gate, "--data-root", directory, "--output-dir", directory, "--rounds", "2"]) == 0
+                         "--data-root", directory, "--output-dir", directory, "--rounds", "2"]) == 0
         manifest = json.loads(next(Path(directory).rglob("workflow.json")).read_text())
         assert manifest["completed"] and not manifest["final_test_run"]
         study = json.loads(Path(manifest["study"]).read_text())
@@ -110,38 +110,28 @@ def test_evolve_two_rounds(monkeypatch, toggle, gate):
             assert sorted(c["rank"] for c in audit["candidates"]) == [1, 2, 3, 4, 5]
             assert [c["patch_id"] for c in audit["candidates"] if c["status"] == "selected"] == [decision["patch_id"]]
         assert next(Path(directory).rglob("gated.json")).is_file()
-        # Accepted rounds rerun the new policy on the diagnosis suite; selection runs never feed evidence.
-        assert requests[0] == "diagnosis"
-        evidence = [r["evidence_run"] for r in study["rounds"] if "evidence_run" in r]
-        assert evidence or not toggle
-        assert all(r["acceptance_status"] == "accepted" for r in study["rounds"] if "evidence_run" in r)
-        assert all(e["policy_version"] == r["active_policy_version"]
-                   for r in study["rounds"] for e in [r.get("evidence_run")] if e)
+        assert {"frozen_policy", "frozen_memory", "final_suite"} <= manifest["freeze"].keys()
+        assert next(Path(directory).rglob("evolve_suite.json")).is_file()
+        assert study["evidence_train_calls_per_accepted_round"] == 0
+        for record in study["rounds"]:
+            assert "evidence_run" not in record
+            if record["acceptance_status"] == "accepted":
+                assert Path(record["reused_evidence_report"]) == Path(record["decision_path"]).parent / record["candidate_report"]
+                assert record["diagnosis_refresh"]["decisions"] > 0
+            else:
+                assert "reused_evidence_report" not in record
         pilots = [r for r in reports if r["suite_id"].endswith("-screen")]
-        assert len(pilots) == 10 and all(r["suite_purpose"] == "diagnosis" for r in pilots)
+        assert len(pilots) == 10
         reports = [r for r in reports if r not in pilots]
-        evidence_reports = [r for r in reports[1:] if r["suite_purpose"] == "diagnosis"]
-        assert len(evidence_reports) == len(evidence)
-        reports = [r for r in reports if r not in evidence_reports]
-        requests = [r for r in requests if r == "policy_selection"]
-        evidence_calls = sum(e["train_calls"] for e in evidence)
-        if gate == "fixed":
-            assert "calibration" not in study and study["max_train_calls"] == 24 + 2 * 6 + 2 * 30
-            assert requests == ["policy_selection"] * 4
-            return
-        assert len(study["calibration"]["absolute_net_deltas"]) == 5
-        assert study["calibration"]["noise_threshold"] == 0
-        extra = sum("confirmation_reports" in r for r in study["rounds"])
+        assert len(reports) == 5
+        assert requests == ["diagnosis"] * 15
+        assert study["max_train_calls"] == 2 * (24 + 30)
+        assert study["max_train_calls"] - study["remaining_train_calls"] == (
+            sum(r["train_calls"] for r in study["rounds"]) + pilot_calls)
         if toggle:
             first = study["rounds"][0]
-            assert first.get("initial_status") == "reevaluate", first["reasons"]
             assert first["acceptance_status"] == "accepted", first["reasons"]
-            assert len(first["cases"]) == 6 and first["train_calls"] == 30
-        assert requests == ["policy_selection"] * (6 + 2 * extra)
-        assert study["max_train_calls"] - study["remaining_train_calls"] == (
-            study["calibration"]["train_calls"] + sum(r["train_calls"] for r in study["rounds"]) + evidence_calls + pilot_calls)
-        reports = reports[:1] + reports[3:]
-        if toggle:
+            assert len(first["cases"]) == 4 and first["train_calls"] == 20
             assert reports[1]["effective_mode"] == "joint"
             assert reports[2]["effective_mode"] == "po" and reports[2]["da_operators"] == []
             for case in reports[2]["cases"]:
@@ -186,3 +176,24 @@ def test_partition_evidence_filters():
     evidence = training_evidence(rows, scope, policy)
     assert len(evidence) == 1 and evidence[0]["training_profile"] == {"users": 2}
     assert evidence[0]["da"] == [-.25, -.25]
+
+
+def test_joint_evolve_partitions():
+    from traj_rsi.evolution import pilot_suite
+
+    args = SimpleNamespace(pilot=False, llm_model="offline", llm_tool_mode="auto", llm_extra_body={})
+    evolve, selection, final = workflow.prepare_suites(args, task())
+    assert evolve == selection and len(evolve.cases) == 8
+    assert evolve.budget.epochs == 5 and {c.seed for c in evolve.cases} == {10, 11}
+    users = {u for c in evolve.cases for u in c.partition.user_ids}
+    held = {u for c in final.cases for u in c.partition.user_ids}
+    assert len(users) == 304 and len(held) == 153 and users.isdisjoint(held)
+    assert {c.seed for c in final.cases} == {10, 11, 12}
+    pairs = set()
+    for index in range(1, 7):
+        pilot = pilot_suite(evolve, index)
+        assert pilot.budget.epochs == 1 and len(pilot.cases) == 2
+        pair = frozenset(c.partition.sha256 for c in pilot.cases)
+        assert len(pair) == 2
+        pairs.add(pair)
+    assert len(pairs) == 6

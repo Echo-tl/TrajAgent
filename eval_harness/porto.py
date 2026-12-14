@@ -75,25 +75,32 @@ def suites(args, task):
     result = []
     spec = protocol()
     tier = "pilot" if args.pilot else "medium" if getattr(args, "medium", False) else "formal"
-    for role in ("diagnosis", "policy_selection", "final_test"):
-        budget = spec[tier][role] if role != "final_test" else spec["final_budget"]
-        cases = [dict(case_id=f"porto-{role}-{i}-{seed}", seed=seed,
+    for role in ("policy_selection", "final_test"):
+        final = role == "final_test"
+        budget = spec["final_budget"] if final else spec[tier][role]
+        cohorts = groups[role] if final else groups["diagnosis"] + groups["policy_selection"]
+        name = "final_test" if final else "evolve"
+        cases = [dict(case_id=f"porto-{name}-{i}-{seed}", seed=seed,
                       partition=dict(user_ids=ids, sha256=digest_json(ids)))
-                 for i, ids in enumerate(groups[role]) for seed in spec["seeds"][role]]
-        result.append(Suite(**task.model_dump(exclude={"request"}), purpose=role,
-                            suite_id=f"porto-po-v2-{tier}-{role}", data_sha256=digest, cases=cases,
+                 for i, ids in enumerate(cohorts) for seed in spec["seeds"][role]]
+        result.append(Suite(**task.model_dump(exclude={"request"}), purpose=role if final else "diagnosis",
+                            suite_id=f"porto-po-v3-{tier}-{name}", data_sha256=digest, cases=cases,
                             llm_model=args.llm_model, llm_tool_mode=args.llm_tool_mode,
                             llm_extra_body=args.llm_extra_body,
                             budget=dict(**budget, stage_turns=spec[tier].get("stage_turns", 2),
                                         threads=4, timeout_seconds=None, total_seconds=None)))
-    return result
+    evolve, final = result
+    return evolve, evolve, final
 
 
 def verify(root, suite):
     groups = partitions(root)
+    allowed = groups.get(suite.purpose, [])
+    if suite.purpose == "diagnosis" and suite.suite_id.startswith("porto-po-v3-"):
+        allowed = groups["diagnosis"] + groups["policy_selection"]
     for case in suite.cases:
         ids = list(case.partition.user_ids)
-        if ids not in groups.get(suite.purpose, []) or digest_json(ids) != case.partition.sha256:
+        if ids not in allowed or digest_json(ids) != case.partition.sha256:
             raise ValueError("Unauthorized Porto evaluation partition.")
 
 

@@ -372,8 +372,7 @@ def propose_with_llm(
             "stage_turns": suite.budget.stage_turns,
             "cases": len(suite.cases),
         },
-        "selector_criteria": criteria.model_dump(mode="json", exclude={
-            "noise_threshold", "confirmation_noise_threshold", "best_retained_score"}),
+        "selector_criteria": criteria.model_dump(mode="json"),
         "max_changed_fields": max_policy_edits,
         "current_active_policy": policy_body(parent),
         "diagnostic_findings": [
@@ -402,6 +401,9 @@ def propose_with_llm(
             for e in relevant_ledger[-8:]
         ],
     }
+    if suite.mode == "po":
+        goal = "Maximize" if suite.higher_is_better else "Minimize"
+        user_payload["objective"] = f"PO only. {goal} {suite.metric_name}. Keep DA settings unchanged."
     if suite.model == "MulT-TTE":
         if study_memory is not None:
             user_payload["study_memory"] = study_memory

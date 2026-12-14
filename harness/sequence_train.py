@@ -1,6 +1,5 @@
 """Process-isolated training on trusted, local AugMove archives."""
 import json
-import pickle
 import random
 import sys
 from pathlib import Path
@@ -9,6 +8,8 @@ import numpy as np
 import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, TensorDataset
+
+from eval_harness.sequence import EventReader
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "UniEnv/model_lib"))
 
@@ -28,7 +29,7 @@ def load_gps(path, ids):
     return TensorDataset(x.float(), visible, missing, target.float())
 
 
-def recovery(files, cfg, limit, device):
+def recovery(files, cfg, limit, device, validation_ids=None):
     from TrajBERT.TrajBERT_model import TrajBERT
     with np.load(files["train"], allow_pickle=False) as archive:
         n = len(archive["traj"])
@@ -36,7 +37,8 @@ def recovery(files, cfg, limit, device):
     order = np.random.default_rng(42).permutation(n)
     cut = max(1, n // 10)
     train = load_gps(files["train"], order[cut:][:limit])
-    val = load_gps(files["train"], order[:cut][:limit])
+    validation = order[:cut][:limit] if validation_ids is None else validation_ids
+    val = load_gps(files["train"], validation)
     observed = train.tensors[0].transpose(1, 2)[train.tensors[1]]
     center = observed.mean(0)
     scale = observed.std(0, unbiased=False).clamp_min(1e-6)
@@ -65,15 +67,10 @@ def recovery(files, cfg, limit, device):
     return model, train, val, lambda: load_gps(files["test"], slice(limit)), run, info
 
 
-class EventReader(pickle.Unpickler):
-    # The supplied Earthquake archives contain only nested lists and numbers.
-    def find_class(self, module, name):
-        raise pickle.UnpicklingError("Earthquake input must be plain numeric sequences.")
-
-
-def events(path, limit):
+def events(path, limit, indices=None):
     with open(path, "rb") as stream:
-        rows = EventReader(stream).load()[:limit]
+        rows = EventReader(stream).load()
+    rows = rows[:limit] if indices is None else [rows[i] for i in indices]
     if not rows:
         raise ValueError("Empty Earthquake split.")
     result = []
@@ -88,9 +85,10 @@ def events(path, limit):
     return result
 
 
-def generation(files, cfg, limit, device):
+def generation(files, cfg, limit, device, validation_ids=None):
     from DSTPP import Transformer_ST, ST_Diffusion, GaussianDiffusion_ST, Model_all
-    train, val = (events(files[k], limit) for k in ("train", "val"))
+    train = events(files["train"], limit)
+    val = events(files["val"], limit, validation_ids)
     values = torch.cat(train)[:, 1:]
     low = values.amin(0)
     span = (values.amax(0) - low).clamp_min(1e-7)
@@ -193,7 +191,8 @@ def main(manifest, device, seed, weights):
     if data["model"] == "MulT-TTE":
         return travel_time(data, cfg, device, weights)
     build = {"TrajBERT": recovery, "DSTPP": generation}[data["model"]]
-    model, train, val, test_loader, run, info = build(data["files"], cfg, data["sample_sequences"], device)
+    model, train, val, test_loader, run, info = build(
+        data["files"], cfg, data["sample_sequences"], device, data.get("validation_ids"))
     for epoch in range(cfg["epochs"]):
         run(train, True)
         print("Completed epoch", epoch + 1)
@@ -202,6 +201,9 @@ def main(manifest, device, seed, weights):
         save("validation", run(val, False))
         if weights:
             torch.save(model.state_dict(), "weights.pt")
+        if "test" not in data["files"]:
+            save("split_info", dict(train=len(train), validation=len(val), normalization=info))
+            return
         test = test_loader()
         save("test", run(test, False))
     save("split_info", dict(train=len(train), validation=len(val), test=len(test), normalization=info))

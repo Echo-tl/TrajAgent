@@ -16,7 +16,6 @@ from harness.schemas import OptimizerPolicy
 from harness.state import write_json
 
 from .__main__ import agent_report
-from .calibration import estimate_noise, seed_block, verify_block
 from .diagnosis import identify_patterns, report_runs
 from .distill import distill
 from .proposer import DEFAULT_MAX_POLICY_EDITS, PROPOSER_MAX_TOKENS, append_sim_entry, policy_diff, propose_with_llm, read_sim_ledger
@@ -61,6 +60,19 @@ def run_block(args, base, suite, policies, distilled, output, name):
     return results
 
 
+def save_suite_paths(root, suites):
+    """Keep both legacy argument names pointing at one shared evolve file."""
+    paths = {}
+    for role, suite in zip(("diagnosis", "selection", "final"), suites):
+        if role == "selection" and suites[0] == suites[1]:
+            paths[role] = paths["diagnosis"]
+            continue
+        name = "evolve" if role == "diagnosis" and suites[0] == suites[1] else role
+        paths[role] = root / f"{name}_suite.json"
+        write_json(paths[role], suite.model_dump(mode="json"))
+    return paths
+
+
 def evaluate_round(args, registry, study_id, index, parent, patch, suites, monitoring, distilled=None):
     round_id = uuid4().hex
     root = registry / "rounds" / round_id
@@ -68,12 +80,11 @@ def evaluate_round(args, registry, study_id, index, parent, patch, suites, monit
     write_json(root / "patch.json", patch.model_dump(mode="json"))
     write_json(root / "parent_policy.json", parent.model_dump(mode="json"))
     write_json(root / "candidate_policy.json", patch.changes.model_dump(mode="json"))
-    for role, suite in zip(("diagnosis", "selection", "final"), suites):
-        write_json(root / f"{role}_suite.json", suite.model_dump(mode="json"))
+    suite_paths = save_suite_paths(root, suites)
     if monitoring:
         write_json(root / "monitoring_suite.json", monitoring.model_dump(mode="json"))
 
-    common = dict(suite=root / "selection_suite.json", backend=args.backend, mock_fault=None,
+    common = dict(suite=suite_paths["selection"], backend=args.backend, mock_fault=None,
                   gpu_id=getattr(args, "gpu_id", None),
                   data_root=args.data_root, llm_base_url=args.llm_base_url, llm_model=None,
                   experience_retrieval=args.experience_retrieval, compare_to=None,
@@ -82,23 +93,8 @@ def evaluate_round(args, registry, study_id, index, parent, patch, suites, monit
     reference, reference_dir = evaluate_suite(argparse.Namespace(**common, version=parent.policy_version), parent)
     candidate, candidate_dir = evaluate_suite(
         argparse.Namespace(**common, version=patch.changes.policy_version), patch.changes)
-    criteria = patch.validation_criteria
-    if criteria.gate_mode == "noise_aware":
-        for report in (reference, candidate):
-            verify_block(suites[1], report)
-    decision = select(patch, reference, candidate)
+    decision = select(patch, reference, candidate, shared_evolve=suites[0] == suites[1])
     case_rows = reference["cases"] + candidate["cases"]
-    if decision["acceptance_status"] == "reevaluate":
-        initial = decision
-        write_json(root / "initial_decision.json", initial)
-        block = seed_block(suites[1], criteria, "confirmation", index)
-        (a, ad), (b, bd) = run_block(args, root, block, (parent, patch.changes), distilled,
-                                      root / "evaluations", "confirmation")
-        case_rows += a["cases"] + b["cases"]
-        decision = select(patch, reference, candidate, confirmation=(suites[1], a, b, index))
-        decision.update(initial_status="reevaluate", confirmation_reports=[
-            (d / "report.json").relative_to(root).as_posix() for d in (ad, bd)])
-        decision["confirmation_complete"] = all(c["status"] == "done" for c in a["cases"] + b["cases"])
     decision.update(round_id=round_id, study_id=study_id, round_index=index, backend=args.backend,
                     policy_rule=patch.rule, selection_suite_sha256=patch.selection_suite_sha256,
                     train_calls=sum(case["train_attempts"] for case in case_rows),
@@ -149,7 +145,7 @@ def prior_feedback(registry):
 
 
 def evidence_rows(directories):
-    """Decision rows from this study's diagnosis-suite runs; selection runs are never used as evidence."""
+    """Read diagnosis evidence, including accepted evaluations on a shared evolve set."""
     reports = [directory / "report.json" for directory in directories]
     rows = report_runs(reports, []) if reports else []
     if any(row["suite_purpose"] != "diagnosis" for row in rows):
@@ -223,6 +219,17 @@ def pilot_suite(diagnosis, index):
     if diagnosis.model == "MulT-TTE":
         from eval_harness.porto import protocol, tier_for
         updates = protocol()[tier_for(diagnosis)]["screen"]
+    if len({c.partition.sha256 for c in cases}) == 4:
+        groups = {}
+        for case in cases:
+            groups.setdefault(case.partition.sha256, []).append(case)
+        cohorts = list(groups.values())
+        pairs = ((0, 1), (2, 3), (0, 2), (1, 3), (0, 3), (1, 2))
+        pair = pairs[(index - 1) % len(pairs)]
+        return diagnosis.model_copy(update={
+            "cases": [cohorts[i][((index - 1) // 2) % len(cohorts[i])] for i in pair],
+            "budget": diagnosis.budget.model_copy(update=updates),
+        })
     offset = (index - 1) % len(cases)
     unique = {}
     for case in cases[offset:] + cases[:offset]:
@@ -302,16 +309,8 @@ def cycle(args):
     proposer_arg = getattr(args, "proposer", "auto")
     proposer_mode = ("llm" if args.backend == "real" else "rule") if proposer_arg == "auto" else proposer_arg
     collect_evidence = refresh or auto_writeback or proposer_mode == "llm"
-    # An accepted round reruns the new policy once on the diagnosis suite to collect fresh evidence.
-    per_evidence = evidence_cost(suites[0]) if collect_evidence else 0
-    adaptive = criteria.gate_mode == "noise_aware"
-    calibration_budget = 0
-    if adaptive:
-        train_limit = 1 + stage_count * selection.budget.stage_turns
-        calibration = seed_block(selection, criteria, "calibration")
-        confirmation = seed_block(selection, criteria, "confirmation")
-        calibration_budget = 2 * len(calibration.cases) * train_limit
-        per_round += 2 * len(confirmation.cases) * train_limit
+    shared_evolve = suites[0] == selection
+    per_evidence = evidence_cost(suites[0]) if collect_evidence and not shared_evolve else 0
     registry = args.output_dir.resolve() / args.backend
     study_id = uuid4().hex
     output = registry / "studies" / study_id
@@ -325,8 +324,7 @@ def cycle(args):
         raise ValueError("Multiple candidates per round require the LLM proposer.")
     pilot_budget = candidate_count * evidence_cost(pilot_suite(pilot_base, 1)) if candidate_count > 1 else 0
     per_round += pilot_budget
-    limit = args.max_train_calls if args.max_train_calls is not None else (
-        calibration_budget + args.rounds * (per_round + per_evidence))
+    limit = args.max_train_calls if args.max_train_calls is not None else args.rounds * (per_round + per_evidence)
     max_edits = getattr(args, "max_policy_edits", DEFAULT_MAX_POLICY_EDITS)
     proposer_model = getattr(args, "proposer_model", None) or selection.llm_model
     proposer_base_url = getattr(args, "proposer_base_url", None) or args.llm_base_url
@@ -350,28 +348,16 @@ def cycle(args):
                "use_feedback": use_feedback, "refresh_diagnosis": refresh, "auto_writeback": auto_writeback,
                "initial_distilled_experiences": str(distilled) if distilled is not None else None,
                "max_train_calls": limit, "reserved_train_calls_per_round": per_round,
-               "evidence_source": "diagnosis_suite", "evidence_train_calls_per_accepted_round": per_evidence,
+               "evidence_source": "accepted_evolve_report" if shared_evolve else "diagnosis_suite",
+               "evidence_train_calls_per_accepted_round": per_evidence,
                "max_consecutive_rejections": args.max_consecutive_rejections, "remaining_train_calls": limit,
                "stop_reason": "interrupted", "rounds": [], "candidate_audits": [],
                "candidates_per_round": candidate_count, "max_evaluated_candidates_per_round": 1,
                "max_policy_edits": max_edits, "pilot_budget_per_round": pilot_budget}
     rejections = 0
     write_json(output / "study.json", summary)
-    if adaptive and limit >= calibration_budget + per_round:
-        initial = active_policy(registry)
-        (a, ad), (b, bd) = run_block(args, output, calibration, (initial, initial), distilled,
-                                      output / "calibration", "calibration")
-        measured = estimate_noise(calibration, criteria, initial, a, b, selection)
-        measured["reports"] = [str(d / "report.json") for d in (ad, bd)]
-        criteria = criteria.model_copy(update={"noise_threshold": measured["noise_threshold"],
-                                               "confirmation_noise_threshold": measured["confirmation_noise_threshold"],
-                                               "train_limit": train_limit})
-        summary["calibration"] = measured
-        summary["remaining_train_calls"] -= measured["train_calls"]
-        write_json(output / "calibration.json", measured)
-        write_json(output / "study.json", summary)
     for index in range(1, args.rounds + 1):
-        if summary["remaining_train_calls"] < per_round or (adaptive and "calibration" not in summary):
+        if summary["remaining_train_calls"] < per_round:
             summary["stop_reason"] = "train_budget"
             break
         parent = active_policy(registry)
@@ -453,7 +439,12 @@ def cycle(args):
                  "distilled_experiences": str(distilled) if distilled is not None else None}
         if collect_evidence:
             try:
-                if decision["acceptance_status"] == "accepted" and summary["remaining_train_calls"] < per_evidence:
+                if shared_evolve:
+                    if decision["acceptance_status"] == "accepted":
+                        candidate_report = root / decision["candidate_report"]
+                        evidence_dirs.append(candidate_report.parent)
+                        entry["reused_evidence_report"] = str(candidate_report)
+                elif decision["acceptance_status"] == "accepted" and summary["remaining_train_calls"] < per_evidence:
                     entry["evidence_run"] = {"status": "skipped_train_budget"}
                 elif decision["acceptance_status"] == "accepted":
                     current = active_policy(registry)
@@ -484,11 +475,6 @@ def cycle(args):
                 else:
                     distilled, entry["experience_writeback"] = write_back(
                         initial_experiences, latest_trace_rows, args, selection.llm_model, output, index)
-        if adaptive and "reference_score" in decision:
-            retained = decision["candidate_score"] if decision["acceptance_status"] == "accepted" else decision["reference_score"]
-            best = max(retained, decision["reference_score"], summary.get("best_retained_score", retained))
-            summary["best_retained_score"] = best
-            criteria = criteria.model_copy(update={"best_retained_score": best})
         if memory is not None and collect_evidence and rows is not None:
             snapshot = study_memory(latest_trace_rows, rejection_history)
             write_json(output / f"study_memory_after_{index}.json", snapshot)
