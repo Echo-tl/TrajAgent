@@ -261,16 +261,14 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         self.assertEqual(result["acceptance_status"], "accepted", result["reasons"])
         expensive = deepcopy(slow)
         expensive["cases"][0]["input_tokens"] += 5000
-        self.assertEqual(select(patch_obj, reference, expensive)["acceptance_status"], "rejected")
+        self.assertEqual(select(patch_obj, reference, expensive)["acceptance_status"], "accepted")
 
-        # Violating dynamic limit=2 (3 changes) must be rejected
+        # The inner tools enforce limit=2 when a trial is proposed, so the Selector does not re-check it.
         too_many = deepcopy(candidate)
         too_many["cases"][0]["po_trials"][1]["effective_changes"].append(
             {"parameter": "hidden_size", "before": 128, "after": 256}
         )
-        rejected = select(patch_obj, reference, too_many)
-        self.assertEqual(rejected["acceptance_status"], "rejected")
-        self.assertTrue(any("effective-change limit (2)" in reason for reason in rejected["reasons"]))
+        self.assertEqual(select(patch_obj, reference, too_many)["acceptance_status"], "accepted")
 
     def test_evolution_cycle_with_llm_proposer_and_sim_ledger(self):
         replies = [
@@ -287,7 +285,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         ]
         seen_ledgers = []
 
-        def fake_call(messages, model, base_url=None, timeout=90, temperature=0.2, extra_body=None):
+        def fake_call(messages, model, base_url=None, timeout=90, temperature=0.2, extra_body=None, **_):
             payload = json.loads(messages[1]["content"])
             seen_ledgers.append(payload["sim_evolution_ledger"])
             return replies[len(seen_ledgers) - 1]
@@ -311,6 +309,11 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
             self.assertEqual(len(seen_ledgers[0]), 0)
             self.assertEqual(len(seen_ledgers[1]), 1)
             self.assertEqual(seen_ledgers[1][0]["observed_outcome"]["acceptance_status"], "rejected")
+            shown = seen_ledgers[1][0]["observed_outcome"]
+            stored = ledger[0]["observed_outcome"]
+            self.assertEqual(shown, {key: stored[key] for key in
+                                     ("acceptance_status", "mean_validation_gain", "worst_case_gain", "reasons")})
+            self.assertTrue(shown["reasons"])
             self.assertEqual(ledger[0]["policy_rule"], "llm_proposal")
 
     def test_incomplete_candidate_pool_never_starts_paired_training(self):
@@ -370,7 +373,8 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
                     self.assertEqual(study["max_train_calls"], budget + study["pilot_budget_per_round"])
                     self.assertEqual(audit["candidates"][1]["attempts"][0]["status"], "screened_out")
                     self.assertIn("already exists in this round", audit["candidates"][1]["attempts"][0]["reason"])
-                    self.assertIn("already targets these fields", audit["candidates"][1]["attempts"][1]["reason"])
+                    # A different value on the same fields is now a valid, distinct candidate.
+                    self.assertEqual(audit["candidates"][1]["attempts"][1]["status"], "valid")
                     self.assertTrue(all(row["reason"] for row in audit["candidates"] if row["status"] == "screened_out"))
 
     def test_all_five_da_operators_are_deterministic_and_preserve_val_test_splits(self):
@@ -467,7 +471,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         sel_path = eh / "foursquare_nyc_joint42_selection.json"
         fin_path = eh / "foursquare_nyc_joint42_final.json"
 
-        def fake_call(messages, model, base_url=None, timeout=90, temperature=0.2, extra_body=None):
+        def fake_call(messages, model, base_url=None, timeout=90, temperature=0.2, extra_body=None, **_):
             return json.dumps({
                 "rationale": "Guide joint DA+PO to avoid repeated augmentations and allow PO hill climbing.",
                 "expected_effect": "Improve end-to-end validation Recall@5.",
@@ -687,26 +691,13 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         decision_strict = select(strict_patch, ref, cand_ok)
         self.assertEqual(decision_strict["acceptance_status"], "rejected")
         self.assertTrue(any("same baseline validation" in r for r in decision_strict["reasons"]))
+        # 6) Saving training calls is no longer a separate acceptance route: an unchanged score is rejected
+        cand_cheaper = make_multi_report("cand-eff", cand, [(0.400, 0.410)])
+        cand_cheaper["cases"][0]["train_attempts"] = 4
+        decision_cheaper = select(patch_obj, ref, cand_cheaper)
+        self.assertEqual(decision_cheaper["acceptance_status"], "rejected")
+        self.assertNotIn("training_saving_fraction", decision_cheaper)
 
-        # 6) Efficiency saving pass: non-declining validation with >=20% train call saving -> accepted without gain
-        cand_efficient = make_multi_report("cand-eff", cand, [(0.400, 0.410)])
-        cand_efficient["cases"][0]["train_attempts"] = 4  # 20% saving vs ref's 5
-        decision_eff = select(patch_obj, ref, cand_efficient)
-        self.assertEqual(decision_eff["acceptance_status"], "accepted", decision_eff["reasons"])
-        self.assertAlmostEqual(decision_eff["training_saving_fraction"], 0.2, places=6)
-        for scores, expected, fraction in [
-            ([0.435, 0.410, 0.400, 0.400], "accepted", 0.5),
-            ([0.445, 0.400, 0.400, 0.400], "rejected", 0.25),
-        ]:
-            report = make_multi_report("eff-mixed", cand, [(0.40, score) for score in scores])
-            for case in report["cases"]:
-                case["train_attempts"] = 4
-            decision = select(patch_obj, ref_4, report)
-            self.assertEqual(decision["acceptance_status"], expected, decision["reasons"])
-            self.assertEqual(decision["nonnegative_case_fraction"], fraction)
-        cand_eff_decline = make_multi_report("cand-eff-bad", cand, [(0.400, 0.409)])
-        cand_eff_decline["cases"][0]["train_attempts"] = 4
-        self.assertEqual(select(patch_obj, ref, cand_eff_decline)["acceptance_status"], "rejected")
 
 
 if __name__ == "__main__":

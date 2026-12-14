@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from eval_harness.runner import DEFAULT_SUITE, evaluate_suite
 from eval_harness.suite import Suite, digest_json, harness_source
-from harness.llm_provider import OpenAICompatibleProvider
+from harness.llm_provider import OpenAICompatibleProvider, append_llm_call
 from harness.policy_registry import active_policy, read_json
 from harness.profile import load_catalog
 from harness.selection import RunnableSelection, select_from_query
@@ -96,8 +96,7 @@ def gate_profile(task):
 def scaled_criteria(template, cases):
     scale = mean(abs(case["baseline_validation"]) for case in cases)
     values = dict(template)
-    for key in ("min_mean_validation_gain", "min_mean_net_validation_gain",
-                "max_case_validation_regression", "max_baseline_validation_diff"):
+    for key in ("min_mean_net_validation_gain", "max_case_validation_regression", "max_baseline_validation_diff"):
         values[key] *= scale
     values["max_baseline_validation_diff"] = min(1.0, values["max_baseline_validation_diff"])
     return AcceptanceCriteria.model_validate(values).model_dump(mode="json")
@@ -107,7 +106,8 @@ def run_workflow(args):
     if not args.llm_model or not args.data_root or not isinstance(args.llm_extra_body, dict):
         raise ValueError("Supply --llm-model, --data-root and a valid LLM configuration.")
     provider = OpenAICompatibleProvider(args.llm_model, args.llm_tool_mode, args.llm_base_url, args.llm_extra_body)
-    result = select_from_query(args.query, provider, load_catalog())
+    selection_calls = []
+    result = select_from_query(args.query, provider, load_catalog(), log=selection_calls)
     print(result.model_dump_json(), flush=True)
     if not isinstance(result, RunnableSelection):
         return 1
@@ -127,6 +127,8 @@ def run_workflow(args):
     output.mkdir(parents=True)
     print(f"Workflow: {output}", flush=True)
     write_json(output / "selection.json", result.model_dump(mode="json"))
+    for record in selection_calls:
+        append_llm_call(output / "llm_calls.jsonl", record)
     write_json(output / "protocol.json", identity)
     suite_paths = save_suite_paths(output, suites)
     paths = []

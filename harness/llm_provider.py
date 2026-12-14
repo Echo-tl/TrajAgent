@@ -1,6 +1,9 @@
 import json
 import os
-from dataclasses import dataclass
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Protocol
 
@@ -51,6 +54,39 @@ class ToolCall:
     response_model: Optional[str] = None
     system_fingerprint: Optional[str] = None
     finish_reason: Optional[str] = None
+    # Full request and raw reply of a real model call, for the llm_calls.jsonl audit log.
+    exchange: Optional[Dict[str, Any]] = field(default=None, compare=False, repr=False)
+
+
+_LOG_LOCK = threading.Lock()
+
+
+def reply_record(reply):
+    """The raw model reply: text, reasoning, tool calls, finish reason, identity and token usage."""
+    choice = reply.choices[0] if reply.choices else None
+    message = choice.message if choice else None
+    usage = reply.usage
+    return {
+        "content": getattr(message, "content", None),
+        # vLLM servers return the thinking text as "reasoning"; older ones as "reasoning_content".
+        "reasoning_content": getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None),
+        "tool_calls": [{"name": call.function.name, "arguments": call.function.arguments}
+                       for call in (getattr(message, "tool_calls", None) or [])],
+        "finish_reason": getattr(choice, "finish_reason", None),
+        "model": getattr(reply, "model", None),
+        "system_fingerprint": getattr(reply, "system_fingerprint", None),
+        "usage": {"prompt_tokens": getattr(usage, "prompt_tokens", None),
+                  "completion_tokens": getattr(usage, "completion_tokens", None)} if usage else None,
+    }
+
+
+def append_llm_call(path, record):
+    """Append one model exchange to a JSONL log. Credentials never enter the record."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps({"time": datetime.now(timezone.utc).isoformat(), **record}, ensure_ascii=False, default=str)
+    with _LOG_LOCK, path.open("a", encoding="utf-8") as stream:
+        stream.write(line + "\n")
 
 
 class ModelProvider(Protocol):
@@ -161,7 +197,9 @@ class OpenAICompatibleProvider:
                 # The AutoDL HTTP client can decode gzip without a Brotli extension.
                 self.client = OpenAI(api_key=key, base_url=self.base_url, max_retries=0,
                                      default_headers={"Accept-Encoding": "gzip"})
+            started = time.monotonic()
             reply = self.client.chat.completions.create(**request)
+            latency = round(time.monotonic() - started, 3)
         except OpenAIError as error:
             # API exceptions can contain service URLs, headers or request bodies.
             raise RuntimeError(f"Model provider failed ({type(error).__name__}).") from None
@@ -170,6 +208,8 @@ class OpenAICompatibleProvider:
                     "system_fingerprint": getattr(reply, "system_fingerprint", None),
                     "finish_reason": getattr(reply.choices[0], "finish_reason", None) if reply.choices else None}
         tokens = ((usage.prompt_tokens or 0) if usage else 0, (usage.completion_tokens or 0) if usage else 0)
+        sent = {key: value for key, value in request.items() if key != "timeout"}
+        identity["exchange"] = {"request": sent, "response": reply_record(reply), "latency_seconds": latency}
         message = reply.choices[0].message if reply.choices else None
         calls = (message.tool_calls or []) if message else []
         if calls:

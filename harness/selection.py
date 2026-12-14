@@ -251,7 +251,7 @@ def validate_selection(catalog, payload, overrides=None):
     return result
 
 
-def select_from_query(query: str, provider: ModelProvider, catalog, timeout=60):
+def select_from_query(query: str, provider: ModelProvider, catalog, timeout=60, log=None):
     """Ask the configured model for one selection, with no data or training tools."""
     if not query or not query.strip() or len(query) > 4000:
         raise ValueError("Supply a non-empty --query of at most 4000 characters.")
@@ -293,6 +293,8 @@ def select_from_query(query: str, provider: ModelProvider, catalog, timeout=60):
         },
     }
     call = provider.complete(messages, [tool], turn=1, timeout=timeout)
+    if log is not None and call.exchange is not None:
+        log.append({"kind": "model_selection", "query": query, **call.exchange})
     if call.name != tool["name"] or not isinstance(call.arguments, dict):
         raise ValueError("Model did not return a submit_selection tool call with JSON arguments.")
     result = validate_selection(catalog, call.arguments)

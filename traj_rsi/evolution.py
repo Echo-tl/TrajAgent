@@ -175,9 +175,8 @@ def write_back(initial, rows, args, llm_model, output, index):
     min_gain = getattr(args, "writeback_min_gain", None)
     if min_gain is not None and min_gain < 0:
         min_gain = None
-    config = {"llm_model": llm_model, "min_partitions": args.writeback_min_partitions,
-              "allowed_quality": list(args.writeback_quality), "min_mean_abs_gain": min_gain}
-    accepted, rejected = gate(distill(rows), llm_model=llm_model, min_partitions=args.writeback_min_partitions,
+    config = {"llm_model": llm_model, "allowed_quality": list(args.writeback_quality), "min_mean_abs_gain": min_gain}
+    accepted, rejected = gate(distill(rows), llm_model=llm_model,
                               allowed_quality=tuple(args.writeback_quality), min_mean_abs_gain=min_gain)
     entries = merge(initial, accepted)
     path = output / f"online_experiences_round_{index}.json"
@@ -388,7 +387,8 @@ def cycle(args):
                         sim_ledger=sim_ledger, trace_rows=latest_trace_rows, study_memory=memory,
                         proposer_model=proposer_model, proposer_base_url=proposer_base_url,
                         round_candidates=candidates, audit=record["attempts"],
-                        max_policy_edits=edit_limit,
+                        max_policy_edits=edit_limit, llm_log=output / "llm_calls.jsonl",
+                        llm_context={"round": index, "slot": slot},
                     )
                 finally:
                     write_json(audit_path, audit)
@@ -529,7 +529,6 @@ def parse_args(argv=None):
                         help="Initial gated experience catalog from traj_rsi.writeback (requires retrieval).")
     parser.add_argument("--auto-writeback", action="store_true",
                         help="After each round, distill and gate this study's runs into the next round's catalog.")
-    parser.add_argument("--writeback-min-partitions", type=int, default=2)
     parser.add_argument("--writeback-min-gain", type=float, default=0.01,
                         help="Admit unverified rules whose own evidence shows a consistent mean validation change "
                              "of at least this size. Retrieval quality labels need a separate A/B run, so fresh "
@@ -551,8 +550,6 @@ def parse_args(argv=None):
             raise ValueError("Training and rejection budgets must be positive.")
         if not 0 < args.rollback_drop <= 1 or not 0 < args.rollback_case_drop <= 1:
             raise ValueError("Rollback drop thresholds must be in (0, 1].")
-        if args.writeback_min_partitions < 1:
-            raise ValueError("--writeback-min-partitions must be positive.")
         return args
     except ValueError as error:
         parser.error(str(error))

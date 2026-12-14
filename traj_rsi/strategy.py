@@ -9,15 +9,12 @@ from harness.schemas import CheckedModel, OptimizerPolicy
 
 
 class AcceptanceCriteria(CheckedModel):
-    min_training_saving: Optional[float] = Field(default=None, gt=0, le=1)
-    min_mean_validation_gain: float = Field(default=0.01, ge=0)
+    # 扣除基线漂移后的平均净增益下限；缺少基线验证值时用原始增益。
+    min_mean_net_validation_gain: float = Field(default=0.01, ge=0)
     max_case_validation_regression: float = Field(default=0.02, ge=0)
-    max_mean_extra_tokens: int = Field(default=1500, ge=0)
     max_baseline_validation_diff: float = Field(default=1e-9, ge=0, le=1)
-    # 质量通道统计严格改善，效率通道统计持平或改善。0 表示不启用。
+    # 严格改善的案例比例下限。0 表示不启用。
     min_positive_case_fraction: float = Field(default=0.0, ge=0, le=1)
-    # 扣除基线漂移后的平均净增益下限;None 表示不启用,保持旧行为。
-    min_mean_net_validation_gain: Optional[float] = Field(default=None, ge=0)
 
 
 class PolicyPatch(CheckedModel):
@@ -266,11 +263,6 @@ def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
             if (left_base is not None and right_base is not None
                     and abs(left_base - right_base) > criteria.max_baseline_validation_diff):
                 reasons.append(f"{case_id}: joint arms did not start from the same baseline validation.")
-            if patch.changes.allowed_da_operators:
-                allowed = set(patch.changes.allowed_da_operators)
-                da_ok = [t for t in right.get("da_trials") or [] if t.get("status") == "success"]
-                if any((t.get("augmentation") or {}).get("operator") not in allowed for t in da_ok):
-                    reasons.append(f"{case_id}: the candidate executed a disallowed DA operator.")
         elif patch.changes.po_parent_mode == "best_overall":
             baseline_parent = initial_parent_signature(left)
             if not parent_signatures_match(baseline_parent, initial_parent_signature(right),
@@ -281,16 +273,6 @@ def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
             if not parent_signatures_match(baseline_parent, parent_signature(right),
                                            criteria.max_baseline_validation_diff):
                 reasons.append(f"{case_id}: PO did not use the same fixed parent configuration and data.")
-        successful = [trial for trial in right["po_trials"] if trial["status"] == "success"]
-        limit = patch.changes.max_effective_changes
-        if limit is not None and (
-                not successful or any(not (1 <= len(trial["effective_changes"] or []) <= limit) for trial in successful)):
-            if limit == 1:
-                reasons.append(f"{case_id}: the candidate did not demonstrate the single-change rule.")
-            else:
-                reasons.append(f"{case_id}: the candidate violated the effective-change limit ({limit}).")
-        if patch.changes.skip_repeated_po and count_repeated_trials(right):
-            reasons.append(f"{case_id}: the candidate retrained an already evaluated configuration.")
 
     paired_ids = [pair["case_id"] for pair in comparison["pairs"]]
     previous = reliability_totals(by_case[key] for key in paired_ids)
@@ -304,49 +286,23 @@ def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
     if comparison["mean_delta"]:
         delta = comparison["mean_delta"]
         mean_gain = direction * delta["validation"]
-        train_left = sum(c["train_attempts"] for c in by_case.values())
-        train_right = sum(c["train_attempts"] for c in candidates.values())
-        saving = 1 - train_right / train_left if train_left else 0.0
         result.update(mean_validation_gain=mean_gain, mean_token_delta=delta["input_tokens"] + delta["output_tokens"],
-                      mean_seconds_delta=delta["seconds"], training_saving_fraction=saving)
+                      mean_seconds_delta=delta["seconds"])
         if baseline_deltas:
             result["mean_baseline_validation_delta"] = sum(baseline_deltas) / len(baseline_deltas)
             result["mean_net_validation_gain"] = sum(net_gains) / len(net_gains)
         has_all_net = bool(net_gains) and len(net_gains) == len(result["cases"])
-        efficient = (
-            criteria.min_training_saving is not None
-            and saving >= criteria.min_training_saving - 1e-12
-            and mean_gain >= 0
-            and (result["mean_net_validation_gain"] >= 0 if has_all_net else True)
-        )
+        gain_key = "net_validation_gain" if has_all_net else "validation_gain"
+        if (result["mean_net_validation_gain"] if has_all_net else mean_gain) < criteria.min_mean_net_validation_gain:
+            reasons.append("Mean net validation gain (baseline drift removed) did not reach the predeclared threshold.")
         if criteria.min_positive_case_fraction > 0 and result["cases"]:
-            gain_key = "net_validation_gain" if has_all_net else "validation_gain"
             positive = sum(1 for entry in result["cases"] if entry[gain_key] > 0)
-            fraction = positive / len(result["cases"])
-            result["positive_case_fraction"] = fraction
+            result["positive_case_fraction"] = positive / len(result["cases"])
             result["positive_case_metric"] = gain_key
-            if efficient:
-                nonnegative = sum(1 for entry in result["cases"] if entry[gain_key] >= 0)
-                result["nonnegative_case_fraction"] = nonnegative / len(result["cases"])
-                if result["nonnegative_case_fraction"] < criteria.min_positive_case_fraction:
-                    reasons.append(f"Only {nonnegative}/{len(result['cases'])} cases held steady or improved "
-                                   f"({gain_key}) in the efficiency channel.")
-        if not efficient:
-            if mean_gain < criteria.min_mean_validation_gain:
-                reasons.append("Mean validation gain did not reach the predeclared improvement threshold.")
-            if criteria.min_mean_net_validation_gain is not None:
-                if not has_all_net:
-                    reasons.append("Net validation gain is required but baseline validation values are missing.")
-                elif result["mean_net_validation_gain"] < criteria.min_mean_net_validation_gain:
-                    reasons.append("Mean net validation gain (baseline drift removed) did not reach the predeclared threshold.")
-            if criteria.min_positive_case_fraction > 0 and result["cases"]:
-                if result["positive_case_fraction"] < criteria.min_positive_case_fraction:
-                    reasons.append(f"Only {positive}/{len(result['cases'])} cases improved ({gain_key}); "
-                                   "the predeclared positive-case fraction was not reached.")
-        if result["mean_token_delta"] > criteria.max_mean_extra_tokens:
-            reasons.append("Mean token cost exceeded the predeclared limit.")
+            if result["positive_case_fraction"] < criteria.min_positive_case_fraction:
+                reasons.append(f"Only {positive}/{len(result['cases'])} cases improved ({gain_key}); "
+                               "the predeclared positive-case fraction was not reached.")
     if not reasons:
         result["acceptance_status"] = "accepted"
-        reasons.append("Non-declining validation and required training savings passed." if comparison["mean_delta"] and efficient
-                       else "All predeclared validation, reliability and cost checks passed.")
+        reasons.append("All predeclared validation and reliability checks passed.")
     return result

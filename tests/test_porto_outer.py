@@ -64,9 +64,8 @@ def test_porto_protocol(tmp_path):
         porto.verify(root, selection.model_copy(update={"cases": final.cases}))
     criteria = AcceptanceCriteria.model_validate_json(
         DEFAULT_SUITE.with_name("criteria_porto_fixed.json").read_text())
-    assert criteria.min_mean_validation_gain == 0
     assert criteria.min_mean_net_validation_gain == 1
-    assert criteria.min_training_saving == 0.2
+    assert criteria.min_positive_case_fraction == 0.5
     assert criteria.max_case_validation_regression == 5
     np.save(root / "train.npy", [[13]])
     with pytest.raises(ValueError, match="overlap"):

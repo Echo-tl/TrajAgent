@@ -102,6 +102,9 @@ class UnifiedAgentLoop:
                          response_model=call.response_model, system_fingerprint=call.system_fingerprint,
                          finish_reason=call.finish_reason,
                          input_tokens=call.input_tokens, output_tokens=call.output_tokens)
+        if call.exchange is not None:
+            self.state.log_llm_call(kind="inner_decision", turn=turn, decision_snapshot_id=before.snapshot_id,
+                                    **call.exchange)
         if call.name:
             result = self.registry.invoke(allowed, call.name, arguments)
         else:

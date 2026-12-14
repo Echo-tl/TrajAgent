@@ -44,6 +44,14 @@ class RunState:
             "run_id": self.run_id, "stage": self.stage.value, "event": event, **self.policy_links(), **details,
         })
 
+    def log_llm_call(self, **details):
+        """Full model input and output for one decision, next to trace.jsonl."""
+        from .llm_provider import append_llm_call
+        append_llm_call(self.root / "llm_calls.jsonl", {
+            "run_id": self.run_id, "stage": self.stage.value, "step_id": self.step_id,
+            "snapshot_id": self.snapshot_id, **self.policy_links(), **details,
+        })
+
     def policy_links(self):
         links = {"evaluation_id": self.config.evaluation_id} if self.config.evaluation_id else {}
         if self.config.policy:

@@ -71,7 +71,8 @@ def test_evolve_two_rounds(monkeypatch, toggle):
 
     def propose(messages, **kwargs):
         payload = json.loads(messages[1]["content"])
-        assert all(set(entry["observed_outcome"]) == {"acceptance_status"}
+        assert all(set(entry["observed_outcome"]) == {"acceptance_status", "mean_validation_gain",
+                                                      "worst_case_gain", "reasons"}
                    for entry in payload["sim_evolution_ledger"])
         assert "noise_threshold" not in payload["selector_criteria"]
         feedback.append(len(payload["sim_evolution_ledger"]))
@@ -130,7 +131,9 @@ def test_evolve_two_rounds(monkeypatch, toggle):
             sum(r["train_calls"] for r in study["rounds"]) + pilot_calls)
         if toggle:
             first = study["rounds"][0]
-            assert first["acceptance_status"] == "accepted", first["reasons"]
+            # Turning DA off saves training but no longer passes without a validation gain.
+            assert first["acceptance_status"] == "rejected"
+            assert any("Mean net validation gain" in reason for reason in first["reasons"])
             assert len(first["cases"]) == 4 and first["train_calls"] == 20
             assert reports[1]["effective_mode"] == "joint"
             assert reports[2]["effective_mode"] == "po" and reports[2]["da_operators"] == []
@@ -176,6 +179,28 @@ def test_partition_evidence_filters():
     evidence = training_evidence(rows, scope, policy)
     assert len(evidence) == 1 and evidence[0]["training_profile"] == {"users": 2}
     assert evidence[0]["da"] == [-.25, -.25]
+
+
+def test_po_evidence_lists_each_trial_with_parameters_and_validation():
+    policy = OptimizerPolicy(policy_version="parent")
+    assert policy.da_enabled
+    scope = {"model": "TrajBERT", "higher_is_better": False}
+    row = dict(scope=scope, policy_version="parent", partition_sha256="a", suite_purpose="diagnosis",
+               da_enabled=False, stage="optimize_po", outcome="improved", baseline_validation=.0157,
+               case_id="diagnosis-0-10", seed=10, turn=1, validation=.0137, augmentation=None,
+               effective_changes=[{"parameter": "hidden_size", "before": 128, "after": 256}])
+    rows = [row, dict(row, turn=2, validation=.0153,
+                      effective_changes=[{"parameter": "hidden_size", "before": 128, "after": 512}])]
+    assert training_evidence(rows, scope, policy) == []
+    evidence = training_evidence(rows, scope, policy, "po")
+    assert len(evidence) == 1 and evidence[0]["po"] == pytest.approx([.002, .0004])
+    assert evidence[0]["trials"] == [
+        {"case_id": "diagnosis-0-10", "seed": 10, "stage": "optimize_po", "turn": 1,
+         "changes": {"hidden_size": [128, 256]}, "baseline_validation": .0157, "validation": .0137},
+        {"case_id": "diagnosis-0-10", "seed": 10, "stage": "optimize_po", "turn": 2,
+         "changes": {"hidden_size": [128, 512]}, "baseline_validation": .0157, "validation": .0153},
+    ]
+    assert training_evidence([dict(row, da_enabled=True)], scope, policy, "joint")
 
 
 def test_joint_evolve_partitions():

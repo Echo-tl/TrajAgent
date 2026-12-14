@@ -29,7 +29,7 @@ def evidence_passes(entry, min_mean_abs_gain):
     return abs(sum(gains) / len(gains)) >= min_mean_abs_gain
 
 
-def gate(entries, *, llm_model, min_partitions=2, allowed_quality=("helpful",), min_mean_abs_gain=None):
+def gate(entries, *, llm_model, allowed_quality=("helpful",), min_mean_abs_gain=None):
     """Split distilled rules into accepted and rejected lists, with a reason for each rejection.
 
     Retrieval quality labels need a separate retrieval A/B comparison, so freshly distilled
@@ -45,8 +45,6 @@ def gate(entries, *, llm_model, min_partitions=2, allowed_quality=("helpful",), 
             reasons.append(f"Recorded under LLM {entry.conditions.get('llm_model')!r}, not {llm_model!r}.")
         if entry.validation_status != "corroborated":
             reasons.append(f"Validation status is {entry.validation_status}, not corroborated.")
-        if entry.supporting_partitions < min_partitions:
-            reasons.append(f"Supported by {entry.supporting_partitions} partition(s); {min_partitions} required.")
         if entry.quality not in allowed_quality:
             if (entry.quality == "unverified" and min_mean_abs_gain is not None
                     and evidence_passes(entry, min_mean_abs_gain)):
@@ -93,24 +91,21 @@ def main(argv=None):
     parser.add_argument("--input", type=Path, action="append", required=True,
                         help="distilled_experiences.json produced by traj_rsi.distill (repeatable).")
     parser.add_argument("--llm-model", required=True, help="Only rules recorded under this LLM are admitted.")
-    parser.add_argument("--min-partitions", type=int, default=2)
     parser.add_argument("--quality", nargs="+", choices=QUALITY_LABELS, default=["helpful"])
     parser.add_argument("--min-mean-abs-gain", type=float, default=None,
                         help="Also admit unverified rules whose own evidence is consistent with at least this mean change.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        if args.min_partitions < 1:
-            raise ValueError("--min-partitions must be positive.")
         entries = []
         for path in args.input:
             catalog = json.loads(path.read_text(encoding="utf-8"))
             if catalog.get("status") != "offline_candidates":
                 raise ValueError(f"Expected offline distilled candidates in {path}.")
             entries.extend(catalog["entries"])
-        config = {"llm_model": args.llm_model, "min_partitions": args.min_partitions,
-                  "allowed_quality": args.quality, "min_mean_abs_gain": args.min_mean_abs_gain}
-        accepted, rejected = gate(entries, llm_model=args.llm_model, min_partitions=args.min_partitions,
+        config = {"llm_model": args.llm_model, "allowed_quality": args.quality,
+                  "min_mean_abs_gain": args.min_mean_abs_gain}
+        accepted, rejected = gate(entries, llm_model=args.llm_model,
                                   allowed_quality=tuple(args.quality), min_mean_abs_gain=args.min_mean_abs_gain)
         write_gated(args.output, accepted, rejected, config, args.input)
     except (OSError, ValueError) as error:

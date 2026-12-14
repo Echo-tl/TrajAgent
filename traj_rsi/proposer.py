@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
@@ -9,7 +10,7 @@ from pydantic import ValidationError
 
 from eval_harness.suite import digest_json
 from harness.diagnostic_context import DiagnosticReport
-from harness.llm_provider import load_dotenv_file, resolve_api_key
+from harness.llm_provider import append_llm_call, load_dotenv_file, reply_record, resolve_api_key
 from harness.schemas import OptimizerPolicy, da_operator_names
 
 
@@ -49,6 +50,7 @@ MODULE_FIELDS = {
 
 PROPOSER_SYSTEM_SKILL = """You are the outer-loop Harness Proposer for TrajRSI (a Recursive Self-Improvement system for trajectory modeling agents).
 Your job is to inspect historical execution diagnostics, concrete failure/regression trajectory snippets, and the Self-Improvement Memory (SIM) ledger of prior rounds, then propose ONE targeted, testable Harness policy update.
+`train_profiles_and_validation_gains_vs_baseline` lists each diagnosis trial of the active policy per partition: case, turn, changed parameters as [before, after], and validation against that case's baseline.
 
 ALLOWED MODIFICATION SURFACE (only keys inside `changes`):
 - max_effective_changes: null (unrestricted) or integer in [1, 5]. Hard cap on effective parameter changes per PO attempt. Prefer soft guidance in `system_guidance` unless multi-parameter regressions clearly require a hard cap; avoid overly strict cap=1 when parent is fixed to baseline unless justified.
@@ -104,6 +106,10 @@ def policy_diff(before: OptimizerPolicy | Dict[str, Any], after: OptimizerPolicy
         for field in EVOLVABLE_FIELDS
         if left.get(field) != right.get(field)
     }
+
+
+# Paired evaluation and diagnosis share the evolve cases, so the measured outcome adds no new exposure.
+LEDGER_OUTCOME_KEYS = ("acceptance_status", "mean_validation_gain", "worst_case_gain", "reasons")
 
 
 def read_sim_ledger(registry: Path) -> List[Dict[str, Any]]:
@@ -236,7 +242,7 @@ def extract_json_object(text: str) -> Optional[Dict[str, Any]]:
 
 
 def call_proposer_llm(messages: List[Dict[str, str]], model: str, base_url: Optional[str] = None,
-                      timeout: int = 90, temperature: float = 0.2, extra_body=None) -> str:
+                      timeout: int = 90, temperature: float = 0.2, extra_body=None, log=None, context=None) -> str:
     from openai import OpenAI, OpenAIError
 
     load_dotenv_file()
@@ -248,16 +254,17 @@ def call_proposer_llm(messages: List[Dict[str, str]], model: str, base_url: Opti
         key = "not-required"
     client = OpenAI(api_key=key, base_url=endpoint, max_retries=0,
                     default_headers={"Accept-Encoding": "gzip"})
+    request = dict(model=model, messages=messages, temperature=temperature, max_tokens=maximum,
+                   **({"extra_body": options} if options else {}))
     try:
-        reply = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=maximum, **({"extra_body": options} if options else {}),
-            timeout=timeout,
-        )
+        started = time.monotonic()
+        reply = client.chat.completions.create(**request, timeout=timeout)
+        latency = round(time.monotonic() - started, 3)
     except OpenAIError as error:
         raise RuntimeError(f"Proposer LLM call failed ({type(error).__name__}).") from None
+    if log is not None:
+        append_llm_call(log, {"kind": "outer_proposer", **(context or {}), "request": request,
+                              "response": reply_record(reply), "latency_seconds": latency})
     if reply.choices and getattr(reply.choices[0], "finish_reason", None) == "length":
         return "Truncated response (finish_reason=length). Reduce reasoning or raise max_tokens."
     message = reply.choices[0].message if reply.choices else None
@@ -289,15 +296,17 @@ PROFILE_FIELDS = (
 )
 
 
-def training_evidence(rows, scope, parent):
+def training_evidence(rows, scope, parent, mode=None):
     """Summarize successful trials under the active policy, counting each partition once."""
+    # Trajectory rows record whether DA was in effect, which is never the case in PO mode.
+    expected_da = parent.da_enabled if mode is None else (mode in ("joint", "da") and parent.da_enabled)
     groups = {}
     for row in rows:
         key = row.get("partition_sha256")
         stage = row.get("stage")
         if (row.get("suite_purpose") != "diagnosis"
                 or row.get("scope") != scope or row.get("policy_version") != parent.policy_version
-                or not key or (scope.get("model") != "MulT-TTE" and row.get("da_enabled") != parent.da_enabled)
+                or not key or (scope.get("model") != "MulT-TTE" and row.get("da_enabled") != expected_da)
                 or stage not in ("optimize_da", "optimize_po")
                 or row.get("outcome") not in ("improved", "regressed", "tied")
                 or row.get("validation") is None or row.get("baseline_validation") is None):
@@ -306,12 +315,19 @@ def training_evidence(rows, scope, parent):
         item = groups.setdefault(key, {
             "training_profile": {k: profile[k] for k in PROFILE_FIELDS
                                  if isinstance(profile.get(k), (float, int))},
-            "baseline_validation": row["baseline_validation"], "da": [], "po": [],
+            "baseline_validation": row["baseline_validation"], "da": [], "po": [], "trials": [],
         })
         direction = 1 if scope["higher_is_better"] else -1
         gains = item[stage.removeprefix("optimize_")]
         if len(gains) < 12:
             gains.append(direction * (row["validation"] - row["baseline_validation"]))
+            item["trials"].append({
+                "case_id": row.get("case_id"), "seed": row.get("seed"), "stage": stage, "turn": row.get("turn"),
+                "changes": {c["parameter"]: [c.get("before"), c.get("after")]
+                            for c in row.get("effective_changes") or [] if "parameter" in c},
+                **({"augmentation": row["augmentation"]} if row.get("augmentation") else {}),
+                "baseline_validation": row["baseline_validation"], "validation": row["validation"],
+            })
     return list(groups.values())[:8]
 
 
@@ -332,6 +348,8 @@ def propose_with_llm(
     round_candidates=(),
     audit=None,
     max_policy_edits: Optional[int] = DEFAULT_MAX_POLICY_EDITS,
+    llm_log=None,
+    llm_context=None,
 ):
     """Generate a validated PolicyPatch using an LLM Proposer grounded in diagnostics, traces, and SIM ledger."""
     from .strategy import PolicyPatch
@@ -355,11 +373,10 @@ def propose_with_llm(
     ]
     tried_fps = _collect_tried_fingerprints(parent, relevant_history, relevant_ledger, suite_hash)
     round_fps = {policy_fingerprint(patch.changes) for patch in round_candidates}
-    edit_sets = {frozenset(policy_diff(parent, patch.changes)) for patch in round_candidates}
     trace_rows = [row for row in trace_rows or () if row.get("suite_purpose") == "diagnosis"]
     snippets = extract_failure_snippets(trace_rows, max_items=4) if trace_rows else []
 
-    evidence = training_evidence(trace_rows, scope, parent)
+    evidence = training_evidence(trace_rows, scope, parent, suite.mode)
     active_stage = "da" if parent.da_enabled else "po"
     can_toggle = suite.mode == "joint" and sum(bool(e[active_stage]) for e in evidence) >= 2
     user_payload = {
@@ -396,7 +413,7 @@ def propose_with_llm(
                 "policy_diff": e.get("policy_diff"),
                 "rationale": e.get("rationale"),
                 "expected_effect": e.get("expected_effect"),
-                "observed_outcome": {"acceptance_status": (e.get("observed_outcome") or {}).get("acceptance_status")},
+                "observed_outcome": {key: (e.get("observed_outcome") or {}).get(key) for key in LEDGER_OUTCOME_KEYS},
             }
             for e in relevant_ledger[-8:]
         ],
@@ -419,9 +436,7 @@ def propose_with_llm(
             for patch in round_candidates
         ]
         user_payload["diversity_requirement"] = (
-            "Propose a different effective policy from every listed candidate. "
-            "Use a different set of changed policy fields. Rewording guidance or changing only a value "
-            "on the same set of fields does not qualify. Target a distinct diagnostic hypothesis. "
+            "Propose a different effective policy from every listed candidate. Target a distinct diagnostic hypothesis. "
             "Avoid unrelated edits. Consider DA selection, PO guardrails, parent choice, context or retrieval."
         )
 
@@ -438,6 +453,7 @@ def propose_with_llm(
             raw_reply = call_proposer_llm(
                 messages, model=model, base_url=proposer_base_url,
                 temperature=min(0.6, 0.2 + 0.15 * attempt),
+                log=llm_log, context={**(llm_context or {}), "attempt": attempt + 1},
                 **({"extra_body": suite.llm_extra_body} if suite.llm_extra_body and model == suite.llm_model else {}),
             )
         parsed = extract_json_object(raw_reply)
@@ -485,8 +501,6 @@ def propose_with_llm(
                         error_msg = "An equivalent policy configuration was already evaluated in an earlier round. Propose a distinct strategy."
                     elif cand_fp in round_fps:
                         error_msg = "An equivalent policy configuration already exists in this round. Propose a distinct strategy."
-                    elif frozenset(policy_diff(parent, preview)) in edit_sets:
-                        error_msg = "Another candidate already targets these fields. Choose a different edit mechanism."
                     elif max_policy_edits is not None and len(policy_diff(parent, preview)) > max_policy_edits:
                         error_msg = (f"The proposal changes {len(policy_diff(parent, preview))} policy fields; "
                                      f"at most {max_policy_edits} are allowed so the effect stays attributable.")

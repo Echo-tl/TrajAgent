@@ -49,7 +49,7 @@ class ExperienceDistillationTest(unittest.TestCase):
         rules = distill([*strong, *weak, *mixed])
         for row in rules:
             self.assertEqual(row.quality, "unverified")
-        kwargs = dict(llm_model=None, min_partitions=2, allowed_quality=("helpful",))
+        kwargs = dict(llm_model=None, allowed_quality=("helpful",))
         rules = [rule.model_copy(update={"conditions": {**rule.conditions, "llm_model": None}}) for rule in rules]
         accepted, _ = gate(rules, **kwargs)
         self.assertEqual(accepted, [])
@@ -93,7 +93,7 @@ class ExperienceDistillationTest(unittest.TestCase):
                       "pairs": [dict(case, case_id="one", partition_sha256="a"),
                                 dict(case, case_id="two", partition_sha256="b")]}
         rules = distill(rows, retrieval_quality(comparison))
-        accepted, rejected = gate(rules, llm_model="qwen3.5-9b", min_partitions=2, allowed_quality=("helpful",))
+        accepted, rejected = gate(rules, llm_model="qwen3.5-9b", allowed_quality=("helpful",))
         self.assertEqual(len(accepted), 1)
         self.assertEqual(accepted[0].action["length"], 3)
         self.assertEqual(len(rejected), 2)
@@ -109,7 +109,7 @@ class ExperienceDistillationTest(unittest.TestCase):
                 memory.import_distilled(raw_path)
             gated_path = root / "gated.json"
             write_gated(gated_path, accepted, rejected,
-                        {"llm_model": "qwen3.5-9b", "min_partitions": 2, "allowed_quality": ["helpful"]},
+                        {"llm_model": "qwen3.5-9b", "allowed_quality": ["helpful"]},
                         [raw_path])
             payload = json.loads(gated_path.read_text(encoding="utf-8"))
             self.assertEqual(payload["status"], GATED_STATUS)
