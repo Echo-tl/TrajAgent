@@ -668,6 +668,20 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         self.assertEqual(decision_steady["acceptance_status"], "accepted")
         self.assertAlmostEqual(decision_steady["positive_case_fraction"], 0.5, places=6)
 
+        paired = make_multi_report("reliability-ref", parent, [(0.40, 0.41)] * 2)
+        improved = make_multi_report("reliability-cand", cand, [(0.40, 0.43)] * 2)
+        improved["cases"][0]["tool_failures"] = {
+            "po_change_limit": 1, "po_no_change": 1, "po_duplicate": 1, "da_duplicate": 1,
+        }
+        self.assertEqual(select(patch_obj, paired, improved)["acceptance_status"], "accepted")
+        paired["cases"][0].update(training_failures=1, tool_failures={"runtime_error": 1})
+        improved["cases"][1].update(training_failures=1, tool_failures={"runtime_error": 1})
+        self.assertEqual(select(patch_obj, paired, improved)["acceptance_status"], "accepted")
+        improved["cases"][1]["training_failures"] = 2
+        self.assertEqual(select(patch_obj, paired, improved)["acceptance_status"], "rejected")
+        improved["cases"][1].update(training_failures=0, tool_failures={"runtime_error": 2})
+        self.assertEqual(select(patch_obj, paired, improved)["acceptance_status"], "rejected")
+
         # 5) Strict default criteria (1e-9) rejects the 0.003 baseline diff
         strict_patch = patch_obj.model_copy(update={"validation_criteria": AcceptanceCriteria()})
         decision_strict = select(strict_patch, ref, cand_ok)

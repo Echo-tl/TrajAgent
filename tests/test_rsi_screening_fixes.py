@@ -170,3 +170,22 @@ def test_pilot_front_excludes_failed_and_dominated_candidates(monkeypatch):
     assert audit["pareto_front"] == ["balanced", "specialist"]
     assert audit["pilot_train_calls"] == 16
     assert audit["candidates"][-1]["status"] == "screened_out"
+
+
+def test_training_timeout_is_counted_once_in_reliability():
+    from types import SimpleNamespace
+    from eval_harness.report import collect_case
+    from traj_rsi.strategy import reliability_totals
+
+    case = SimpleNamespace(case_id="sample", seed=10, partition=SimpleNamespace(sha256="part"))
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "ledger.jsonl").write_text('{"exp_id":"train1","status":"timeout","stage":"baseline","duration_seconds":1}')
+        events = [
+            {"event": "tool_end", "ok": False, "error_type": "timeout", "exp_id": "train1"},
+            {"event": "tool_end", "ok": False, "error_type": "timeout"},
+        ]
+        (root / "trace.jsonl").write_text("\n".join(json.dumps(event) for event in events))
+        row = collect_case(root, case, SimpleNamespace(metric_name="MAE"), 1, error="timeout")
+    assert row["tool_failures"] == {"timeout": 2}
+    assert reliability_totals([row]) == {"training_failures": 1, "unexpected_tool_failures": 1}

@@ -30,7 +30,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 |                                         | 出行时间估计 `Travel_Time_Estimation`      | `gps` + 路网   | `porto`、`chengdu`                                | 备选 [MulT-TTE](references/models/MulT-TTE.md) | `baseline` / `po`                   | `MAE`（↓）             | `[已可执行]`  |
 | **2. 轨迹恢复** `Trajectory_Recovery`       | 稀疏轨迹恢复 `Trajectory_Recovery`         | `gps`        | `porto`、`chengdu`（论文原用 T-Drive、Geolife、CDR，见模型卡） | 首选 [TrajBERT](references/models/TrajBERT.md) | `baseline` / `po`（论文表 7 另含 `joint`） | `MAE`（↓）             | `[已可执行]`  |
 |                                         | 自由空间轨迹恢复 `Trajectory_Recovery`       | `gps`（网格）    | `porto`、`chengdu`                                | 补充 [TERI](references/models/TERI.md)         | `baseline` / `po`                   | `Recall`（↑）          | `[参考待接入]` |
-| **3. 轨迹分类** `Trajectory_Classification` | 轨迹用户关联 `Trajectory_User_Linkage`     | `checkin`    | `foursquare`、`brightkite`                        | 首选 [S2TUL](references/models/S2TUL.md)       | `baseline` / `da` / `po` / `joint`  | `Hit@5` / `Acc@5`（↑） | `[参考待接入]` |
+| **3. 轨迹分类** `Trajectory_Classification` | 轨迹用户关联 `Trajectory_User_Linkage`     | `checkin`    | `foursquare`、`brightkite`                        | 首选 [S2TUL](references/models/S2TUL.md)       | `baseline` / `da` / `po` / `joint`  | `Acc@5`（↑） | `[参考待接入]` |
 |                                         | 轨迹用户关联 `Trajectory_User_Linkage`     | `checkin`    | `foursquare`、`brightkite`                        | 备选 [MainTUL](references/models/MainTUL.md)   | `baseline` / `po`（内置长期增强）           | `Acc@5`（↑）           | `[参考待接入]` |
 | **4. 轨迹生成** `Trajectory_Generation`     | 活动轨迹生成 `Trajectory_Generation`       | `checkin`    | `foursquare`                                     | [VOLUNTEER](references/models/VOLUNTEER.md)  | `baseline` / `po`                   | `JSD`（↓）             | `[参考待接入]` |
 |                                         | 可控轨迹生成 `Trajectory_Generation`       | `gps`        | `porto`、`chengdu`                                | [TrajGPT](references/models/TrajGPT.md)      | `baseline` / `po`                   | `Acc@5`（↑，区域预测）      | `[参考待接入]` |
@@ -39,30 +39,42 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 | **6. 轨迹检索** `Trajectory_Retrieval`      | 轨迹相似度检索 `Trajectory_Retrieval`       | `gps`        | `porto`、`chengdu`                                | 首选 [TrajCL](references/models/TrajCL.md)     | `baseline` / `po`（内置对比增强）           | `Hit@5`（↑）           | `[参考待接入]` |
 |                                         | 长轨迹相似度检索 `Trajectory_Retrieval`      | `gps`        | `porto`、`chengdu`                                | 备选 [TrajGAT](references/models/TrajGAT.md)   | `baseline` / `po`                   | `HR@10`（↑）           | `[参考待接入]` |
 
+### 本轮实验清单与分区规则
+
+本轮确定 7 项任务、14 个模型。下表列出各任务可用的指标，具体裁决主指标见对应卡片。↑ 表示越高越好，↓ 表示越低越好。
+
+| 代表模型 | 建议分区单位 | 任务类型 | 主指标 |
+|---|---|---|---|
+| ROTAN、GETNext | 用户组 | 下一地点预测 | Recall@5 ↑ / Acc@5 ↑ |
+| MulT-TTE、HierETA | 行程轨迹组 | 出行时间估计 | MAE ↓ |
+| TrajBERT、TERI | 轨迹序列组 | 轨迹恢复 | MAE ↓ / Recall ↑ |
+| S2TUL、MainTUL | 保留用户类别的轨迹组 | 轨迹用户关联 | Acc@5 ↑ |
+| VOLUNTEER、TrajGPT | 轨迹或事件序列组 | 轨迹生成 | JSD ↓ / Acc@5 ↑ / MAE ↓ |
+| CACSR、MMTEC | 下游任务样本组 | 轨迹表示 | Acc@5 ↑ / Acc@1 ↑ |
+| TrajCL、TrajGAT | 查询轨迹组 | 轨迹检索 | Hit@5 ↑ / HR@10 ↑ |
+
+下一地点预测的两张卡片均沿用目录的 `Acc@5`，可另报 `Recall@5`。轨迹生成按输出类型选指标，VOLUNTEER 比较分布，TrajGPT 评估区域预测，时间回归可另报 `MAE`。同一轮父策略和候选须使用相同指标、方向及评估样本。
+
 ### 官方训练预算与数据增强速查
 
-下表取自各模型官方仓库默认值或论文设置，细节、出处和可调参数见各模型卡片。“未核实”表示论文与仓库均未给出。
+下表取自各模型官方仓库默认值或论文设置，细节、出处和可调参数见各模型卡片。“未核实”表示论文与仓库均未给出。“官方 / 论文数据集”是作者使用的数据，不等于仓库已有数据：仓库目录只含 `foursquare`、`brightkite`、`gowalla`、`beijing`、`porto`、`chengdu`、`tencent`、`earthquake`，其余数据需自备，用目录数据复现的结果不能直接与论文数字比较。
 
-| 模型 | 官方 epochs | batch / 学习率 | 论文或仓库给出的训练时间与硬件 | 是否需要数据增强 |
-|---|---|---|---|---|
-| ROTAN | 60（脚本） | 128 / 1e-3，warmup 加余弦 | 未核实，显存需不低于 24 GB | 否 |
-| GETNext | 200 | 20 / 1e-3 | 未给时长，RTX 3090 | 否，`da` 可选 |
-| HierETA | 100 | 32 / 1e-4 | 未核实 | 否，不建议 |
-| MulT-TTE | 50，patience 10 | 48 / 1e-3 | 未核实 | 否，内置路段掩码 |
-| TrajBERT | 50 | 256 / 1e-3（README 示例 1e-4） | 未核实 | 否，内置掩码 |
-| TERI | 恢复 150，检测 50 | 128 / 3e-4 | 未核实 | 否，内置丢点与对比视图 |
-| S2TUL | 200 | 64 / 1e-3 | 未核实 | 否，`da` 可选 |
-| MainTUL | 30，patience 3 | 512 / 1e-3 | 未核实 | 否，内置长期历史增强 |
-| VOLUNTEER | 30 | 1 / 1e-5 | 未核实 | 否，不建议 |
-| TrajGPT | 最多 2000，patience 50 | 64 / Adafactor 默认 | A100 上约 45 分钟 | 否 |
-| CACSR | 最多 100，patience 10 | 4 / 1e-3 | 未核实 | 否，内置隐空间对抗扰动，`da` 可选 |
-| MMTEC | 预训练 30 | 512 / 0.1 | 约 0.37 分钟每轮 | 否，设计上无需增强 |
-| TrajGAT | 100 | 2 / 1e-3 | 未核实 | 否，依赖距离矩阵 |
-| TrajCL | 最多 20，patience 5 | 128 / 1e-3 | V100，约 55 分钟（Porto 10 万条） | 否，内置视图增强 |
-
-### 遗留模型（不在新 Baseline 清单内）
-
-以下模型保留卡片与目录登记，用户明确指定时仍可选用。`DeepMove`、`DSTPP` 仍是已接入 Harness 的可执行路由。
+| 模型 | 官方 / 论文数据集 | 官方 epochs | batch / 学习率 | 论文或仓库给出的训练时间与硬件 | 是否需要数据增强 |
+|---|---|---|---|---|---|
+| ROTAN | NYC、TKY（Foursquare）、CA（来源未说明） | 60（脚本） | 128 / 1e-3，warmup 加余弦 | 未核实，显存需不低于 24 GB | 否 |
+| GETNext | NYC、TKY（Foursquare）、Gowalla-CA | 200 | 20 / 1e-3 | 未给时长，RTX 3090 | 否，`da` 可选 |
+| HierETA | 滴滴脱敏订单（仓库仅 4 个样例文件，不公开全量） | 100 | 32 / 1e-4 | 未核实 | 否，不建议 |
+| MulT-TTE | 成都（DataCastle 竞赛）、波尔图（Kaggle） | 50，patience 10 | 48 / 1e-3 | 未核实 | 否，内置路段掩码 |
+| TrajBERT | T-Drive、Geolife、CDR 基站记录 | 50 | 256 / 1e-3（README 示例 1e-4） | 未核实 | 否，内置掩码 |
+| TERI | T-Drive | 恢复 150，检测 50 | 128 / 3e-4 | 未核实 | 否，内置丢点与对比视图 |
+| S2TUL | Foursquare（仓库仅带 NYC）、Brightkite、Gowalla | 200 | 64 / 1e-3 | 未核实 | 否，`da` 可选 |
+| MainTUL | Foursquare、Weeplaces | 30，patience 3 | 512 / 1e-3 | 未核实 | 否，内置长期历史增强 |
+| VOLUNTEER | NYC、TKY（Foursquare）；代码另支持 GeoLife、MME、ISP（运营商数据未公开） | 30 | 1 / 1e-5 | 未核实 | 否，不建议 |
+| TrajGPT | GeoLife、MobilitySim（私有仿真数据，旧金山 2,000 个体、30 天） | 最多 2000，patience 50 | 64 / Adafactor 默认 | A100 上约 45 分钟 | 否 |
+| CACSR | Gowalla、Foursquare NYC、Foursquare 雅加达（JKT） | 最多 100，patience 10 | 4 / 1e-3 | 未核实 | 否，内置隐空间对抗扰动，`da` 可选 |
+| MMTEC | 成都、西安（滴滴出租车行程，取行程数前 2 万名司机） | 预训练 30 | 512 / 0.1 | 约 0.37 分钟每轮 | 否，设计上无需增强 |
+| TrajGAT | Porto | 100 | 2 / 1e-3 | 未核实 | 否，依赖距离矩阵 |
+| TrajCL | Porto、成都、西安、德国（用户提交轨迹） | 最多 20，patience 5 | 128 / 1e-3 | V100，约 55 分钟（Porto 10 万条） | 否，内置视图增强 |
 
 ### 跨模型自演进协议
 
@@ -76,6 +88,10 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 | DSTPP · Earthquake · po | 按原顺序将验证事件序列分成 4 组 | 原始测试序列 | 初始平均基线 MAE 的 1% |
 
 每轮用两个轮换分区各一个种子预筛 5 个提案，选 1 个与当前策略配对。正式演进使用四分区各两个种子。接受后复用候选轨迹。质量通道要求平均表现不降、平均净增益达标、至少半数 case 改善。效率通道要求训练尝试次数节省至少 20%、平均表现持平或改善、至少半数 case 持平或改善，基线齐全时平均净增益也须非负。两条通道均受单案退步、成本和可靠性限制。TrajBERT 和 DSTPP 的单案退步上限取初始平均基线 MAE 的 2%，首次诊断后固定本次研究的阈值。
+
+### 遗留模型（不在新 Baseline 清单内）
+
+以下模型保留卡片与目录登记，用户明确指定时仍可选用。`DeepMove`、`DSTPP` 仍是已接入 Harness 的可执行路由。
 
 | 子任务 | 模型 | 接入状态 |
 |---|---|---|
@@ -94,7 +110,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 ## 二、运行与评测约束
 
 - **按数据类别严格匹配**：禁止跨数据类别强配模型（如将 `gps` 数据交给 `DeepMove`）；先核对[数据集说明](references/datasets.md)与目标模型卡片的输入要求。
-- **用户群隔离与防泄漏**：诊断、策略选择与封存终测的用户群严格隔离；封存终测结果禁止进入提案、策略选择或经验写回。DA 仅作用于训练会话，验证/测试集保持不变。
+- **分区与防泄漏**　诊断和策略选择共享 Evolve Set。按上表指定的样本单位隔离 Held-out Set。用户关联任务保留用户类别，检索任务隔离查询轨迹。终测结果禁止进入提案、策略选择或经验写回。DA 仅作用于训练数据。
 - **训练数据画像** 使用原始训练会话的访问频率、重复访问率、单次出现的 POI 占比、会话长度、时间间隔和相邻距离提出假设，结合基线及验证反馈选算子和参数。画像不含原始轨迹。
 - **DeepMove 联合策略演化** 选型 JSON 保持 `mode=joint`。策略字段 `da_enabled` 默认为真。外层提案可单独切换该字段，内层按已生效的策略运行。关闭时仅运行基线和 PO，PO 预算不变。用 `effective_mode` 核对执行结果。
 - **数据增强配置**：`DeepMove / foursquare` 的 `da`、`joint` 默认从十个签到算子中每轮选择一个。复跑历史五项需显式指定旧策略，详见[增强配置](references/da_operators.md)。新清单里的 ROTAN、GETNext、S2TUL、CACSR 接入后可复用签到算子，其余模型不使用签到算子。

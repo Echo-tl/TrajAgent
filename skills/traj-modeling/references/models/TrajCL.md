@@ -1,5 +1,9 @@
 # 模型卡片：TrajCL
 
+**本轮实验**　轨迹检索 · 主指标 `Hit@5` ↑。核对 Hit@5 与上游 HR@5 的定义后再映射结果键。
+
+**建议分区单位**　查询轨迹组。按查询轨迹 ID 分组。固定候选库、相关性标注和自匹配排除规则，封存终测查询及其标注。
+
 - **任务大类**：轨迹检索（`Trajectory_Retrieval`）
 - **子任务**：轨迹相似度检索（`Trajectory_Retrieval`）
 - **数据类别**：GPS 轨迹（`gps`）｜推荐数据集：`Porto`、`Chengdu`
@@ -18,7 +22,7 @@ TrajCL（Contrastive Trajectory Learning）是面向**GPS 轨迹相似度计算�
 
 ## 二、输入数据与数据增强方式
 
-- **输入格式**：连续采样的 GPS 坐标轨迹（经空间网格划分后同时输入空间坐标与结构网格特征，典型数据集为 `Porto`、`Chengdu`）。
+- **输入格式**：连续采样的 GPS 坐标轨迹（经空间网格划分后同时输入空间坐标与结构网格特征，典型数据集为 `Porto`、`Chengdu`）。论文实验数据为 Porto、成都、西安和德国（用户提交轨迹，约 17 万条），预处理保留 20 至 200 个点的轨迹（[论文](https://arxiv.org/abs/2210.05155)）。
 - **数据增强（DA）**：**不需要外部增强，增强是模型内置的**。训练时对同一条轨迹生成两个视图，默认视图一为点掩码（`mask`，`traj_mask_ratio` 0.3），视图二为子轨迹裁剪（`subset`，保留比例 `traj_subset_ratio` 0.7）。另有简化（`simplify`，`traj_simp_dist` 100 米）、平移（`shift`，`traj_shift_dist` 200 米）和恒等（`straight`）三种变换可选，见 `utils/traj.py`。接入候选的 `po` 针对其 Transformer 与表征维度，也可以把视图组合与比例当作调参对象，不要再叠加外部轨迹增强。
 
 ---

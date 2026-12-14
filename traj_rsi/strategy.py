@@ -174,6 +174,17 @@ def count_repeated_trials(case):
     return len(completed) - len(set(completed))
 
 
+def reliability_totals(rows):
+    policy_checks = {"po_duplicate", "da_duplicate", "po_change_limit", "po_no_change"}
+    training = tools = 0
+    for row in rows:
+        training += row["training_failures"]
+        # Older reports lack the experiment linkage needed to remove overlapping errors.
+        failures = row.get("non_training_tool_failures", row["tool_failures"])
+        tools += sum(count for kind, count in failures.items() if kind not in policy_checks)
+    return {"training_failures": training, "unexpected_tool_failures": tools}
+
+
 def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
     reasons = []
     result = {
@@ -242,13 +253,6 @@ def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
         result["cases"].append(case_entry)
         if gain < -criteria.max_case_validation_regression:
             reasons.append(f"{case_id}: case validation regression exceeds the predeclared limit.")
-        unexpected_failures = [
-            sum(count for kind, count in row["tool_failures"].items()
-                if kind not in ("po_duplicate", "da_duplicate"))
-            for row in (left, right)
-        ]
-        if right["training_failures"] > left["training_failures"] or unexpected_failures[1] > unexpected_failures[0]:
-            reasons.append(f"{case_id}: tool or training failures increased.")
 
         if patch.target == "joint_harness":
             for arm, enabled in ((left, parent.get("da_enabled", True)), (right, patch.changes.da_enabled)):
@@ -287,6 +291,15 @@ def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
                 reasons.append(f"{case_id}: the candidate violated the effective-change limit ({limit}).")
         if patch.changes.skip_repeated_po and count_repeated_trials(right):
             reasons.append(f"{case_id}: the candidate retrained an already evaluated configuration.")
+
+    paired_ids = [pair["case_id"] for pair in comparison["pairs"]]
+    previous = reliability_totals(by_case[key] for key in paired_ids)
+    proposed = reliability_totals(candidates[key] for key in paired_ids)
+    result["reliability"] = {"reference": previous, "candidate": proposed}
+    for key, label in (("training_failures", "training failures"),
+                       ("unexpected_tool_failures", "unexpected tool failures")):
+        if proposed[key] > previous[key]:
+            reasons.append(f"Total {label} increased across paired cases ({previous[key]} to {proposed[key]}).")
 
     if comparison["mean_delta"]:
         delta = comparison["mean_delta"]

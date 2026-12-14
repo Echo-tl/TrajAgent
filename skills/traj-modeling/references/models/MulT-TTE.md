@@ -1,5 +1,9 @@
 # MulT-TTE｜出行时间估计
 
+**本轮实验**　出行时间估计 · 主指标 `MAE` ↓。Porto 使用 val.npy 中的四组外层行程，封存 test.npy。
+
+**建议分区单位**　行程轨迹组。按完整行程 ID 分组，路段、行程特征和时长标签随行程一起划分，按秒计算误差。
+
 任务为 `Travel_Time_Estimation`。已匹配路网的轨迹输入模型，联合学习掩码路段预测和行程时间回归。按验证集 MAE 最小化选权重，另报告 RMSE、MAPE。内部随机掩码属于训练目标，无需签到增强。
 
 **Baseline 角色**：GPS 出行时间估计的备选模型（IEEE TITS 2024，OpenAlex 引用 18），首选为 [HierETA](HierETA.md)。它需要路网，数据已就位，所以是当前可执行的出行时间估计模型。官方仓库：[TXLiao/MulT-TTE](https://github.com/TXLiao/MulT-TTE)。

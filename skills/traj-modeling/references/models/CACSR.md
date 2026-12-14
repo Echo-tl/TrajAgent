@@ -1,5 +1,9 @@
 # 模型卡片：CACSR
 
+**本轮实验**　轨迹表示 · 主指标 `Acc@5` ↑。
+
+**建议分区单位**　下游任务样本组。按下游任务的原始样本分组，同源样本的增强视图随原样本划分。固定下游训练和评估样本。
+
 - **任务大类**：轨迹表示（`Trajectory_Representation`）
 - **子任务**：签到轨迹对比表征（`Trajectory_Representation`）
 - **数据类别**：签到轨迹（`checkin`）｜推荐数据集：`Foursquare`、`Gowalla`

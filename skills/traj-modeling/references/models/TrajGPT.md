@@ -1,8 +1,12 @@
 # 模型卡片：TrajGPT
 
+**本轮实验**　轨迹生成 · 主指标 `Acc@5` ↑。该指标用于区域预测。若另行评估时间回归，可单列 `MAE` ↓，需先实现对应评测。
+
+**建议分区单位**　轨迹或事件序列组。按原始序列分组，保留事件顺序，同一序列的重叠窗口归入同组。
+
 - **任务大类**：轨迹生成（`Trajectory_Generation`）
 - **子任务**：自回归可控轨迹生成，含下一访问预测与轨迹填空（`Trajectory_Generation`）
-- **数据类别**：GPS 轨迹（`gps`），先转成停留点序列｜推荐数据集：`Porto`、`Chengdu`（接入候选，官方数据为 GeoLife）
+- **数据类别**：GPS 轨迹（`gps`），先转成停留点序列｜推荐数据集：`Porto`、`Chengdu`（接入候选，官方数据为 GeoLife 与私有仿真集 MobilitySim）
 - **Baseline 角色**：GPS 可控轨迹生成的**首选**模型（SIGSPATIAL 2024，OpenAlex 引用 44）。POI 方向对应 [VOLUNTEER](VOLUNTEER.md)。
 - **论文模式与接入候选**：TrajAgent 论文未报告该模型，`baseline` / `po` 为接入候选。
 - **评测指标**：区域预测 `Acc@5`（越高越好）。代码另输出 Top-1/10/20、到达时间与停留时长的 P(within t) 和 NLL。

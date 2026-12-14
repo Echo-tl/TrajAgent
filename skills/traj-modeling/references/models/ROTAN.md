@@ -1,5 +1,9 @@
 # 模型卡片：ROTAN
 
+**本轮实验**　下一地点预测 · 主指标 `Acc@5` ↑。另报 Recall@5 时单列结果。
+
+**建议分区单位**　用户组。按用户 ID 分组，同一用户的窗口归入同组，组内按时间先后构造历史和预测目标。
+
 - **任务大类**：轨迹预测（`Trajectory_Prediction`）
 - **子任务**：下一地点预测（`Next_Location_Prediction`）
 - **数据类别**：签到轨迹（`checkin`）｜推荐数据集：`Foursquare`（官方 NYC、TKY）、`Gowalla`（候选）

@@ -44,6 +44,9 @@ def decision_stats(events):
 def collect_case(root, case, suite, seconds, error=None):
     ledger = read_jsonl(root / "ledger.jsonl")
     events = read_jsonl(root / "trace.jsonl")
+    failed_experiments = {entry["exp_id"] for entry in ledger
+                          if entry["status"] in ("train_failed", "timeout")}
+    failed_tools = [e for e in events if e["event"] == "tool_end" and not e.get("ok")]
     row = {
         "case_id": case.case_id, "seed": case.seed, "partition_sha256": case.partition.sha256,
         "run_id": root.name, "run_dir": str(root), "seconds": round(seconds, 3), "error": error,
@@ -51,8 +54,10 @@ def collect_case(root, case, suite, seconds, error=None):
         "train_attempts": sum(e["event"] == "training_start" for e in events),
         "successful_trainings": sum(entry["status"] == "success" for entry in ledger),
         "tool_calls": sum(e["event"] == "tool_start" for e in events),
-        "tool_failures": dict(Counter(e.get("error_type") or "unknown" for e in events
-                                      if e["event"] == "tool_end" and not e.get("ok"))),
+        "tool_failures": dict(Counter(e.get("error_type") or "unknown" for e in failed_tools)),
+        "non_training_tool_failures": dict(Counter(
+            e.get("error_type") or "unknown" for e in failed_tools if e.get("exp_id") not in failed_experiments
+        )),
         "training_failures": sum(entry["status"] in ("train_failed", "timeout") for entry in ledger),
         "retrieval_hits": sum(bool(event.get("items")) for event in events if event["event"] == "experience_retrieval"),
         "experience_steps": experience_steps(events),
