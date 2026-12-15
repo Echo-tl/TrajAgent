@@ -1,7 +1,6 @@
 """One bounded strategy study, with no final-test execution."""
 import argparse
 import json
-from statistics import mean
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,7 +14,7 @@ from harness.state import write_json
 from .__main__ import agent_report
 from .diagnosis import identify_patterns, report_runs
 from .evolution import cycle, parse_args, save_suite_paths
-from .strategy import AcceptanceCriteria, check_suite_roles
+from .strategy import Gate, check_suite_roles
 from .writeback import read_gated
 
 
@@ -30,7 +29,7 @@ def prepare_suites(args, task):
     if (not route or task.dataset not in route["datasets"] or task.mode not in ("po", "joint")
             or task.mode not in route["modes"]):
         raise ValueError("Evolution requires a runnable PO or joint Harness route.")
-    if route["backend"] in ("generation", "recovery"):
+    if route["backend"] in ("generation", "recovery", "trajgpt"):
         from eval_harness.sequence import suites as sequence_suites
         prepared = sequence_suites(args, task)
         check_suite_roles(*prepared)
@@ -86,22 +85,6 @@ def diagnose(report, directory, suite, output):
 CANDIDATES_PER_ROUND = 5
 
 
-def gate_profile(task):
-    """Use task units for travel time and relative thresholds for other error metrics."""
-    if task.task == "Travel_Time_Estimation" and task.metric_name == "MAE":
-        return "criteria_porto_fixed.json", "absolute"
-    return "criteria_joint76.json", "absolute" if task.higher_is_better else "initial_baseline"
-
-
-def scaled_criteria(template, cases):
-    scale = mean(abs(case["baseline_validation"]) for case in cases)
-    values = dict(template)
-    for key in ("min_mean_net_validation_gain", "max_case_validation_regression", "max_baseline_validation_diff"):
-        values[key] *= scale
-    values["max_baseline_validation_diff"] = min(1.0, values["max_baseline_validation_diff"])
-    return AcceptanceCriteria.model_validate(values).model_dump(mode="json")
-
-
 def run_workflow(args):
     if not args.llm_model or not args.data_root or not isinstance(args.llm_extra_body, dict):
         raise ValueError("Supply --llm-model, --data-root and a valid LLM configuration.")
@@ -113,10 +96,9 @@ def run_workflow(args):
         return 1
     suites = prepare_suites(args, result.selection)
     porto = result.selection.model == "MulT-TTE"
-    filename, units = gate_profile(result.selection)
-    criteria = DEFAULT_SUITE.with_name(filename)
+    gate = Gate.for_model(result.selection.model)
     identity = {"candidates_per_round": CANDIDATES_PER_ROUND, "suites": [s.model_dump(mode="json") for s in suites[1:]],
-                "source": harness_source(), "criteria": read_json(criteria), "criteria_units": units,
+                "source": harness_source(), "gate": gate.model_dump(),
                 "device": args.gpu_id, "endpoint_hash": digest_json(provider.base_url)}
     if porto:
         from eval_harness.porto import protocol
@@ -151,20 +133,14 @@ def run_workflow(args):
         compare_to=None, output_dir=output / "diagnosis", save_weights=args.save_weights)
     report, directory = evaluate_suite(options, parent)
     diagnosis = diagnose(report, directory, suites[0], output)
-    if units == "initial_baseline":
-        criteria = output / "criteria.json"
-        resolved = scaled_criteria(identity["criteria"], report["cases"])
-        write_json(criteria, resolved)
-        write_json(output / "protocol.json", {**identity, "resolved_criteria": resolved})
+    resolved = gate.resolve(report["cases"])
+    write_json(output / "protocol.json", {**identity, "resolved_criteria": resolved.model_dump()})
     config = parse_args([*paths, "--diagnosis-report", str(diagnosis), "--backend", "real",
-                         "--output-dir", str(base), "--rounds", str(args.rounds), "--criteria", str(criteria),
+                         "--output-dir", str(base), "--rounds", str(args.rounds),
                          "--experience-retrieval", "--auto-writeback", "--candidates-per-round", str(CANDIDATES_PER_ROUND)])
-    if units == "initial_baseline":
-        config.writeback_min_gain = resolved["min_mean_net_validation_gain"]
-    if porto:
-        config.writeback_min_gain = 1.0
-        if getattr(args, "medium", False):
-            config.max_consecutive_rejections = args.rounds
+    config.resolved_criteria = resolved
+    if porto and getattr(args, "medium", False):
+        config.max_consecutive_rejections = args.rounds
     config.data_root, config.gpu_id = args.data_root, args.gpu_id
     config.llm_base_url, config.save_weights = args.llm_base_url, args.save_weights
     config.distilled_experiences = prior

@@ -190,6 +190,9 @@ def main(manifest, device, seed, weights):
     data = json.loads(Path(manifest).read_text(encoding="utf8"))
     if data["model"] == "MulT-TTE":
         return travel_time(data, cfg, device, weights)
+    if data["model"] == "TrajGPT":
+        from .trajgpt_train import train
+        return train(data, cfg, device, weights)
     build = {"TrajBERT": recovery, "DSTPP": generation}[data["model"]]
     model, train, val, test_loader, run, info = build(
         data["files"], cfg, data["sample_sequences"], device, data.get("validation_ids"))

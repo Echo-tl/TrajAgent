@@ -1,6 +1,0 @@
-{
-  "min_mean_net_validation_gain": 1,
-  "min_positive_case_fraction": 0.5,
-  "max_case_validation_regression": 5,
-  "max_baseline_validation_diff": 0.1
-}

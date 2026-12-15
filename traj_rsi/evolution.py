@@ -19,7 +19,7 @@ from .__main__ import agent_report
 from .diagnosis import identify_patterns, report_runs
 from .distill import distill
 from .proposer import DEFAULT_MAX_POLICY_EDITS, PROPOSER_MAX_TOKENS, append_sim_entry, policy_diff, propose_with_llm, read_sim_ledger
-from .strategy import AcceptanceCriteria, check_suite_roles, count_repeated_trials, propose, select
+from .strategy import Gate, check_suite_roles, count_repeated_trials, propose, select
 from .writeback import gate, merge, read_gated, write_gated
 
 
@@ -299,8 +299,6 @@ def cycle(args):
     pilot_base = selection.model_copy(update={"cases": suites[0].cases, "purpose": suites[0].purpose,
                                               "suite_id": suites[0].suite_id + "-screen"})
     report = DiagnosticReport.model_validate_json(args.diagnosis_report.read_text(encoding="utf-8"))
-    criteria = AcceptanceCriteria.model_validate_json(args.criteria.read_text(encoding="utf-8")) if (
-        args.criteria) else AcceptanceCriteria()
     stage_count = 2 if selection.mode == "joint" else 1
     per_round = 2 * len(selection.cases) * (1 + stage_count * selection.budget.stage_turns)
     refresh = getattr(args, "refresh_diagnosis", True)
@@ -336,6 +334,15 @@ def cycle(args):
         row for row in (read_jsonl(sibling_traces) if sibling_traces.is_file() else [])
         if row.get("suite_purpose") == "diagnosis"
     ]
+    criteria = getattr(args, "resolved_criteria", None)
+    if criteria is None:
+        # Diagnosis traces contain multiple decisions for each case.
+        by_case = {row["case_id"]: row for row in initial_trace_rows}
+        criteria = Gate.for_model(selection.model).resolve(
+            by_case.get(case.case_id, {}) for case in suites[0].cases
+        )
+    if getattr(args, "writeback_min_gain", None) is None:
+        args.writeback_min_gain = criteria.min_mean_net_validation_gain
     latest_trace_rows = list(initial_trace_rows)
     evidence_dirs = []
     rejection_history = []
@@ -505,7 +512,6 @@ def parse_args(argv=None):
                         default=DEFAULT_SUITE.with_name("foursquare_nyc_po_policy_selection.json"))
     parser.add_argument("--final-suite", type=Path,
                         default=DEFAULT_SUITE.with_name("foursquare_nyc_po_final_test.json"))
-    parser.add_argument("--criteria", type=Path, help="Optional preregistered acceptance criteria JSON.")
     parser.add_argument("--monitoring-suite", type=Path)
     parser.add_argument("--rollback-drop", type=float, default=0.02)
     parser.add_argument("--rollback-case-drop", type=float, default=0.05,
@@ -529,7 +535,7 @@ def parse_args(argv=None):
                         help="Initial gated experience catalog from traj_rsi.writeback (requires retrieval).")
     parser.add_argument("--auto-writeback", action="store_true",
                         help="After each round, distill and gate this study's runs into the next round's catalog.")
-    parser.add_argument("--writeback-min-gain", type=float, default=0.01,
+    parser.add_argument("--writeback-min-gain", type=float, default=None,
                         help="Admit unverified rules whose own evidence shows a consistent mean validation change "
                              "of at least this size. Retrieval quality labels need a separate A/B run, so fresh "
                              "rules are unverified; pass a negative value to disable.")

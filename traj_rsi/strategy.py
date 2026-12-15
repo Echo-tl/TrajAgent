@@ -1,3 +1,5 @@
+from math import isfinite, isclose
+from statistics import mean
 from typing import Any, Dict, Literal, Optional
 
 from pydantic import Field
@@ -9,12 +11,30 @@ from harness.schemas import CheckedModel, OptimizerPolicy
 
 
 class AcceptanceCriteria(CheckedModel):
-    # 扣除基线漂移后的平均净增益下限；缺少基线验证值时用原始增益。
-    min_mean_net_validation_gain: float = Field(default=0.01, ge=0)
-    max_case_validation_regression: float = Field(default=0.02, ge=0)
-    max_baseline_validation_diff: float = Field(default=1e-9, ge=0, le=1)
-    # 严格改善的案例比例下限。0 表示不启用。
-    min_positive_case_fraction: float = Field(default=0.0, ge=0, le=1)
+    min_mean_net_validation_gain: float = Field(gt=0, allow_inf_nan=False)
+
+    @property
+    def max_case_validation_regression(self):
+        return 3 * self.min_mean_net_validation_gain
+
+
+class Gate(CheckedModel):
+    min_gain: float = Field(gt=0, allow_inf_nan=False)
+    unit: Literal["abs", "relative"]
+
+    @classmethod
+    def for_model(cls, model):
+        from harness.profile import load_catalog
+        return cls.model_validate(load_catalog()["models"][model]["gate"])
+
+    def resolve(self, cases=()):
+        delta = self.min_gain
+        if self.unit == "relative":
+            values = [case.get("baseline_validation") for case in cases]
+            if not values or any(v is None or not isfinite(v) for v in values):
+                raise ValueError("Relative gate requires all initial baseline scores.")
+            delta *= mean(map(abs, values))
+        return AcceptanceCriteria(min_mean_net_validation_gain=delta)
 
 
 class PolicyPatch(CheckedModel):
@@ -143,7 +163,7 @@ def parent_signature(row):
     trials = row["po_trials"]
     if not trials or not trials[0]["parent_sessions_sha256"] or trials[0]["parent_config"] is None:
         return None
-    key = ("parent_sessions_sha256", "parent_config", "parent_validation")
+    key = ("parent_sessions_sha256", "parent_config")
     signature = [trials[0][field] for field in key]
     return signature if all([trial[field] for field in key] == signature for trial in trials) else None
 
@@ -152,17 +172,12 @@ def initial_parent_signature(row):
     trials = row["po_trials"]
     if not trials or not trials[0]["parent_sessions_sha256"] or trials[0]["parent_config"] is None:
         return None
-    key = ("parent_sessions_sha256", "parent_config", "parent_validation")
+    key = ("parent_sessions_sha256", "parent_config")
     return [trials[0][field] for field in key]
 
 
-def parent_signatures_match(left_sig, right_sig, max_validation_diff: float = 1e-9) -> bool:
-    if left_sig is None or right_sig is None or left_sig[:2] != right_sig[:2]:
-        return False
-    left_val, right_val = left_sig[2], right_sig[2]
-    if left_val is None or right_val is None:
-        return left_val == right_val
-    return abs(left_val - right_val) <= max_validation_diff
+def parent_signatures_match(left_sig, right_sig):
+    return left_sig is not None and left_sig == right_sig
 
 
 def count_repeated_trials(case):
@@ -233,7 +248,9 @@ def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
         tool_delta = right["tool_calls"] - left["tool_calls"]
         left_base, right_base = left.get("baseline_validation"), right.get("baseline_validation")
         base_delta = (direction * (right_base - left_base)
-                      if left_base is not None and right_base is not None else None)
+                      if all(v is not None and isfinite(v) for v in (left_base, right_base, gain)) else None)
+        if base_delta is None:
+            reasons.append(f"{case_id}: missing or invalid baseline or validation score.")
         net_gain = gain - base_delta if base_delta is not None else None
         if base_delta is not None:
             baseline_deltas.append(base_delta)
@@ -248,7 +265,8 @@ def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
             case_entry["baseline_validation_delta"] = base_delta
             case_entry["net_validation_gain"] = net_gain
         result["cases"].append(case_entry)
-        if gain < -criteria.max_case_validation_regression:
+        limit = criteria.max_case_validation_regression
+        if gain < -limit and not isclose(-gain, limit, rel_tol=1e-12):
             reasons.append(f"{case_id}: case validation regression exceeds the predeclared limit.")
 
         if patch.target == "joint_harness":
@@ -260,48 +278,44 @@ def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
                             or (enabled and not any(t["status"] == "success" for t in da))
                             or not any(t["status"] == "success" for t in arm["po_trials"])):
                         reasons.append(f"{case_id}: executed stages disagree with DA policy.")
-            if (left_base is not None and right_base is not None
-                    and abs(left_base - right_base) > criteria.max_baseline_validation_diff):
-                reasons.append(f"{case_id}: joint arms did not start from the same baseline validation.")
+            if not left.get("baseline_signature") or left["baseline_signature"] != right.get("baseline_signature"):
+                reasons.append(f"{case_id}: joint arms require identical baseline configuration and data.")
         elif patch.changes.po_parent_mode == "best_overall":
             baseline_parent = initial_parent_signature(left)
-            if not parent_signatures_match(baseline_parent, initial_parent_signature(right),
-                                           criteria.max_baseline_validation_diff):
+            if not parent_signatures_match(baseline_parent, initial_parent_signature(right)):
                 reasons.append(f"{case_id}: PO did not start from the same baseline configuration and data.")
         else:
             baseline_parent = parent_signature(left)
-            if not parent_signatures_match(baseline_parent, parent_signature(right),
-                                           criteria.max_baseline_validation_diff):
+            if not parent_signatures_match(baseline_parent, parent_signature(right)):
                 reasons.append(f"{case_id}: PO did not use the same fixed parent configuration and data.")
 
     paired_ids = [pair["case_id"] for pair in comparison["pairs"]]
     previous = reliability_totals(by_case[key] for key in paired_ids)
     proposed = reliability_totals(candidates[key] for key in paired_ids)
     result["reliability"] = {"reference": previous, "candidate": proposed}
-    for key, label in (("training_failures", "training failures"),
-                       ("unexpected_tool_failures", "unexpected tool failures")):
-        if proposed[key] > previous[key]:
-            reasons.append(f"Total {label} increased across paired cases ({previous[key]} to {proposed[key]}).")
+    if proposed["training_failures"] > previous["training_failures"]:
+        reasons.append("Total training failures increased across paired cases.")
 
     if comparison["mean_delta"]:
         delta = comparison["mean_delta"]
         mean_gain = direction * delta["validation"]
         result.update(mean_validation_gain=mean_gain, mean_token_delta=delta["input_tokens"] + delta["output_tokens"],
                       mean_seconds_delta=delta["seconds"])
-        if baseline_deltas:
+        if mean_gain < 0:
+            reasons.append("Mean raw validation gain was negative.")
+        if net_gains and len(net_gains) == len(result["cases"]):
             result["mean_baseline_validation_delta"] = sum(baseline_deltas) / len(baseline_deltas)
             result["mean_net_validation_gain"] = sum(net_gains) / len(net_gains)
-        has_all_net = bool(net_gains) and len(net_gains) == len(result["cases"])
-        gain_key = "net_validation_gain" if has_all_net else "validation_gain"
-        if (result["mean_net_validation_gain"] if has_all_net else mean_gain) < criteria.min_mean_net_validation_gain:
-            reasons.append("Mean net validation gain (baseline drift removed) did not reach the predeclared threshold.")
-        if criteria.min_positive_case_fraction > 0 and result["cases"]:
-            positive = sum(1 for entry in result["cases"] if entry[gain_key] > 0)
-            result["positive_case_fraction"] = positive / len(result["cases"])
-            result["positive_case_metric"] = gain_key
-            if result["positive_case_fraction"] < criteria.min_positive_case_fraction:
-                reasons.append(f"Only {positive}/{len(result['cases'])} cases improved ({gain_key}); "
-                               "the predeclared positive-case fraction was not reached.")
+            threshold = criteria.min_mean_net_validation_gain
+            net = result["mean_net_validation_gain"]
+            if net < threshold and not isclose(net, threshold, rel_tol=1e-12):
+                reasons.append("Mean net validation gain did not reach the predeclared threshold.")
+            positive = sum(gain > 0 for gain in net_gains)
+            result["positive_case_fraction"] = positive / len(net_gains)
+            result["positive_case_metric"] = "net_validation_gain"
+            if result["positive_case_fraction"] < 0.5:
+                reasons.append(f"Only {positive}/{len(net_gains)} cases improved. Minimum positive-case fraction is 0.5.")
+
     if not reasons:
         result["acceptance_status"] = "accepted"
         reasons.append("All predeclared validation and reliability checks passed.")

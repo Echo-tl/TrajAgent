@@ -33,10 +33,6 @@ def load_profiles(catalog=None):
             "datasets": list(route["datasets"]),
             "models": {},
         })
-        if (task_profile["backend"], task_profile["backend_task"],
-                task_profile["metric_name"], task_profile["higher_is_better"]) != (
-                route["backend"], route["backend_task"], route["metric_name"], route["higher_is_better"]):
-            raise ValueError(f"Inconsistent Harness task settings in catalog for {task_name} / {model_name}.")
         for dataset in route["datasets"]:
             if dataset not in task_profile["datasets"]:
                 task_profile["datasets"].append(dataset)
@@ -62,6 +58,8 @@ def load_profile(task, dataset, model, catalog=None, *, mode=None):
         raise ValueError(f"No Harness profile for {task} / {dataset} / {model}.")
     if mode is not None and mode not in selected["modes"]:
         raise ValueError(f"Unsupported Harness mode for {model}: {mode}.")
+    entry = (load_catalog() if catalog is None else catalog)["models"][model]["harness"]
+    profile.update({key: entry[key] for key in ("backend", "backend_task", "metric_name", "higher_is_better")})
     profile["datasets"] = selected["datasets"]
     profile["default_augmentation_proposals"] = selected["default_augmentation_proposals"]
     return profile, selected

@@ -87,6 +87,7 @@ def test_earthquake_numeric_archive(sequence_dir):
 
 @pytest.mark.parametrize("model,dataset,city", [
     ("TrajBERT", "porto", "Porto"), ("DSTPP", "earthquake", "Unknown"),
+    ("TrajGPT", "porto", "Porto"), ("TrajGPT", "geolife", "Beijing"),
 ])
 def test_sequence_evolve_without_test_archive(sequence_dir, model, dataset, city):
     import json
@@ -95,16 +96,25 @@ def test_sequence_evolve_without_test_archive(sequence_dir, model, dataset, city
     from eval_harness import sequence
     from harness.schemas import TaskSpec
     from traj_rsi.evolution import pilot_suite
-    from traj_rsi.workflow import prepare_suites, gate_profile, scaled_criteria
+    from traj_rsi.workflow import prepare_suites
+    from traj_rsi.strategy import Gate
 
-    task = TaskSpec(model=model, dataset=dataset, city=city, mode="po", metric_name="MAE",
-                    higher_is_better=False, task=load_catalog()["models"][model]["task"])
+    entry = load_catalog()["models"][model]
+    task = TaskSpec(model=model, dataset=dataset, city=city, mode="po",
+                    metric_name=entry["metric"]["name"], higher_is_better=entry["metric"]["higher_is_better"],
+                    task=entry["task"])
     args = SimpleNamespace(data_root=sequence_dir, pilot=False, llm_model="offline",
                            llm_tool_mode="auto", llm_extra_body={})
     root = sequence.source_dir(sequence_dir, task)
     root.mkdir(parents=True)
     if model == "TrajBERT":
         np.savez(root / "TrajBERT_porto_train.npz", traj=np.zeros((80, 2, 4)))
+    elif model == "TrajGPT":
+        for split in ("train", "val"):
+            rows = ["sequence_id,region_id,x,y,arrival_time,departure_time"]
+            for index in range(8):
+                rows.extend((f"{split}-{index},a,0,0,0,1", f"{split}-{index},b,1,1,2,3"))
+            (root / f"{split}.csv").write_text("\n".join(rows), encoding="utf8")
     else:
         for split in ("train", "val"):
             (root / f"data_{split}.pkl").write_bytes(pickle.dumps([[[1, 2, 3], [4, 5, 6]]] * 8))
@@ -116,14 +126,33 @@ def test_sequence_evolve_without_test_archive(sequence_dir, model, dataset, city
         sequence.verify(root, evolve.model_copy(update={"cases": final.cases}))
     profile, model_profile = load_profile(task.task, dataset, model, mode="po")
     config = SimpleNamespace(sample_users=None, fixed_partition=evolve.cases[0].partition,
-                             formatted_input=root, evaluation_purpose="diagnosis", sample_sequences=None)
+                             formatted_input=root, evaluation_purpose="diagnosis", sample_sequences=None, epochs=1)
     state = SimpleNamespace(config=config, root=sequence_dir, task=task)
     backend = BACKENDS[profile["backend"]](state, None, profile, model_profile)
     manifest = json.loads(backend.format_data().read_text(encoding="utf8"))
     assert "test" not in manifest["files"]
     assert manifest["validation_ids"] == list(config.fixed_partition.user_ids)
-    filename, units = gate_profile(task)
-    assert units == "initial_baseline"
-    template = json.loads((Path(sequence.__file__).parent / filename).read_text())
-    resolved = scaled_criteria(template, [{"baseline_validation": 0.02}])
-    assert resolved["min_mean_net_validation_gain"] == pytest.approx(0.0002)
+    gate = Gate.for_model(task.model)
+    if model == "TrajGPT":
+        assert gate.resolve().max_case_validation_regression == 0.03
+        with pytest.raises(ValueError, match="attention heads"):
+            backend.model_configuration({"num_heads": 3})
+        return
+    resolved = gate.resolve([{"baseline_validation": 0.02}])
+    assert resolved.min_mean_net_validation_gain == pytest.approx(0.0002)
+    assert resolved.max_case_validation_regression == pytest.approx(0.0006)
+
+
+def test_catalog_gate_units():
+    from harness.profile import load_catalog
+    from traj_rsi.strategy import Gate
+
+    for model in load_catalog()["models"]:
+        gate = Gate.for_model(model)
+        if gate.unit == "relative":
+            with pytest.raises(ValueError):
+                gate.resolve([{"baseline_validation": None}])
+        criteria = gate.resolve([{"baseline_validation": 2}, {"baseline_validation": 4}])
+        delta = gate.min_gain * (3 if gate.unit == "relative" else 1)
+        assert criteria.min_mean_net_validation_gain == pytest.approx(delta)
+        assert criteria.max_case_validation_regression == pytest.approx(3 * delta)

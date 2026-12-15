@@ -68,7 +68,7 @@ class SequenceBackend:
                 raise ValueError("Missing trained weights.")
         def read(key):
             data = json.loads(paths[key].read_text(encoding="utf8"))
-            if "MAE" not in data or not all(math.isfinite(v) and v >= 0 for v in data.values()):
+            if self.task.metric_name not in data or not all(math.isfinite(v) and v >= 0 for v in data.values()):
                 raise ValueError("Invalid sequence metrics.")
             return data
         paths["split_info"] = root / "split_info.json"
@@ -103,4 +103,19 @@ class GenerationBackend(SequenceBackend):
     split = "original train/val/test"
 
     def files(self, root):
-        return {s: root / f"data_{s}.pkl" for s in ("train", "val", "test")}
+        return {split: root / f"data_{split}.pkl" for split in ("train", "val", "test")}
+
+
+class TrajGPTBackend(SequenceBackend):
+    supported_datasets = ("geolife", "porto", "chengdu")
+    split = "prepared stop sequences in separate train/val/test CSV files"
+
+    def files(self, root):
+        return {split: root / f"{split}.csv" for split in ("train", "val", "test")}
+
+    def model_configuration(self, overrides):
+        config = super().model_configuration(overrides)
+        if any(
+                width * config["d_embed"] % config["num_heads"] for width in (2, 3, 4)):
+            raise ValueError("TrajGPT attention heads must divide 2, 3 and 4 times d_embed.")
+        return config

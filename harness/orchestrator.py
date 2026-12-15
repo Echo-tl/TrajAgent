@@ -1,14 +1,14 @@
 from .env_runner import EnvRunner, ExecutionError
 from .experiment_tools import install_experiment_tools
 from .libcity_backend import LibCityTrajectoryBackend
-from .sequence_backend import RecoveryBackend, GenerationBackend, TravelTimeBackend
+from .sequence_backend import RecoveryBackend, GenerationBackend, TrajGPTBackend, TravelTimeBackend
 from .loop import UnifiedAgentLoop
 from .schemas import EmptyArgs, Stage, ToolResult, da_operator_names, effective_mode
 from .state import RunState, write_json
 from .tool_base import Tool, ToolRegistry
 
 
-BACKENDS = {"travel_time": TravelTimeBackend, "recovery": RecoveryBackend, "generation": GenerationBackend, "libcity_trajectory": LibCityTrajectoryBackend}
+BACKENDS = {"travel_time": TravelTimeBackend, "recovery": RecoveryBackend, "generation": GenerationBackend, "trajgpt": TrajGPTBackend, "libcity_trajectory": LibCityTrajectoryBackend}
 
 OPTIMIZATION_STAGES = {
     "baseline": (),

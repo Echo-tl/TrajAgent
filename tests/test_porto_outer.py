@@ -7,7 +7,7 @@ from eval_harness import porto
 from eval_harness.runner import DEFAULT_SUITE
 from harness.schemas import TaskSpec
 from harness.state import write_json
-from traj_rsi.strategy import AcceptanceCriteria, check_suite_roles
+from traj_rsi.strategy import Gate, check_suite_roles
 from traj_rsi.workflow import prepare_suites
 from traj_rsi.porto_final import evaluate
 
@@ -62,11 +62,9 @@ def test_porto_protocol(tmp_path):
     assert groups == porto.partitions(root)
     with pytest.raises(ValueError, match="Unauthorized"):
         porto.verify(root, selection.model_copy(update={"cases": final.cases}))
-    criteria = AcceptanceCriteria.model_validate_json(
-        DEFAULT_SUITE.with_name("criteria_porto_fixed.json").read_text())
+    criteria = Gate.for_model("MulT-TTE").resolve()
     assert criteria.min_mean_net_validation_gain == 1
-    assert criteria.min_positive_case_fraction == 0.5
-    assert criteria.max_case_validation_regression == 5
+    assert criteria.max_case_validation_regression == 3
     np.save(root / "train.npy", [[13]])
     with pytest.raises(ValueError, match="overlap"):
         prepare_suites(args, task)

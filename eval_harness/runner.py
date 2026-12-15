@@ -73,7 +73,7 @@ def evaluate_suite(args, policy=None):
     suite = Suite.model_validate_json(args.suite.read_text(encoding="utf-8"))
     llm_model = args.llm_model or suite.llm_model
     source = Path("mock")
-    adapter = {"travel_time": porto, "generation": sequence, "recovery": sequence}.get(
+    adapter = {"travel_time": porto, "generation": sequence, "recovery": sequence, "trajgpt": sequence}.get(
         load_profile(suite.task, suite.dataset, suite.model, mode=suite.mode)[0]["backend"])
     source_digest = adapter.fingerprint if adapter else digest_file
     code = harness_source()

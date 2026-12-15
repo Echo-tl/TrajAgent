@@ -113,7 +113,7 @@ def main(argv=None):
         epochs = args.epochs if args.epochs is not None else budget.get("epochs", 1)
         timeout = args.timeout if args.timeout is not None else budget.get("timeout_seconds", 1800)
         total = args.total_time if args.total_time is not None else budget.get("total_seconds", 7200)
-        sequence = profile["backend"] in ("recovery", "generation", "travel_time")
+        sequence = profile["backend"] in ("recovery", "generation", "trajgpt", "travel_time")
         if sequence and task.city not in catalog["datasets"][task.dataset]["cities"]:
             raise ValueError("City does not match the selected dataset.")
         if not sequence and args.sample_sequences is not None:
@@ -124,7 +124,7 @@ def main(argv=None):
             if profile["backend"] == "travel_time":
                 source = inputs / task.dataset / "MulTTTE"
             elif sequence:
-                source = inputs / ("Earthquake" if task.model == "DSTPP" else f"{task.dataset}/TrajBERT")
+                source = inputs / ("Earthquake" if task.model == "DSTPP" else f"{task.dataset}/{task.model}")
             else:
                 source = inputs / "target" / f"target_{task.dataset}_{task.city}.csv"
         if source is None:

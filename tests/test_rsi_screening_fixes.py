@@ -34,7 +34,7 @@ def setup():
         finding("multi_parameter_regression-x", "po_proposal", "optimize_po"),
         finding("da_operator_regression-y", "da_selection", "optimize_da", count=6),
     ]})
-    return suite, report, OptimizerPolicy(policy_version="po-v1"), AcceptanceCriteria()
+    return suite, report, OptimizerPolicy(policy_version="po-v1"), AcceptanceCriteria(min_mean_net_validation_gain=0.01)
 
 
 def reply(changes, diagnostic_id=None):

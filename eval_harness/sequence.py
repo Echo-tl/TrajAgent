@@ -13,11 +13,13 @@ class EventReader(pickle.Unpickler):
 
 def source_dir(root, task):
     inputs = root if root.name == "input_format" else root / "dataset/input_format"
-    return (inputs / ("Earthquake" if task.dataset == "earthquake" else f"{task.dataset}/TrajBERT")).resolve()
+    return (inputs / ("Earthquake" if task.dataset == "earthquake" else f"{task.dataset}/{task.model}")).resolve()
 
 
 def fingerprint(root):
-    if root.name == "Earthquake":
+    if root.name == "TrajGPT":
+        files = [root / "train.csv", root / "val.csv"]
+    elif root.name == "Earthquake":
         files = [root / "data_train.pkl", root / "data_val.pkl"]
     else:
         files = [root / f"TrajBERT_{root.parent.name}_train.npz"]
@@ -25,7 +27,10 @@ def fingerprint(root):
 
 
 def cohorts(root):
-    if root.name == "Earthquake":
+    if root.name == "TrajGPT":
+        from harness.trajgpt_data import read_visits
+        indices = np.arange(len(read_visits(root / "val.csv")))
+    elif root.name == "Earthquake":
         with (root / "data_val.pkl").open("rb") as stream:
             count = len(EventReader(stream).load())
         indices = np.arange(count)

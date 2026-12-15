@@ -129,7 +129,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         suite = Suite.model_validate_json(DEFAULT_SUITE.read_text(encoding="utf-8"))
         report = DiagnosticReport.model_validate(sample_diagnosis())
         parent = OptimizerPolicy(policy_version="po-unrestricted-v1")
-        criteria = AcceptanceCriteria()
+        criteria = AcceptanceCriteria(min_mean_net_validation_gain=0.01)
         already_tried = OptimizerPolicy(policy_version="po-tried", skip_repeated_po=True)
         sim_ledger = [{
             "round_index": 1,
@@ -193,7 +193,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         suite = Suite.model_validate_json(DEFAULT_SUITE.read_text(encoding="utf-8"))
         report = DiagnosticReport.model_validate(sample_diagnosis())
         parent = OptimizerPolicy(policy_version="po-unrestricted-v1")
-        criteria = AcceptanceCriteria()
+        criteria = AcceptanceCriteria(min_mean_net_validation_gain=0.01)
         patch_obj = propose_with_llm(
             report, suite, parent, criteria, (),
             llm_callable=lambda _m, _a: json.dumps({
@@ -237,9 +237,10 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
             "policy": parent.model_dump(mode="json"),
             "cases": [{
                 "case_id": "c1", "seed": 10, "partition_sha256": "p1", "run_id": "r1",
-                "status": "done", "completed": True, "validation": 0.25, "test": 0.24,
+                "status": "done", "completed": True, "validation": 0.25, "baseline_validation": 0.25, "test": 0.24,
                 "train_attempts": 3, "decision_count": 2, "tool_calls": 3, "tool_failures": {}, "training_failures": 0,
                 "input_tokens": 100, "output_tokens": 50, "seconds": 10.0,
+                "baseline_signature": {"sessions_sha256": "sess-1", "config": {"lr": 0.001}},
                 "po_trials": [base_trial, base_trial],
             }],
         }
@@ -574,7 +575,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
     def test_llm_max_tokens_default_and_selector_baseline_tolerance(self):
         from harness.llm_provider import OpenAICompatibleProvider
         from eval_harness.suite import digest_json
-        from traj_rsi.strategy import PolicyPatch, parent_signatures_match
+        from traj_rsi.strategy import PolicyPatch
 
         provider = OpenAICompatibleProvider("dummy-model")
         self.assertEqual(provider.max_tokens, 800)
@@ -582,17 +583,9 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         self.assertEqual(custom.max_tokens, 1024)
         self.assertNotIn("max_tokens", custom.extra_body)
 
-        # Structural mismatch always fails regardless of validation tolerance
-        self.assertFalse(parent_signatures_match(["shaA", {"lr": 0.001}, 0.40], ["shaB", {"lr": 0.001}, 0.40], 0.05))
-        self.assertFalse(parent_signatures_match(["shaA", {"lr": 0.001}, 0.40], ["shaA", {"lr": 0.002}, 0.40], 0.05))
-        # Numeric drift within tolerance passes, beyond fails
-        self.assertTrue(parent_signatures_match(["shaA", {"lr": 0.001}, 0.400], ["shaA", {"lr": 0.001}, 0.404], 0.005))
-        self.assertFalse(parent_signatures_match(["shaA", {"lr": 0.001}, 0.400], ["shaA", {"lr": 0.001}, 0.410], 0.005))
-
         eh = Path(__file__).resolve().parents[1] / "eval_harness"
-        criteria = AcceptanceCriteria.model_validate_json((eh / "criteria_joint76.json").read_text(encoding="utf-8"))
-        self.assertEqual(criteria.max_baseline_validation_diff, 0.005)
-        self.assertEqual(criteria.min_positive_case_fraction, 0.5)
+        from traj_rsi.strategy import Gate
+        criteria = Gate.for_model("DeepMove").resolve()
         self.assertEqual(criteria.min_mean_net_validation_gain, 0.01)
         fixed = OptimizerPolicy.model_validate_json((eh / "fixed_patch_joint76.json").read_text(encoding="utf-8"))
         self.assertEqual(fixed.max_effective_changes, 1)
@@ -600,7 +593,6 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         rep = Suite.model_validate_json((eh / "foursquare_nyc_joint76_repeatability.json").read_text(encoding="utf-8"))
         self.assertEqual(len(rep.cases), 2)
 
-        # Verify select() uses max_baseline_validation_diff, min_mean_net_validation_gain, and min_positive_case_fraction
         suite_sha = digest_json(rep.model_dump(mode="json"))
         parent = OptimizerPolicy(policy_version="po-unrestricted-v1")
         cand = OptimizerPolicy(policy_version="po-cand-v1", parent_policy_version="po-unrestricted-v1",
@@ -612,6 +604,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
                     "case_id": f"case-{idx}", "seed": 10 + idx,
                     "partition_sha256": f"part-{idx}",
                     "run_id": f"run-{eval_id}-{idx}", "status": "done", "completed": True,
+                    "baseline_signature": {"sessions_sha256": "abc", "config": {}},
                     "validation": best_val, "baseline_validation": base_val, "test": best_val,
                     "train_attempts": 5, "decision_count": 6, "tool_calls": 6,
                     "tool_failures": {}, "training_failures": 0,
@@ -638,7 +631,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
             selection_suite_sha256=suite_sha, rule="llm_proposal", parent_policy=parent,
         )
 
-        # 1) Small baseline drift (0.003 <= 0.005) with genuine net gain (+0.012 >= 0.01) and 100% positive -> accepted
+        # 1) Small baseline drift (0.003) with genuine net gain (+0.012 >= 0.01) and 100% positive -> accepted
         ref = make_multi_report("ref", parent, [(0.400, 0.410)])
         cand_ok = make_multi_report("cand-ok", cand, [(0.403, 0.425)])
         decision_ok = select(patch_obj, ref, cand_ok)
@@ -651,13 +644,18 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         lower_start = make_multi_report("lower-start", cand, [(0.396, 0.418)])
         self.assertEqual(select(patch_obj, ref, lower_start)["acceptance_status"], "accepted")
 
-        # 2) Baseline drift illusion: raw gain +0.012 >= 0.01, baseline drift +0.004 <= 0.005, but net gain +0.008 < 0.01 -> rejected
+        large_drift = make_multi_report("drift", cand, [(0.42, 0.45)])
+        self.assertEqual(select(patch_obj, ref, large_drift)["acceptance_status"], "accepted")
+        raw_loss = make_multi_report("loss", cand, [(0.36, 0.40)])
+        self.assertIn("Mean raw validation gain was negative.", select(patch_obj, ref, raw_loss)["reasons"])
+
+        # 2) Baseline drift illusion: raw gain +0.012 >= 0.01, baseline drift +0.004, but net gain +0.008 < 0.01 -> rejected
         cand_illusion = make_multi_report("cand-illusion", cand, [(0.404, 0.422)])
         decision_illusion = select(patch_obj, ref, cand_illusion)
         self.assertEqual(decision_illusion["acceptance_status"], "rejected")
         self.assertTrue(any("Mean net validation gain" in r for r in decision_illusion["reasons"]))
 
-        # 3) Skewed outlier: 1/4 improves (+0.09), 3/4 regress (-0.015) -> mean +0.01125 >= 0.01, no reg > 0.02,
+        # 3) Skewed outlier: 1/4 improves (+0.09), 3/4 regress (-0.015) -> mean +0.01125 >= 0.01, no reg > 0.03,
         #    but positive_case_fraction = 0.25 < 0.5 -> rejected!
         ref_4 = make_multi_report("ref4", parent, [(0.40, 0.41)] * 4)
         cand_skew = make_multi_report("cand-skew", cand, [(0.40, 0.50), (0.40, 0.395), (0.40, 0.395), (0.40, 0.395)])
@@ -684,13 +682,14 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         improved["cases"][1]["training_failures"] = 2
         self.assertEqual(select(patch_obj, paired, improved)["acceptance_status"], "rejected")
         improved["cases"][1].update(training_failures=0, tool_failures={"runtime_error": 2})
-        self.assertEqual(select(patch_obj, paired, improved)["acceptance_status"], "rejected")
-
-        # 5) Strict default criteria (1e-9) rejects the 0.003 baseline diff
-        strict_patch = patch_obj.model_copy(update={"validation_criteria": AcceptanceCriteria()})
-        decision_strict = select(strict_patch, ref, cand_ok)
-        self.assertEqual(decision_strict["acceptance_status"], "rejected")
-        self.assertTrue(any("same baseline validation" in r for r in decision_strict["reasons"]))
+        self.assertEqual(select(patch_obj, paired, improved)["acceptance_status"], "accepted")
+        for field in ("baseline_validation", "baseline_signature"):
+            invalid = make_multi_report("missing", cand, [(0.4, 0.45)])
+            del invalid["cases"][0][field]
+            self.assertEqual(select(patch_obj, ref, invalid)["acceptance_status"], "rejected")
+        for score, expected in [(0.38, "accepted"), (0.379, "rejected")]:
+            boundary = make_multi_report("boundary", cand, [(0.4, score), (0.4, 0.46)])
+            self.assertEqual(select(patch_obj, paired, boundary)["acceptance_status"], expected)
         # 6) Saving training calls is no longer a separate acceptance route: an unchanged score is rejected
         cand_cheaper = make_multi_report("cand-eff", cand, [(0.400, 0.410)])
         cand_cheaper["cases"][0]["train_attempts"] = 4

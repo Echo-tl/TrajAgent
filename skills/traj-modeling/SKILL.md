@@ -5,7 +5,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 
 # TrajRSI 轨迹建模选型与优化 Skill
 
-当前 Baseline 覆盖 6 大类任务的 14 个小模型。其中 MulT-TTE 和 TrajBERT 已接入 Harness，可直接执行。DeepMove 签到预测和 DSTPP 时空事件生成是早期已接入的模型，不在新清单内，但仍保持可执行。选型以[目录](specs/catalog.json)的 `harness` 字段为准，用户指定的模型或数据不可用时保留其需求，说明接入条件。
+当前 Baseline 覆盖 6 大类任务的 14 个小模型。其中 MulT-TTE、TrajBERT 和 TrajGPT 已接入 Harness，可直接执行。DeepMove 签到预测和 DSTPP 时空事件生成是早期已接入的模型，不在新清单内，但仍保持可执行。选型以[目录](specs/catalog.json)的 `harness` 字段为准，用户指定的模型或数据不可用时保留其需求，说明接入条件。
 
 文档链接均位于 Skill 包内。命令、配置和源码路径从包含 `cli.py` 和 `harness/` 的 TrajRSI 项目根目录解析。单独安装 Skill 时可查阅卡片和生成选型，执行与校验需要项目环境。
 
@@ -33,7 +33,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 | **3. 轨迹分类** `Trajectory_Classification` | 轨迹用户关联 `Trajectory_User_Linkage`     | `checkin`    | `foursquare`、`brightkite`                        | 首选 [S2TUL](references/models/S2TUL.md)       | `baseline` / `da` / `po` / `joint`  | `Acc@5`（↑） | `[参考待接入]` |
 |                                         | 轨迹用户关联 `Trajectory_User_Linkage`     | `checkin`    | `foursquare`、`brightkite`                        | 备选 [MainTUL](references/models/MainTUL.md)   | `baseline` / `po`（内置长期增强）           | `Acc@5`（↑）           | `[参考待接入]` |
 | **4. 轨迹生成** `Trajectory_Generation`     | 活动轨迹生成 `Trajectory_Generation`       | `checkin`    | `foursquare`                                     | [VOLUNTEER](references/models/VOLUNTEER.md)  | `baseline` / `po`                   | `JSD`（↓）             | `[参考待接入]` |
-|                                         | 可控轨迹生成 `Trajectory_Generation`       | `gps`        | `porto`、`chengdu`                                | [TrajGPT](references/models/TrajGPT.md)      | `baseline` / `po`                   | `Acc@5`（↑，区域预测）      | `[参考待接入]` |
+|                                         | 可控轨迹生成 `Trajectory_Generation`       | `gps`        | `geolife`、`porto`、`chengdu`                    | [TrajGPT](references/models/TrajGPT.md)      | `baseline` / `po`                   | `Acc@5`（↑，区域预测）      | `[已可执行]` |
 | **5. 轨迹表示** `Trajectory_Representation` | 签到轨迹表征 `Trajectory_Representation`   | `checkin`    | `foursquare`、`gowalla`                           | [CACSR](references/models/CACSR.md)          | `baseline` / `da` / `po` / `joint`  | `Acc@5`（↑）           | `[参考待接入]` |
 |                                         | GPS 轨迹表征 `Trajectory_Representation` | `gps` + 路段序列 | `porto`、`chengdu`                                | [MMTEC](references/models/MMTEC.md)          | `baseline` / `po`                   | `Acc@1`（↑，目的地预测）     | `[参考待接入]` |
 | **6. 轨迹检索** `Trajectory_Retrieval`      | 轨迹相似度检索 `Trajectory_Retrieval`       | `gps`        | `porto`、`chengdu`                                | 首选 [TrajCL](references/models/TrajCL.md)     | `baseline` / `po`（内置对比增强）           | `Hit@5`（↑）           | `[参考待接入]` |
@@ -80,14 +80,29 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 
 外层演进统一使用 Evolve Set 和 Held-out Set。前者用于诊断、预筛、配对评估和经验积累，后者封存至策略冻结。根据目录核对任务、指标方向、数据集和后端。仅在具备分区适配和训练后端时运行 `evolve`，参考模型保持 `reference_only`。
 
-| 可执行组合 | Evolve 分区单位 | Held-out | 质量通道平均净增益下限 |
-|---|---|---|---|
-| DeepMove · Foursquare NYC · po/joint | 4 组用户，每组 76 人 | 153 名独立用户 | Recall@5 增加 0.01 |
-| MulT-TTE · Porto · po | 验证轨迹的 40% 分成 4 组，其余 60% 留给内层 | 原始 test.npy | MAE 减少 1 秒 |
-| TrajBERT · Porto/Chengdu · po | 训练归档中固定留出的 10% 轨迹分成 4 组 | 原始测试归档 | 初始平均基线 MAE 的 1% |
-| DSTPP · Earthquake · po | 按原顺序将验证事件序列分成 4 组 | 原始测试序列 | 初始平均基线 MAE 的 1% |
+| 可执行组合 | Evolve 分区单位 | Held-out | 平均净增益下限 δ | 单案原始退步上限 3δ |
+|---|---|---|---|---|
+| DeepMove · Foursquare NYC · po/joint | 4 组用户，每组 76 人 | 153 名独立用户 | Recall@5 增加 0.01 | 0.03 |
+| MulT-TTE · Porto · po | 验证轨迹的 40% 分成 4 组，其余 60% 留给内层 | 原始 test.npy | MAE 减少 1 秒 | 3 秒 |
+| TrajBERT · Porto/Chengdu · po | 训练归档中固定留出的 10% 轨迹分成 4 组 | 原始测试归档 | 初始平均基线 MAE 的 1% | 初始平均基线 MAE 的 3% |
+| TrajGPT · GeoLife/Porto/Chengdu · po | 按完整停留点序列分组，将验证序列分为 4 组 | 封存 test.csv | Acc@5 增加 0.01 | 0.03 |
+| DSTPP · Earthquake · po | 按原顺序将验证事件序列分成 4 组 | 原始测试序列 | 初始平均基线 MAE 的 1% | 初始平均基线 MAE 的 3% |
 
-每轮用两个轮换分区各一个种子预筛 5 个提案，选 1 个与当前策略配对。正式演进使用四分区各两个种子。接受后复用候选轨迹。质量通道要求平均表现不降、平均净增益达标、至少半数 case 改善。效率通道要求训练尝试次数节省至少 20%、平均表现持平或改善、至少半数 case 持平或改善，基线齐全时平均净增益也须非负。两条通道均受单案退步、成本和可靠性限制。TrajBERT 和 DSTPP 的单案退步上限取初始平均基线 MAE 的 2%，首次诊断后固定本次研究的阈值。
+每轮用两个轮换分区各一个种子预筛 5 个提案，选 1 个与当前策略配对。正式演进使用四分区各两个种子。接受后复用候选轨迹。
+
+#### Selector 固定单参数门控
+
+从 [catalog.json](specs/catalog.json) 的 `models.<模型>.gate` 读取唯一可调数值 `min_gain`。`unit=abs` 直接使用指标单位，0.01 表示一个百分点（指标取值 0 到 1）。`unit=relative` 将比例乘以首次诊断各 case 基线验证值的绝对值均值。换算后的 δ 在整次演进中固定，记录在 `protocol.json`，也用作经验写回的默认增益下限。
+
+原始增益按指标方向计算。越大越好时取候选最终验证值减父策略最终验证值，越小越好时反过来。基线分差也按相同方向计算。净增益等于原始增益减去基线分差。
+
+以下条件必须全部满足，否则保留父策略。
+
+1. 所有必需配对成功，双方执行预期策略，种子、分区、起始数据与模型配置一致。缺少有效基线直接拒绝，起点分差不单独设限。
+2. 平均净增益 ≥ δ，且平均原始增益 ≥ 0。
+3. 至少 50% 的 case 净增益严格大于零，正式演进至少 4/8，平局不计。
+4. 每个 case 的原始退步 ≤ 3δ。
+5. 全轮训练失败总数不增加。非训练工具失败仅记录，节省训练次数不能单独获得通过。
 
 ### 遗留模型（不在新 Baseline 清单内）
 
@@ -116,7 +131,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 - **数据增强配置**：`DeepMove / foursquare` 的 `da`、`joint` 默认从十个签到算子中每轮选择一个。复跑历史五项需显式指定旧策略，详见[增强配置](references/da_operators.md)。新清单里的 ROTAN、GETNext、S2TUL、CACSR 接入后可复用签到算子，其余模型不使用签到算子。
 - **模型内置增强不叠加外部增强**：MainTUL（长期历史增强）、TrajCL（点掩码与子轨迹裁剪）、TERI（丢点与对比视图）、CACSR（隐空间对抗扰动）、MulT-TTE 与 TrajBERT（随机掩码）的增强属于训练目标，优先调其内部比例，不要再叠加外部轨迹增强。
 - **参数优化与语义注入**：PO 按[机器可读目录](specs/catalog.json)中的单一真源白名单提交非空合法覆盖值；各参数的物理含义（`description`）会在运行时由 `harness/profile.py` 自动注入 `try_parameters` 工具 Schema 供内层 Optim Agent 参考。启用单步变更策略时，按实际 PO 父配置计算有效差异。
-- **论文对照与新模型接入**：对比上游论文或规划待接入组合时，核对目录的 `reference.paper_routes`、`reference.candidate_datasets` 与对应模型卡片；运行新模型前须先在 Harness 中注册后端与结果键。新增的 ROTAN、HierETA、TERI、MainTUL、VOLUNTEER、TrajGPT、MMTEC、TrajGAT 在目录中只有参考信息，没有 `harness` 路由，选型输出只能用 `reference_only`。
+- **论文对照与新模型接入**：对比上游论文或规划待接入组合时，核对目录的 `reference.paper_routes`、`reference.candidate_datasets` 与对应模型卡片；运行新模型前须先在 Harness 中注册后端与结果键。新增的 ROTAN、HierETA、TERI、MainTUL、VOLUNTEER、MMTEC、TrajGAT 在目录中只有参考信息，没有 `harness` 路由，选型输出只能用 `reference_only`。
 - **官方默认值与本地配置不一致时**：GETNext、CACSR、TrajCL、MainTUL 的本地 UniEnv 配置与官方仓库默认值不同，卡片已逐项标注。复现论文数字以官方仓库为准，运行 Harness 以目录为准。
 
 ---
@@ -161,6 +176,6 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 
 ### 恢复与生成训练
 
-- TrajBERT 用 `Trajectory_Recovery`，选 `porto/Porto` 或 `chengdu/Chengdu`。DSTPP 用 `Trajectory_Generation`，选 `earthquake/Unknown`。斜杠前后分别为 dataset 和 city。
+- TrajBERT 用 `Trajectory_Recovery`，选 `porto/Porto` 或 `chengdu/Chengdu`。TrajGPT 用 `Trajectory_Generation`，选 `geolife/Beijing`、`porto/Porto` 或 `chengdu/Chengdu`。DSTPP 用 `Trajectory_Generation`，选 `earthquake/Unknown`。斜杠前后分别为 dataset 和 city。
 - 两个模型使用 `cli.py run`，支持 `baseline`、`po`，主指标 `MAE`，`higher_is_better=false`。多轮演化使用 `cli.py evolve` 并明确指定 PO。新模型不使用签到算子或签到画像。
 - 使用 `--data-root` 指定 input_format 目录或其上两级的数据根目录。详见[数据集说明](references/datasets.md)。

@@ -8,12 +8,14 @@
     "beijing": {"data_type": "checkin_annotated", "cities": ["Beijing"]},
     "porto": {"data_type": "gps", "cities": ["Porto"]},
     "chengdu": {"data_type": "gps", "cities": ["Chengdu"]},
+    "geolife": {"data_type": "gps", "cities": ["Beijing"]},
     "tencent": {"data_type": "map", "cities": ["Beijing"]},
     "earthquake": {"data_type": "time_series", "cities": ["Unknown"], "legacy_id": "Earthquake"}
   },
   "sources": {"trajagent_table1": "https://proceedings.neurips.cc/paper_files/paper/2025/file/1f170d33c836cbebde939fb49c4e7d6e-Paper-Conference.pdf#page=7", "trajagent_table2": "https://proceedings.neurips.cc/paper_files/paper/2025/file/1f170d33c836cbebde939fb49c4e7d6e-Paper-Conference.pdf#page=7", "trajagent_table7": "https://proceedings.neurips.cc/paper_files/paper/2025/file/1f170d33c836cbebde939fb49c4e7d6e-Paper-Conference.pdf#page=17", "actstd_table1": "https://fi.ee.tsinghua.edu.cn/~dingjingtao/papers/ActSTD-KDD22.pdf#page=6", "trajcl_section5": "https://people.eng.unimelb.edu.au/jianzhongq/papers/ICDE2023_TrajCL.pdf#page=7"},
   "models": {
     "DeepMove": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Prediction",
       "task": "Next_Location_Prediction",
       "data_type": "checkin",
@@ -50,6 +52,7 @@
       }
     },
     "GETNext": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Prediction",
       "task": "Next_Location_Prediction",
       "data_type": "checkin",
@@ -77,6 +80,7 @@
       }
     },
     "MulT-TTE": {
+      "gate": {"min_gain": 1, "unit": "abs"},
       "task_category": "Trajectory_Prediction",
       "task": "Travel_Time_Estimation",
       "data_type": "gps",
@@ -243,6 +247,7 @@
       }
     },
     "DeepTTE": {
+      "gate": {"min_gain": 1, "unit": "abs"},
       "task_category": "Trajectory_Prediction",
       "task": "Travel_Time_Estimation",
       "data_type": "gps",
@@ -266,6 +271,7 @@
       }
     },
     "TrajBERT": {
+      "gate": {"min_gain": 0.01, "unit": "relative"},
       "task_category": "Trajectory_Recovery",
       "task": "Trajectory_Recovery",
       "data_type": "gps",
@@ -292,6 +298,7 @@
       ]
     },
     "GraphMM": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Recovery",
       "task": "Map_Matching",
       "data_type": "map",
@@ -315,6 +322,7 @@
       }
     },
     "S2TUL": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Classification",
       "task": "Trajectory_User_Linkage",
       "data_type": "checkin",
@@ -341,6 +349,7 @@
       }
     },
     "GM-VSAE": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Classification",
       "task": "Trajectory_Anomaly_Detection",
       "data_type": "gps",
@@ -368,6 +377,7 @@
       }
     },
     "LIMP": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Classification",
       "task": "Intent_Prediction",
       "data_type": "checkin_annotated",
@@ -390,6 +400,7 @@
       }
     },
     "ActSTD": {
+      "gate": {"min_gain": 0.01, "unit": "relative"},
       "task_category": "Trajectory_Generation",
       "task": "Trajectory_Generation",
       "data_type": "checkin",
@@ -413,6 +424,7 @@
       }
     },
     "DSTPP": {
+      "gate": {"min_gain": 0.01, "unit": "relative"},
       "task_category": "Trajectory_Generation",
       "task": "Trajectory_Generation",
       "data_type": "time_series",
@@ -435,6 +447,7 @@
       }
     },
     "CACSR": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Representation",
       "task": "Trajectory_Representation",
       "data_type": "checkin",
@@ -459,6 +472,7 @@
       }
     },
     "TrajCL": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Retrieval",
       "task": "Trajectory_Retrieval",
       "data_type": "gps",
@@ -485,6 +499,7 @@
       ]
     },
     "ROTAN": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Prediction",
       "task": "Next_Location_Prediction",
       "data_type": "checkin",
@@ -512,6 +527,7 @@
       }
     },
     "HierETA": {
+      "gate": {"min_gain": 1, "unit": "abs"},
       "task_category": "Trajectory_Prediction",
       "task": "Travel_Time_Estimation",
       "data_type": "gps",
@@ -528,6 +544,7 @@
       }
     },
     "TERI": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Recovery",
       "task": "Trajectory_Recovery",
       "data_type": "gps",
@@ -551,6 +568,7 @@
       "divisibility": [{"dividend": "hidden_size", "divisor": "num_heads"}]
     },
     "MainTUL": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Classification",
       "task": "Trajectory_User_Linkage",
       "data_type": "checkin",
@@ -572,6 +590,7 @@
       "divisibility": [{"dividend": "embed_size", "divisor": "num_heads"}]
     },
     "VOLUNTEER": {
+      "gate": {"min_gain": 0.01, "unit": "relative"},
       "task_category": "Trajectory_Generation",
       "task": "Trajectory_Generation",
       "data_type": "checkin",
@@ -597,12 +616,13 @@
       }
     },
     "TrajGPT": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Generation",
       "task": "Trajectory_Generation",
       "data_type": "gps",
       "card": "references/models/TrajGPT.md",
-      "harness": null,
-      "reference": {"candidate_datasets": ["porto", "chengdu"], "candidate_modes": ["baseline", "po"], "da_family": "none", "paper_routes": []},
+      "harness": {"backend": "trajgpt", "backend_task": "Trajectory_Generation", "datasets": ["geolife", "porto", "chengdu"], "modes": ["baseline", "po"], "metric_name": "Acc@5", "higher_is_better": true, "da_operators": [], "default_proposals": [{"num_layers": 2}, {"d_feedforward": 64}]},
+      "reference": {"candidate_datasets": ["geolife", "porto", "chengdu"], "candidate_modes": ["baseline", "po"], "da_family": "none", "paper_routes": []},
       "metric": {"name": "Acc@5", "higher_is_better": true, "legacy_key": null},
       "parameter_source": "https://github.com/ktxlh/TrajGPT/blob/HEAD/modules/model.py",
       "parameters": {
@@ -616,6 +636,7 @@
       }
     },
     "MMTEC": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Representation",
       "task": "Trajectory_Representation",
       "data_type": "gps",
@@ -639,6 +660,7 @@
       "divisibility": [{"dividend": "d_model", "divisor": "num_heads"}]
     },
     "TrajGAT": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Retrieval",
       "task": "Trajectory_Retrieval",
       "data_type": "gps",

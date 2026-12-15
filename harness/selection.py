@@ -97,8 +97,7 @@ def validate_catalog(catalog):
     if catalog["schema_version"] != 2:
         raise ValueError("Expected catalog version 2.")
 
-    profiles = load_profiles(catalog)
-    if not profiles:
+    if not load_profiles(catalog):
         raise ValueError("Catalog has no registered Harness routes.")
 
     for name, entry in catalog["models"].items():
@@ -160,7 +159,7 @@ def validate_catalog(catalog):
         if entry["metric"]["legacy_key"] != legacy_key:
             raise ValueError(f"{name}: legacy metric key differs from UniEnv.")
         if entry["harness"] is not None:
-            validate_harness_entry(name, entry, profiles[entry["task"]], defaults)
+            validate_harness_entry(name, entry, load_profile(entry["task"], entry["harness"]["datasets"][0], name, catalog)[0], defaults)
 
 
 def validate_harness_entry(name, entry, profile, defaults):

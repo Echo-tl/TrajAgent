@@ -46,7 +46,7 @@ def run_drill(root):
         return read_json(path)
 
     patch = propose(DiagnosticReport.model_validate(diagnosis_input()), suites["selection"],
-                    INITIAL_POLICY, AcceptanceCriteria(), avoid_noop=True)
+                    INITIAL_POLICY, AcceptanceCriteria(min_mean_net_validation_gain=0.01), avoid_noop=True)
     write_json(root / "patch.json", patch.model_dump(mode="json"))
     write_json(root / "stable_policy.json", INITIAL_POLICY.model_dump(mode="json"))
     write_json(root / "candidate_policy.json", patch.changes.model_dump(mode="json"))

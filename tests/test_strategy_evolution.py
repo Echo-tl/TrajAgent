@@ -17,7 +17,7 @@ from harness.orchestrator import BACKENDS, HarnessOrchestrator
 from harness.profile import load_profile
 from harness.schemas import OptimizerPolicy, RunConfig, TaskSpec
 from traj_rsi.evolution import active_policy, commit_decision, main, prior_feedback
-from traj_rsi.strategy import PolicyPatch, check_suite_roles, propose, select
+from traj_rsi.strategy import Gate, PolicyPatch, check_suite_roles, propose, select
 
 
 class EvolvingPODecisions:
@@ -173,7 +173,7 @@ class StrategyEvolutionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             registry = Path(folder)
             parent = active_policy(registry)
-            first = propose(report, selection, parent, PolicyPatch.model_fields["validation_criteria"].annotation())
+            first = propose(report, selection, parent, Gate.for_model(selection.model).resolve())
             self.assertEqual(first.rule, "single_change")
             rejection = {
                 "patch_id": first.patch_id,

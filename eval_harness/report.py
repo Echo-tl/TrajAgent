@@ -78,6 +78,12 @@ def collect_case(root, case, suite, seconds, error=None):
     if error is None:
         summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
         baseline = next(item for item in ledger if item["stage"] == "baseline")
+        if suite.mode == "joint":
+            record = ExperimentRecord.model_validate(baseline)
+            path = (root / record.artifacts.get("sessions", "")).resolve()
+            config = read_model_config(root, record)
+            if config is not None and path.is_relative_to(root.resolve()) and path.is_file():
+                row["baseline_signature"] = {"sessions_sha256": digest_file(path), "config": config}
         successes = {item["stage"] for item in ledger if item["status"] == "success"}
         required = {"baseline": {"baseline"}, "da": {"baseline", "optimize_da"},
                     "po": {"baseline", "optimize_po"}, "joint": {"baseline", "optimize_da", "optimize_po"}}
@@ -314,7 +320,8 @@ def compare(reference, candidate, kind="general", include_test=True):
 
 def save_comparison(reference_path, candidate, folder: Path, kind="general"):
     reference = json.loads(reference_path.read_text(encoding="utf-8"))
-    outer = candidate.get("metric") == "MAE" and candidate.get("suite_purpose") in ("diagnosis", "policy_selection")
+    outer = (candidate.get("suite_purpose") in ("diagnosis", "policy_selection")
+             and not any("test" in row for row in candidate["cases"]))
     result = compare(reference, candidate, kind, include_test=not outer)
     write_json(folder / "comparison.json", result)
     if outer:
