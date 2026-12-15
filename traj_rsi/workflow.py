@@ -138,6 +138,7 @@ def run_workflow(args):
     config = parse_args([*paths, "--diagnosis-report", str(diagnosis), "--backend", "real",
                          "--output-dir", str(base), "--rounds", str(args.rounds),
                          "--experience-retrieval", "--auto-writeback", "--candidates-per-round", str(CANDIDATES_PER_ROUND)])
+    config.initial_evaluation = directory / "report.json"
     config.resolved_criteria = resolved
     if porto and getattr(args, "medium", False):
         config.max_consecutive_rejections = args.rounds
@@ -177,6 +178,7 @@ def run_workflow(args):
                 weights[path.parent.parent.name] = str(path.parent / info["best_weights"])
     write_json(output / "workflow.json", {
         **({"freeze": freeze} if success else {}),
+        "trajectory_memory": str(registry / "trajectories.sqlite3"),
         "study": str(study / "study.json"), "initial_policy": parent.policy_version,
         "active_policy": summary["active_policy_version"], "rounds": len(rounds),
         "candidates_per_round": CANDIDATES_PER_ROUND, "candidate_audits": [str(study / p) for p in summary["candidate_audits"]],

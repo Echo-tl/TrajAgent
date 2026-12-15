@@ -20,6 +20,7 @@ from .diagnosis import identify_patterns, report_runs
 from .distill import distill
 from .proposer import DEFAULT_MAX_POLICY_EDITS, PROPOSER_MAX_TOKENS, append_sim_entry, policy_diff, propose_with_llm, read_sim_ledger
 from .strategy import Gate, check_suite_roles, count_repeated_trials, propose, select
+from .trajectory_memory import TrajectoryMemory, diagnose_rollouts
 from .writeback import gate, merge, read_gated, write_gated
 
 
@@ -343,6 +344,19 @@ def cycle(args):
         )
     if getattr(args, "writeback_min_gain", None) is None:
         args.writeback_min_gain = criteria.min_mean_net_validation_gain
+    trajectories = None
+    initial_path = getattr(args, "initial_evaluation", None)
+    if shared_evolve and initial_path is None and initial_trace_rows:
+        # Standalone cycles can also reuse a diagnosis exported from a single evaluation.
+        roots = {Path(r["run_dir"]).parents[2] for r in initial_trace_rows if r.get("run_dir")}
+        if len(roots) == 1:
+            report_path = roots.pop() / "report.json"
+            if report_path.is_file():
+                initial_path = report_path
+    if shared_evolve and initial_path:
+        trajectories = TrajectoryMemory(registry / "trajectories.sqlite3", selection,
+                                        read_json(initial_path), criteria.min_mean_net_validation_gain)
+        active_evaluation = trajectories.record(initial_path, study_id, 0, "initial")
     latest_trace_rows = list(initial_trace_rows)
     evidence_dirs = []
     rejection_history = []
@@ -384,6 +398,13 @@ def cycle(args):
             audit["study_memory"] = memory
             write_json(output / f"study_memory_round_{index}.json", memory)
         if proposer_mode == "llm":
+            diagnosis = None
+            if trajectories and use_feedback:
+                diagnosis = diagnose_rollouts(
+                    trajectories, active_evaluation, proposer_model, proposer_base_url,
+                    selection.llm_extra_body if proposer_model == selection.llm_model else None, output, index)
+                audit["trajectory_diagnosis"] = diagnosis["status"]
+                write_json(output / f"trajectory_diagnosis_round_{index}.json", diagnosis)
             sim_ledger = read_sim_ledger(registry) if use_feedback else ()
             for slot in range(1, candidate_count + 1):
                 record = {"slot": slot, "status": "proposing", "attempts": []}
@@ -392,6 +413,7 @@ def cycle(args):
                     proposal = propose_with_llm(
                         report, selection, parent, criteria, history,
                         sim_ledger=sim_ledger, trace_rows=latest_trace_rows, study_memory=memory,
+                        trajectory_diagnosis=diagnosis,
                         proposer_model=proposer_model, proposer_base_url=proposer_base_url,
                         round_candidates=candidates, audit=record["attempts"],
                         max_policy_edits=edit_limit, llm_log=output / "llm_calls.jsonl",
@@ -429,6 +451,12 @@ def cycle(args):
             summary["stop_reason"] = "evaluation_failed" if pilot_budget else "no_new_candidate"
             break
         root, decision = evaluate_round(args, registry, study_id, index, parent, patch, suites, monitor, distilled)
+        if trajectories:
+            accepted = decision["acceptance_status"] == "accepted"
+            reference_id = trajectories.record(root / decision["reference_report"], study_id, index, "reference")
+            candidate_id = trajectories.record(root / decision["candidate_report"], study_id, index,
+                                               "candidate", accepted)
+            active_evaluation = candidate_id if accepted else reference_id
         audit["evaluation"] = {
             "patch_id": patch.patch_id, "acceptance_status": decision["acceptance_status"],
             "reasons": decision["reasons"], "train_calls": decision["train_calls"],

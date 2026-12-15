@@ -156,3 +156,21 @@ def test_catalog_gate_units():
         delta = gate.min_gain * (3 if gate.unit == "relative" else 1)
         assert criteria.min_mean_net_validation_gain == pytest.approx(delta)
         assert criteria.max_case_validation_regression == pytest.approx(3 * delta)
+
+
+@pytest.mark.parametrize(("epochs", "steps", "expected"), [
+    (5, 8, 15),      # GeoLife: about 8 steps per epoch is raised to the 120-step floor.
+    (5, 253, 5),     # Porto: the requested budget already exceeds the floor.
+    (1, 253, 1),     # A one-epoch pilot on a large corpus stays one epoch.
+    (50, 8, 50),     # An explicit larger budget is never reduced.
+])
+def test_trajgpt_step_floor(epochs, steps, expected):
+    from harness.trajgpt_data import effective_epochs
+    assert effective_epochs(epochs, steps) == expected
+
+
+@pytest.mark.parametrize(("epochs", "steps"), [(0, 8), (5, 0)])
+def test_trajgpt_step_floor_rejects_empty_budget(epochs, steps):
+    from harness.trajgpt_data import effective_epochs
+    with pytest.raises(ValueError):
+        effective_epochs(epochs, steps)

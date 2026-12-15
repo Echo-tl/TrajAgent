@@ -1,4 +1,6 @@
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
@@ -69,12 +71,23 @@ def test_evolve_two_rounds(monkeypatch, toggle):
         reports.append(result[0])
         return result
 
+    diagnoses = []
+
+    def diagnose(messages, **kwargs):
+        evidence = json.loads(messages[1]["content"])
+        assert len(evidence["groups"]) == 4
+        diagnoses.append(evidence)
+        return json.dumps({"diagnosis": "Compare actions across partitions"})
+
+    monkeypatch.setattr("traj_rsi.trajectory_memory.call_proposer_llm", diagnose)
+
     def propose(messages, **kwargs):
         payload = json.loads(messages[1]["content"])
         assert all(set(entry["observed_outcome"]) == {"acceptance_status", "mean_validation_gain",
                                                       "worst_case_gain", "reasons"}
                    for entry in payload["sim_evolution_ledger"])
         assert "noise_threshold" not in payload["selector_criteria"]
+        assert payload["trajectory_diagnosis"]["hypotheses"] == "Compare actions across partitions"
         feedback.append(len(payload["sim_evolution_ledger"]))
         slot = len(payload.get("other_candidates_in_this_round", []))
         changes = [{"skip_repeated_da": True} if feedback[-1] == 0 else {"skip_repeated_po": True},
@@ -99,6 +112,13 @@ def test_evolve_two_rounds(monkeypatch, toggle):
         manifest = json.loads(next(Path(directory).rglob("workflow.json")).read_text())
         assert manifest["completed"] and not manifest["final_test_run"]
         study = json.loads(Path(manifest["study"]).read_text())
+        assert len(diagnoses) == 2
+        with closing(sqlite3.connect(manifest["trajectory_memory"])) as db:
+            assert dict(db.execute("SELECT role, count(*) FROM trajectories GROUP BY role")) == {
+                "initial": 4, "candidate": 8, "reference": 8}
+            if toggle:
+                assert db.execute("SELECT count(*) FROM trajectories WHERE round_index=1 AND accepted=0").fetchone()[0] == 4
+                assert all(g["current"][0]["role"] == "reference" for g in diagnoses[1]["groups"])
         assert feedback == [0] * 5 + [1] * 5
         assert study["candidates_per_round"] == 5 and len(manifest["candidate_audits"]) == 2
         pilot_calls = 0

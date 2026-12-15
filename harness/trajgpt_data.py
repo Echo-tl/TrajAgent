@@ -4,6 +4,15 @@ from math import isfinite
 
 
 FIELDS = ("x", "y", "arrival_time", "departure_time")
+# Small corpora (for example GeoLife, about 8 steps per epoch) otherwise stop before the network has learned.
+MIN_TRAIN_STEPS = 120
+
+
+def effective_epochs(epochs, steps_per_epoch, min_steps=MIN_TRAIN_STEPS):
+    """Raise the epoch budget until training makes at least min_steps optimizer steps."""
+    if epochs < 1 or steps_per_epoch < 1:
+        raise ValueError("TrajGPT needs at least one epoch and one training step per epoch.")
+    return max(epochs, -(-min_steps // steps_per_epoch))
 
 
 def read_visits(path):

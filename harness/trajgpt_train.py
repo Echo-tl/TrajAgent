@@ -10,7 +10,7 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 
 from .sequence_train import save, step
-from .trajgpt_data import read_visits
+from .trajgpt_data import effective_epochs, read_visits
 
 
 def train(data, cfg, device, weights):
@@ -95,7 +95,8 @@ def train(data, cfg, device, weights):
         return {"Acc@5": hits / count}
 
     best_score = -1
-    for epoch in range(cfg["epochs"]):
+    epochs = effective_epochs(cfg["epochs"], len(train_loader))
+    for epoch in range(epochs):
         model.train()
         for batch in train_loader:
             batch = batch.to(device)
@@ -132,4 +133,5 @@ def train(data, cfg, device, weights):
         if test.keys() & (raw_train.keys() | raw_val.keys()):
             raise ValueError("TrajGPT test sequence IDs overlap with training or validation.")
         save("test", evaluate(loader(list(test.values())[:limit], False)))
-    save("split_info", {"train": len(train_visits), "validation": len(validation), "best_epoch": best_epoch + 1})
+    save("split_info", {"train": len(train_visits), "validation": len(validation), "best_epoch": best_epoch + 1,
+                        "epochs_run": epoch + 1, "epochs_budgeted": epochs, "steps_per_epoch": len(train_loader)})
