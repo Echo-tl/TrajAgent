@@ -1,4 +1,5 @@
 import json
+import re
 from collections import Counter
 from pathlib import Path
 from statistics import mean, stdev
@@ -69,6 +70,7 @@ def collect_case(root, case, suite, seconds, error=None):
         "po_trials": po_trials(root, ledger, suite.metric_name),
         "response_models": sorted({event["response_model"] for event in events if event.get("response_model")}),
         "system_fingerprints": sorted({event["system_fingerprint"] for event in events if event.get("system_fingerprint")}),
+        "fallback_calls": sum(bool(event.get("fallback_model")) for event in events if event["event"] == "decision"),
         "decisions": [
             {key: event[key] for key in ("stage", "turn", "tool", "arguments")}
             for event in events if event["event"] == "decision" and "arguments" in event
@@ -213,17 +215,38 @@ def aggregate(rows):
 COMPARISON_FIELDS = ("validation", "test", "train_attempts", "decision_count", "input_tokens", "output_tokens", "seconds")
 
 
+# Observed per run, so they may differ between arms when one arm used the fallback model.
+OBSERVED_IDENTITY = ("response_models", "system_fingerprints")
+
+
+def served_names(model):
+    """Names an endpoint may report for a requested model."""
+    # The gateway's routing prefix is omitted from the underlying deployment's response.
+    names = {model, model.removeprefix("self-hosted/")}
+    # Hosted APIs report the base name without a date suffix, e.g. deepseek-v4.1-flash for deepseek-v4.1-flash-1017.
+    return names | {re.sub(r"-\d{4}$", "", name) for name in names}
+
+
 def check_pair_identity(reference, candidate, kind):
     if kind == "general":
         return
     for key in ("llm_model", "llm_identity", "harness_source"):
-        if reference.get(key) is None or reference[key] != candidate.get(key):
+        if reference.get(key) is None or candidate.get(key) is None:
             raise ValueError(f"Paired evaluation differs in {key}.")
-    served = reference["llm_identity"].get("response_models", [])
-    requested = reference["llm_model"]
-    # The gateway's routing prefix is omitted from the underlying deployment's response.
-    if served and served not in ([requested], [requested.removeprefix("self-hosted/")]):
-        raise ValueError("The serving endpoint reported a model different from the requested model.")
+    configured = [{key: value for key, value in report["llm_identity"].items() if key not in OBSERVED_IDENTITY}
+                  for report in (reference, candidate)]
+    for key, left, right in (("llm_model", reference["llm_model"], candidate["llm_model"]),
+                             ("llm_identity", *configured),
+                             ("harness_source", reference["harness_source"], candidate["harness_source"])):
+        if left != right:
+            raise ValueError(f"Paired evaluation differs in {key}.")
+    allowed = served_names(reference["llm_model"])
+    for key, value in configured[0].items():
+        if key.startswith("fallback") and key.endswith("_model") and value:
+            allowed |= served_names(value)
+    for report in (reference, candidate):
+        if any(name not in allowed for name in report["llm_identity"].get("response_models", [])):
+            raise ValueError("The serving endpoint reported a model different from the requested model.")
     if kind == "retrieval":
         states = (reference.get("experience_retrieval"), candidate.get("experience_retrieval"))
         if any(type(value) is not bool for value in states) or states[0] == states[1]:

@@ -20,6 +20,39 @@ class EvaluationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different from the requested model"):
             check_pair_identity(report, report, "po_policy")
 
+    def test_pair_identity_allows_configured_fallback_in_either_arm(self):
+        requested = "self-hosted/deepseek-v4.1-flash-1017"
+        configured = {"model": requested, "endpoint_sha256": "a",
+                      "fallback_model": "deepseek-v4.1-flash-1017", "fallback_endpoint_sha256": "a"}
+        reference = {"llm_model": requested, "harness_source": "source",
+                     "llm_identity": {**configured, "response_models": ["deepseek-v4.1-flash-1017"]}}
+        # The hosted API reports the fallback without its date suffix.
+        candidate = {**reference, "llm_identity": {
+            **configured, "response_models": ["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"]}}
+        check_pair_identity(reference, candidate, "po_policy")
+        other = {**candidate, "llm_identity": {**candidate["llm_identity"], "fallback_model": "other-model"}}
+        with self.assertRaisesRegex(ValueError, "differs in llm_identity"):
+            check_pair_identity(reference, other, "po_policy")
+        unknown = {**candidate, "llm_identity": {**configured, "response_models": ["other-model"]}}
+        with self.assertRaisesRegex(ValueError, "different from the requested model"):
+            check_pair_identity(reference, unknown, "po_policy")
+        # Without a configured fallback, the hosted name of another deployment is still rejected.
+        plain = {"llm_model": requested, "harness_source": "source",
+                 "llm_identity": {"model": requested, "response_models": ["deepseek-v4.1-flash-1017"]}}
+        mixed = {**plain, "llm_identity": {"model": requested, "response_models": ["deepseek-v4.2-flash"]}}
+        with self.assertRaisesRegex(ValueError, "different from the requested model"):
+            check_pair_identity(plain, mixed, "po_policy")
+        # A second fallback on another provider adds its own served name.
+        tiered = {**configured, "fallback2_model": "deepseek-flash", "fallback2_endpoint_sha256": "b"}
+        three = {"llm_model": requested, "harness_source": "source",
+                 "llm_identity": {**tiered, "response_models": ["deepseek-flash", "deepseek-v4.1-flash"]}}
+        check_pair_identity(three, {**three, "llm_identity": {**tiered, "response_models": []}}, "po_policy")
+        with self.assertRaisesRegex(ValueError, "differs in llm_identity"):
+            check_pair_identity(three, {**three, "llm_identity": {**configured, "response_models": []}}, "po_policy")
+        with self.assertRaisesRegex(ValueError, "different from the requested model"):
+            check_pair_identity(reference, {**reference, "llm_identity": {
+                **configured, "response_models": ["deepseek-flash"]}}, "po_policy")
+
     def test_mock_suite_and_automatic_comparison(self):
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()):
             root = Path(directory)

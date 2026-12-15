@@ -255,7 +255,7 @@ def validate_selection(catalog, payload, overrides=None):
     return result
 
 
-def select_from_query(query: str, provider: ModelProvider, catalog, timeout=60, log=None):
+def select_from_query(query: str, provider: ModelProvider, catalog, timeout=None, log=None):
     """Ask the configured model for one selection, with no data or training tools."""
     if not query or not query.strip() or len(query) > 4000:
         raise ValueError("Supply a non-empty --query of at most 4000 characters.")

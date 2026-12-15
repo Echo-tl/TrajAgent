@@ -286,6 +286,11 @@ def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
     previous = reliability_totals(by_case[key] for key in paired_ids)
     proposed = reliability_totals(candidates[key] for key in paired_ids)
     result["reliability"] = {"reference": previous, "candidate": proposed}
+    # Decisions answered by the fallback model are reported, not gated.
+    result["llm_fallback_calls"] = {
+        side: sum(rows[key].get("fallback_calls", 0) for key in paired_ids)
+        for side, rows in (("reference", by_case), ("candidate", candidates))
+    }
     if proposed["training_failures"] > previous["training_failures"]:
         reasons.append("Total training failures increased across paired cases.")
 

@@ -1,6 +1,7 @@
 import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -238,9 +239,12 @@ class HarnessTest(unittest.TestCase):
             with self.subTest(mode=mode, source=source):
                 provider = OpenAICompatibleProvider("fake-model", mode)
                 sent = []
-                provider.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+                client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
                     create=lambda **request: sent.append(request) or response)))
-                call = provider.complete(messages, tools, 1, 30)
+                module = types.ModuleType("openai")
+                module.OpenAI, module.OpenAIError = (lambda **_: client), type("OpenAIError", (Exception,), {})
+                with patch.dict(sys.modules, {"openai": module}):
+                    call = provider.complete(messages, tools, 1, 30)
                 self.assertEqual((call.name, call.source), (name, source))
                 self.assertEqual((call.input_tokens, call.output_tokens), (11, 7))
                 self.assertEqual("tools" in sent[0], mode != "text")

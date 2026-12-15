@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from eval_harness.mock_env import MockBackend
 from eval_harness.runner import DEFAULT_SUITE
 from eval_harness.suite import Suite
@@ -93,3 +95,147 @@ def test_reasoning_is_kept_when_the_server_names_it_reasoning():
         call = provider.complete([{"role": "system", "content": "S"}, {"role": "user", "content": "U"}],
                                  [{"name": "try_parameters", "description": "Train.", "parameters": {"type": "object"}}], 1, 30)
     assert call.exchange["response"]["reasoning_content"] == "thinking"
+
+
+def routed_openai(failures):
+    """An openai stand-in whose endpoints raise the error class named in failures[base_url], if any."""
+    module = types.ModuleType("openai")
+    module.OpenAIError = type("OpenAIError", (Exception,), {})
+    module.APIConnectionError = type("APIConnectionError", (module.OpenAIError,), {})
+    module.APITimeoutError = type("APITimeoutError", (module.APIConnectionError,), {})
+    module.BadRequestError = type("BadRequestError", (module.OpenAIError,), {})
+    sent = []
+
+    class Client:
+        def __init__(self, base_url=None, api_key=None, **_):
+            def create(**request):
+                sent.append((base_url, {**request, "api_key": api_key}))
+                if failures.get(base_url):
+                    raise getattr(module, failures[base_url])("unavailable")
+                message = SimpleNamespace(content='{"name": "finish_stage", "arguments": {}}', tool_calls=[])
+                return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")],
+                                       usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2),
+                                       model=request["model"], system_fingerprint=None)
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=create))
+
+    module.OpenAI = Client
+    return module, sent
+
+
+# The second fallback is blanked so a local .env cannot add it to these tests.
+FALLBACK_ENV = {"TRAJAGENT_LLM_API_KEY": "secret-key", "TRAJAGENT_LLM_FALLBACK_MODEL": "hosted-model",
+                "TRAJAGENT_LLM_FALLBACK_BASE_URL": "http://hosted", "TRAJAGENT_LLM_FALLBACK2_MODEL": ""}
+THREE_ROUTES = {**FALLBACK_ENV, "TRAJAGENT_LLM_FALLBACK2_MODEL": "official-model",
+                "TRAJAGENT_LLM_FALLBACK2_BASE_URL": "http://official", "TRAJAGENT_LLM_FALLBACK2_API_KEY": "other-key"}
+TOOLS = [{"name": "finish_stage", "description": "Stop.", "parameters": {"type": "object"}}]
+MESSAGES = [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
+
+
+def test_timeout_on_primary_switches_to_fallback_model():
+    module, sent = routed_openai({"http://primary": "APITimeoutError"})
+    with patch.dict(sys.modules, {"openai": module}), patch.dict("os.environ", FALLBACK_ENV):
+        provider = OpenAICompatibleProvider("self-hosted/model", tool_mode="text", base_url="http://primary")
+        call = provider.complete(MESSAGES, TOOLS, 1, 30)
+    assert [(url, request["model"]) for url, request in sent] == [
+        ("http://primary", "self-hosted/model"), ("http://hosted", "hosted-model")]
+    assert call.name == "finish_stage" and call.fallback_model == "hosted-model"
+    assert call.exchange["request"]["model"] == "hosted-model"
+    assert call.exchange["fallback_from"] == "self-hosted/model"
+    assert call.exchange["primary_error"] == "APITimeoutError"
+    assert "secret-key" not in json.dumps(call.exchange)
+
+
+def test_answering_primary_and_invalid_requests_do_not_switch():
+    module, sent = routed_openai({})
+    with patch.dict(sys.modules, {"openai": module}), patch.dict("os.environ", FALLBACK_ENV):
+        provider = OpenAICompatibleProvider("self-hosted/model", tool_mode="text", base_url="http://primary")
+        call = provider.complete(MESSAGES, TOOLS, 1, 30)
+    assert [url for url, _ in sent] == ["http://primary"] and call.fallback_model is None
+    assert "fallback_from" not in call.exchange
+
+    module, sent = routed_openai({"http://primary": "BadRequestError"})
+    with patch.dict(sys.modules, {"openai": module}), patch.dict("os.environ", FALLBACK_ENV):
+        provider = OpenAICompatibleProvider("self-hosted/model", tool_mode="text", base_url="http://primary")
+        with pytest.raises(RuntimeError, match="BadRequestError"):
+            provider.complete(MESSAGES, TOOLS, 1, 30)
+    assert [url for url, _ in sent] == ["http://primary"]
+
+
+def test_failed_fallback_and_missing_fallback_raise_provider_error():
+    module, sent = routed_openai({"http://primary": "APIConnectionError", "http://hosted": "APITimeoutError"})
+    with patch.dict(sys.modules, {"openai": module}), patch.dict("os.environ", FALLBACK_ENV):
+        provider = OpenAICompatibleProvider("self-hosted/model", tool_mode="text", base_url="http://primary")
+        with pytest.raises(RuntimeError, match="APITimeoutError"):
+            provider.complete(MESSAGES, TOOLS, 1, 30)
+    assert len(sent) == 2
+
+    module, sent = routed_openai({"http://primary": "APITimeoutError"})
+    env = {key: value for key, value in FALLBACK_ENV.items() if "FALLBACK" not in key}
+    with patch.dict(sys.modules, {"openai": module}), patch.dict("os.environ", env), \
+            patch.dict("os.environ", {"TRAJAGENT_LLM_FALLBACK_MODEL": "", "TRAJAGENT_LLM_FALLBACK2_MODEL": ""}):
+        provider = OpenAICompatibleProvider("self-hosted/model", tool_mode="text", base_url="http://primary")
+        with pytest.raises(RuntimeError, match="APITimeoutError"):
+            provider.complete(MESSAGES, TOOLS, 1, 30)
+    assert len(sent) == 1
+
+
+def test_proposer_call_switches_to_fallback_and_logs_it():
+    from traj_rsi.proposer import call_proposer_llm
+
+    module, sent = routed_openai({"http://primary": "APIConnectionError"})
+    with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, {"openai": module}), \
+            patch.dict("os.environ", FALLBACK_ENV):
+        log = Path(directory) / "llm_calls.jsonl"
+        text = call_proposer_llm(MESSAGES, "self-hosted/model", base_url="http://primary", log=log)
+        record = json.loads(log.read_text(encoding="utf-8"))
+    assert "finish_stage" in text
+    assert [url for url, _ in sent] == ["http://primary", "http://hosted"]
+    assert record["request"]["model"] == "hosted-model" and record["fallback_from"] == "self-hosted/model"
+    assert record["primary_error"] == "APIConnectionError"
+
+
+def test_three_endpoints_are_tried_in_order_with_inner_waits():
+    module, sent = routed_openai({"http://primary": "APITimeoutError", "http://hosted": "InternalServerError"})
+    module.InternalServerError = type("InternalServerError", (module.OpenAIError,), {})
+    with patch.dict(sys.modules, {"openai": module}), patch.dict("os.environ", THREE_ROUTES):
+        provider = OpenAICompatibleProvider("self-hosted/model", tool_mode="text", base_url="http://primary")
+        call = provider.complete(MESSAGES, TOOLS, 1, float("inf"))
+    assert [(url, request["model"], request["timeout"], request["api_key"]) for url, request in sent] == [
+        ("http://primary", "self-hosted/model", 30, "secret-key"), ("http://hosted", "hosted-model", 30, "secret-key"),
+        ("http://official", "official-model", 100, "other-key")]
+    assert call.fallback_model == "official-model" and call.exchange["primary_error"] == "APITimeoutError"
+    assert "other-key" not in json.dumps(call.exchange)
+
+
+def test_endpoint_waits_follow_route_count_and_budget():
+    module, sent = routed_openai({})
+    env = {**FALLBACK_ENV, "TRAJAGENT_LLM_FALLBACK_MODEL": ""}
+    with patch.dict(sys.modules, {"openai": module}), patch.dict("os.environ", env):
+        OpenAICompatibleProvider("self-hosted/model", tool_mode="text", base_url="http://primary").complete(
+            MESSAGES, TOOLS, 1, float("inf"))
+    # With no fallback, the only endpoint gets the final, longest wait.
+    assert sent[0][1]["timeout"] == 100
+
+    # With one fallback, it is the last endpoint and gets the longest wait.
+    module, sent = routed_openai({"http://primary": "APITimeoutError"})
+    with patch.dict(sys.modules, {"openai": module}), patch.dict("os.environ", FALLBACK_ENV):
+        OpenAICompatibleProvider("self-hosted/model", tool_mode="text", base_url="http://primary").complete(
+            MESSAGES, TOOLS, 1, float("inf"))
+    assert [request["timeout"] for _, request in sent] == [30, 100]
+
+    # The remaining budget caps every wait.
+    module, sent = routed_openai({"http://primary": "APITimeoutError"})
+    with patch.dict(sys.modules, {"openai": module}), patch.dict("os.environ", THREE_ROUTES):
+        OpenAICompatibleProvider("self-hosted/model", tool_mode="text", base_url="http://primary").complete(
+            MESSAGES, TOOLS, 1, 20)
+    assert len(sent) == 2 and all(19 < request["timeout"] <= 20 for _, request in sent)
+
+
+def test_proposer_uses_outer_waits_across_three_endpoints():
+    from traj_rsi.proposer import call_proposer_llm
+
+    module, sent = routed_openai({"http://primary": "APITimeoutError", "http://hosted": "APIConnectionError"})
+    with patch.dict(sys.modules, {"openai": module}), patch.dict("os.environ", THREE_ROUTES):
+        call_proposer_llm(MESSAGES, "self-hosted/model", base_url="http://primary")
+    assert [(url, request["timeout"]) for url, request in sent] == [
+        ("http://primary", 100), ("http://hosted", 100), ("http://official", 150)]

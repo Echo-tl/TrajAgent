@@ -75,6 +75,22 @@ def test_citation_must_touch_related_fields_and_edit_count_is_capped():
     assert patch.diagnostic.module == "da_selection"
 
 
+
+def test_proposer_states_metric_direction_for_lower_is_better_metrics():
+    suite, report, parent, criteria = setup()
+    suite = suite.model_copy(update={"mode": "po", "metric_name": "MAE", "higher_is_better": False})
+    seen = []
+
+    def llm(messages, attempt):
+        seen.append(messages)
+        return reply({"experience_top_k": 1})
+
+    propose_with_llm(report, suite, parent, criteria, llm_callable=llm)
+    system, user = seen[0][0]["content"], json.loads(seen[0][1]["content"])
+    assert "a validation below the baseline is an improvement" in system
+    assert "positive means better" in system
+    assert user["objective"].startswith("PO only. Minimize MAE (lower is better; positive gains mean lower MAE).")
+
 def da_row(run, partition, operator, outcome):
     return {"run_id": run, "case_id": partition, "scope": SCOPE, "stage": "optimize_da",
             "step_id": "optimize_da:1", "snapshot_id": "s", "exp_id": "exp-002", "parent_exp_id": "exp-001",

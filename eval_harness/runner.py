@@ -9,7 +9,7 @@ from time import monotonic
 from unittest.mock import patch
 from uuid import uuid4
 
-from harness.llm_provider import OfflineProvider, OpenAICompatibleProvider, load_dotenv_file
+from harness.llm_provider import OfflineProvider, OpenAICompatibleProvider, fallback_routes, load_dotenv_file
 from harness.orchestrator import BACKENDS, HarnessOrchestrator
 from harness.policy_registry import published_policy
 from harness.profile import load_profile
@@ -108,6 +108,10 @@ def evaluate_suite(args, policy=None):
     model = llm_model if args.backend == "real" else "offline"
     identity = {"model": model, "endpoint_sha256": digest_json(endpoint.rstrip("/"))
                 if args.backend == "real" else None}
+    for index, fallback in enumerate(fallback_routes() if args.backend == "real" else [], start=1):
+        name = "fallback" if index == 1 else f"fallback{index}"
+        identity.update({f"{name}_model": fallback["model"],
+                         f"{name}_endpoint_sha256": digest_json((fallback["base_url"] or "").rstrip("/"))})
     distilled = getattr(args, "distilled_experiences", None)
     if distilled is not None and not args.experience_retrieval:
         raise ValueError("Gated distilled experiences require experience retrieval to be enabled.")

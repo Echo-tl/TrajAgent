@@ -216,9 +216,11 @@ def test_po_evidence_lists_each_trial_with_parameters_and_validation():
     assert len(evidence) == 1 and evidence[0]["po"] == pytest.approx([.002, .0004])
     assert evidence[0]["trials"] == [
         {"case_id": "diagnosis-0-10", "seed": 10, "stage": "optimize_po", "turn": 1,
-         "changes": {"hidden_size": [128, 256]}, "baseline_validation": .0157, "validation": .0137},
+         "changes": {"hidden_size": [128, 256]}, "baseline_validation": .0157, "validation": .0137,
+         "outcome": "improved"},
         {"case_id": "diagnosis-0-10", "seed": 10, "stage": "optimize_po", "turn": 2,
-         "changes": {"hidden_size": [128, 512]}, "baseline_validation": .0157, "validation": .0153},
+         "changes": {"hidden_size": [128, 512]}, "baseline_validation": .0157, "validation": .0153,
+         "outcome": "improved"},
     ]
     assert training_evidence([dict(row, da_enabled=True)], scope, policy, "joint")
 

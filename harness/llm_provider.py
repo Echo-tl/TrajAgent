@@ -44,6 +44,73 @@ def resolve_api_key(environ=None):
             or env.get("OPENAI_API_KEY"))
 
 
+# Errors that mean the endpoint did not answer: timeouts, refused or broken connections, and 5xx replies.
+# Matched by class name so the check also holds for the openai stand-ins used in tests.
+FALLBACK_ERRORS = ("APIConnectionError", "InternalServerError")
+# Seconds each endpoint gets, in route order. The last configured endpoint always gets the final, longest wait.
+# Inner decisions are short; outer proposals think for thousands of tokens.
+INNER_WAITS = (30, 30, 100)
+OUTER_WAITS = (100, 100, 150)
+# Fallback endpoints in the order they are tried, by environment variable prefix.
+FALLBACK_PREFIXES = ("TRAJAGENT_LLM_FALLBACK", "TRAJAGENT_LLM_FALLBACK2")
+
+
+def fallback_routes(environ=None):
+    """The optional later endpoints, from <prefix>_MODEL, <prefix>_BASE_URL and <prefix>_API_KEY.
+
+    An unset base URL or key falls back to the primary endpoint's."""
+    env = os.environ if environ is None else environ
+    routes = []
+    for prefix in FALLBACK_PREFIXES:
+        model = env.get(f"{prefix}_MODEL")
+        if model:
+            routes.append({"model": model,
+                           "base_url": env.get(f"{prefix}_BASE_URL") or env.get("TRAJAGENT_LLM_BASE_URL"),
+                           "api_key": env.get(f"{prefix}_API_KEY") or resolve_api_key(env)})
+    return routes
+
+
+def create_with_fallback(request, base_url, budget=None, clients=None, waits=INNER_WAITS):
+    """Send a chat request to the primary endpoint, then to each fallback in turn while none has answered.
+
+    Endpoint i waits waits[i] seconds and the last endpoint waits[-1], all within the caller's remaining
+    budget in seconds. Returns (reply, latency_seconds, route): route is None
+    for the primary, else the answering model and the primary error class name. Other errors, such as invalid
+    requests, are raised without a fallback."""
+    from openai import OpenAI
+
+    load_dotenv_file()
+    clients = {} if clients is None else clients
+    routes = [(request["model"], base_url, resolve_api_key())]
+    for fallback in fallback_routes():
+        if all((fallback["model"], fallback["base_url"]) != (model, url) for model, url, _ in routes):
+            routes.append((fallback["model"], fallback["base_url"], fallback["api_key"]))
+    deadline = None if budget is None else time.monotonic() + budget
+    primary_error = None
+    for index, (model, url, api_key) in enumerate(routes):
+        if (url, api_key) not in clients:
+            # Self-hosted servers (llama.cpp, vLLM) accept any key, but the client requires one.
+            # The AutoDL HTTP client can decode gzip without a Brotli extension.
+            clients[(url, api_key)] = OpenAI(api_key=api_key or ("not-required" if url else None), base_url=url,
+                                             max_retries=0, default_headers={"Accept-Encoding": "gzip"})
+        timeout = waits[-1] if index == len(routes) - 1 else waits[min(index, len(waits) - 1)]
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+        try:
+            started = time.monotonic()
+            reply = clients[(url, api_key)].chat.completions.create(**{**request, "model": model}, timeout=timeout)
+            latency = round(time.monotonic() - started, 3)
+        except Exception as error:
+            retry = any(kind.__name__ in FALLBACK_ERRORS for kind in type(error).__mro__)
+            out_of_time = deadline is not None and deadline - time.monotonic() <= 0
+            if not retry or index == len(routes) - 1 or out_of_time:
+                raise
+            primary_error = primary_error or type(error).__name__
+            continue
+        route = {"fallback_model": model, "primary_error": primary_error} if index else None
+        return reply, latency, route
+
+
 @dataclass(frozen=True)
 class ToolCall:
     name: str
@@ -54,6 +121,8 @@ class ToolCall:
     response_model: Optional[str] = None
     system_fingerprint: Optional[str] = None
     finish_reason: Optional[str] = None
+    # Set when the primary endpoint did not answer and the fallback model produced this call.
+    fallback_model: Optional[str] = None
     # Full request and raw reply of a real model call, for the llm_calls.jsonl audit log.
     exchange: Optional[Dict[str, Any]] = field(default=None, compare=False, repr=False)
 
@@ -171,13 +240,12 @@ class OpenAICompatibleProvider:
         self.base_url = base_url or os.environ.get("TRAJAGENT_LLM_BASE_URL")
         self.extra_body = dict(extra_body or {})
         self.max_tokens = self.extra_body.pop("max_tokens", 800)
-        self.client = None
+        self.clients = {}
 
     def complete(self, messages, tools, turn, timeout):
-        from openai import OpenAI, OpenAIError
+        from openai import OpenAIError
 
-        request = {"model": self.model, "messages": messages, "temperature": 0, "max_tokens": self.max_tokens,
-                   "timeout": timeout}
+        request = {"model": self.model, "messages": messages, "temperature": 0, "max_tokens": self.max_tokens}
         if self.extra_body:
             request["extra_body"] = self.extra_body
         if self.tool_mode != "native":
@@ -188,28 +256,19 @@ class OpenAICompatibleProvider:
             request["tools"] = [{"type": "function", "function": tool} for tool in tools]
             request["tool_choice"] = "auto"
         try:
-            if self.client is None:
-                load_dotenv_file()
-                key = resolve_api_key()
-                # Self-hosted servers (llama.cpp, vLLM) accept any key, but the client requires one.
-                if not key and self.base_url:
-                    key = "not-required"
-                # The AutoDL HTTP client can decode gzip without a Brotli extension.
-                self.client = OpenAI(api_key=key, base_url=self.base_url, max_retries=0,
-                                     default_headers={"Accept-Encoding": "gzip"})
-            started = time.monotonic()
-            reply = self.client.chat.completions.create(**request)
-            latency = round(time.monotonic() - started, 3)
+            reply, latency, route = create_with_fallback(request, self.base_url, timeout, self.clients)
         except OpenAIError as error:
             # API exceptions can contain service URLs, headers or request bodies.
             raise RuntimeError(f"Model provider failed ({type(error).__name__}).") from None
         usage = reply.usage
         identity = {"response_model": getattr(reply, "model", None),
                     "system_fingerprint": getattr(reply, "system_fingerprint", None),
-                    "finish_reason": getattr(reply.choices[0], "finish_reason", None) if reply.choices else None}
+                    "finish_reason": getattr(reply.choices[0], "finish_reason", None) if reply.choices else None,
+                    "fallback_model": route["fallback_model"] if route else None}
         tokens = ((usage.prompt_tokens or 0) if usage else 0, (usage.completion_tokens or 0) if usage else 0)
-        sent = {key: value for key, value in request.items() if key != "timeout"}
-        identity["exchange"] = {"request": sent, "response": reply_record(reply), "latency_seconds": latency}
+        sent = {**request, "model": route["fallback_model"]} if route else request
+        identity["exchange"] = {"request": sent, "response": reply_record(reply), "latency_seconds": latency,
+                                **({"fallback_from": self.model, "primary_error": route["primary_error"]} if route else {})}
         message = reply.choices[0].message if reply.choices else None
         calls = (message.tool_calls or []) if message else []
         if calls:

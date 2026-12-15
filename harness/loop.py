@@ -92,7 +92,8 @@ class UnifiedAgentLoop:
                     "type": "array", "items": {"type": "string", "enum": [e.experience_id for e in injected]},
                     "description": "IDs of injected experiences actually relied on for this decision. Omit when unused.",
                 }
-        call = self.provider.complete(messages, tools, turn, min(90, remaining))
+        # The provider splits the remaining budget across its endpoints (INNER_WAITS).
+        call = self.provider.complete(messages, tools, turn, remaining)
         arguments = dict(call.arguments) if call.arguments is not None else None
         raw_citations = arguments.pop("experience_ids", None) if arguments is not None and injected else None
         reported = cited_ids(raw_citations, injected)
@@ -100,7 +101,7 @@ class UnifiedAgentLoop:
                          arguments=arguments, source=call.source,
                          agent_report={"cited_experience_ids": reported, "raw_citations": raw_citations},
                          response_model=call.response_model, system_fingerprint=call.system_fingerprint,
-                         finish_reason=call.finish_reason,
+                         finish_reason=call.finish_reason, fallback_model=call.fallback_model,
                          input_tokens=call.input_tokens, output_tokens=call.output_tokens)
         if call.exchange is not None:
             self.state.log_llm_call(kind="inner_decision", turn=turn, decision_snapshot_id=before.snapshot_id,
