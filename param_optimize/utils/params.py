@@ -70,6 +70,10 @@ Type: float
 1.hidden_size: A larger embedding size can better capture the complex relationships between position IDs, but if too large, it may lead to overfitting.
 2.num_attention_heads: For simple human movement patterns, two layers of Transformer encoders and two attention heads are sufficient. Too many layers and heads may reduce the model's generalization ability.
 3.num_hidden_layers: The number of Transformer encoder layers in the model needs to balance the model's complexity and generalization ability.
+4.learning_rate: Adam step size in [1e-5, 1e-3]; too large oscillates, too small underfits within the fixed training budget.
+5.batch_size: One of 64, 128, 256; smaller batches give more updates per epoch but noisier gradients.
+6.dropout: Dropout of BERT hidden and attention layers in [0, 0.3]; raise it if sparse trajectories overfit.
+7.weight_decay: Adam L2 weight decay in [0, 1e-3].
 """,
 "CACSR":"""
 1.loc_emb_size: Refers to the dimensionality of the embedding of location features, influencing the model's ability to represent the input information.The default value is 256.
@@ -121,6 +125,9 @@ Type: float
 1.batch_size: Refers to the number of samples used in each training iteration, affecting the model's convergence speed and generalization performance.You can choose between [32,64,128,256].
 2.d_inner: This is the size of the inner feed-forward layers in the Transformer model. Larger values provide more expressiveness but can lead to overfitting if the dataset is small.You can choose between [32,64,128,256].
 3.n_layers: The number of transformer layers (or encoder/decoder blocks).Increasing layers enhances feature extraction and long-range dependency capture but also increases computational cost and risk of overfitting.You can choose between [2,3,4,5].
+4.learning_rate: AdamW step size in [1e-4, 5e-3]; diffusion training is step-size sensitive, too large may diverge, too small underfits within the fixed budget.
+5.dropout: Transformer encoder dropout in [0, 0.3]; raise it when there are few events.
+6.weight_decay: AdamW decoupled weight decay in [0, 0.1].
 """,
 "MulTTTE":"""
 1. input_dim:Input embedding dimensions.It allows the model to handle more complex features, but it also increases the computational burden. You can choose between [90,100,110,120,130].

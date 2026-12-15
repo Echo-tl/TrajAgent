@@ -10,6 +10,7 @@ class TrajBERT(nn.Module):
         hidden_size = config['hidden_size']
         num_attention_heads = config['num_attention_heads']
         num_hidden_layers = config['num_hidden_layers']
+        dropout = config.get('dropout', 0.1)
 
         # 配置 BERT 模型
         config = BertConfig(
@@ -19,8 +20,8 @@ class TrajBERT(nn.Module):
             intermediate_size=hidden_size * 4,
             max_position_embeddings=max_len,
             type_vocab_size=3,  # segment_labels 的值为0, 1, 2
-            hidden_dropout_prob=0.1,
-            attention_probs_dropout_prob=0.1,
+            hidden_dropout_prob=dropout,
+            attention_probs_dropout_prob=dropout,
         )
 
         # 初始化 BERT 模型

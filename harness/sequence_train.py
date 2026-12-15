@@ -43,12 +43,12 @@ def recovery(files, cfg, limit, device, validation_ids=None):
     center = observed.mean(0)
     scale = observed.std(0, unbiased=False).clamp_min(1e-6)
     model = TrajBERT(cfg).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-4, weight_decay=1e-5)
+    optimizer = torch.optim.Adam(model.parameters(), lr=cfg["learning_rate"], weight_decay=cfg["weight_decay"])
 
     def run(data, training):
         errors = []
         model.train(training)
-        for x, visible, missing, target in DataLoader(data, batch_size=256, shuffle=training):
+        for x, visible, missing, target in DataLoader(data, batch_size=cfg["batch_size"], shuffle=training):
             inputs = ((x.transpose(1, 2) - center) / scale).masked_fill(~visible.unsqueeze(-1), 0)
             mask = visible.long().to(device)
             output = model(inputs.transpose(1, 2).to(device), torch.zeros_like(mask), mask)
@@ -93,12 +93,13 @@ def generation(files, cfg, limit, device, validation_ids=None):
     low = values.amin(0)
     span = (values.amax(0) - low).clamp_min(1e-7)
     encoder = Transformer_ST(d_model=64, d_rnn=256, d_inner=cfg["d_inner"], n_layers=cfg["n_layers"],
-                             n_head=4, d_k=16, d_v=16, dropout=0.1, device=device, loc_dim=2, CosSin=True)
+                             n_head=4, d_k=16, d_v=16, dropout=cfg["dropout"], device=device, loc_dim=2, CosSin=True)
     network = ST_Diffusion(n_steps=100, dim=3, condition=True, cond_dim=64)
     diffusion = GaussianDiffusion_ST(network, loss_type="l2", seq_length=3, timesteps=100,
                                      sampling_timesteps=100, objective="pred_noise", beta_schedule="cosine")
     model = Model_all(encoder, diffusion).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, betas=(.9, .99))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg["learning_rate"], betas=(.9, .99),
+                                  weight_decay=cfg["weight_decay"])
 
     def run(data, training):
         model.train(training)

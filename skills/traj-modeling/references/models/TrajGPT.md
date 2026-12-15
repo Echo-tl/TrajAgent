@@ -10,7 +10,7 @@
 - **Baseline 角色**：GPS 可控轨迹生成的**首选**模型（SIGSPATIAL 2024，OpenAlex 引用 44）。POI 方向对应 [VOLUNTEER](VOLUNTEER.md)。
 - **论文模式与接入候选**：TrajAgent 论文未报告该模型，Harness 支持 `baseline` / `po` 的下一访问预测。
 - **评测指标**：区域预测 `Acc@5`（越高越好）。代码另输出 Top-1/10/20、到达时间与停留时长的 P(within t) 和 NLL。
-- **当前接入状态**：Harness 支持 GeoLife、Porto 和 Chengdu 的已预处理停留点序列。官方仓库：[ktxlh/TrajGPT](https://github.com/ktxlh/TrajGPT)，论文 [arXiv:2411.04381](https://arxiv.org/abs/2411.04381)。
+- **当前接入状态**：默认与主数据集为 **GeoLife**（`cli.py` 不指定数据集时取目录中第一项）。Porto 已有数据，作对照集。Chengdu 在目录中登记，但尚无预处理脚本和数据，暂不可运行。官方仓库：[ktxlh/TrajGPT](https://github.com/ktxlh/TrajGPT)，论文 [arXiv:2411.04381](https://arxiv.org/abs/2411.04381)。
 
 ---
 
@@ -28,11 +28,29 @@ TrajGPT 把不定长访问轨迹重排成自回归的“序列填空”格式。
 
 ---
 
-## 三、在 TrajAgent 中运行
+## 三、数据准备与划分
+
+| 数据集 | 角色 | 预处理脚本 | 划分方式 | train / val / test 序列数 |
+|---|---|---|---|---|
+| GeoLife（`geolife/Beijing`） | 默认、主数据集 | `data_format/prepare_geolife_trajgpt.py` | 每个用户按时间顺序约 8:1:1，96 个用户在三个文件中都出现 | 96 / 1,668 / 1,709 |
+| Porto（`porto/Porto`） | 对照集 | `data_format/prepare_porto_trajgpt.py` | 按日期约 8:1:1，序列 ID 为 `{日期}-{出租车}` | 16,167 / 2,340 / 2,437 |
+| Chengdu（`chengdu/Chengdu`） | 待接入 | 无 | 无 | 无 |
+
+**GeoLife 的构造**：停留点为 200 米内至少停留 1200 秒、相邻点间隔不超过 86400 秒；区域为 1000 米网格，保留访问次数不少于 20 的区域。训练集每个用户拼成一条序列 `{user}-train`（共 13,329 个停留点）。val 与 test 中每条序列对应一个预测目标，上下文取其前最多 128 个停留点，序列 ID 为 `{user}-val-{idx}`、`{user}-test-{idx}`。该划分是用户内的时间划分，不评估对新用户的泛化。验证与测试中训练未见的目标区域约占 3.7% 与 4.9%，计为未命中。
+
+**Porto 的特点**：约 71.5% 的序列只有一个上下文停留点，baseline 几乎退化成全局热门 Top-5，提升空间小，因此不作主数据集。
+
+**GeoLife 的参照基线**（`Acc@5`）：全局热门 Top-5 为 val 30.3% / test 28.6%，每用户热门 Top-5 为 val 63.8% / test 60.4%。当前 baseline 为 val 约 59%、test 约 55%，用于判断模型是否真正学到了个体规律。
+
+**训练步数下限**：GeoLife 训练窗口很少（stride 16 时共 509 个，每 epoch 8 步），按 5 个 epoch 训练会严重欠拟合且种子噪声大。Harness 因此保证至少 120 个优化步，不足时自动增加 epoch（GeoLife 实际 15 个）。Porto 每 epoch 约 253 步，不受影响。
+
+---
+
+## 四、在 TrajAgent 中运行
 
 使用官方源码提交 `276fdee9acf37db81fa5330421dd81b8dc2fc282`。默认查找与 TrajAgent 同级的 `TrajGPT-upstream`，也可设置环境变量 `TRAJGPT_SOURCE` 指向官方 checkout。训练需要支持 `torch.optim.Adafactor` 的 PyTorch。
 
-准备 `train.csv`、`val.csv` 和 `test.csv`，放在 `dataset/input_format/geolife/TrajGPT`（Porto/Chengdu 分别使用 `porto/TrajGPT`、`chengdu/TrajGPT`）。三个文件使用相同表头。
+准备 `train.csv`、`val.csv` 和 `test.csv`，放在 `dataset/input_format/geolife/TrajGPT`（Porto 使用 `porto/TrajGPT`）。三个文件使用相同表头。
 
 ```csv
 sequence_id,region_id,x,y,arrival_time,departure_time
@@ -48,7 +66,7 @@ python cli.py run --model TrajGPT --dataset geolife --mode baseline --epochs 5 -
 
 使用 `--mode po` 执行参数优化。使用 `cli.py evolve` 并在查询中明确指定 TrajGPT、数据集和 PO，可用四个验证分区运行两集协议。演进阶段使用 `train.csv` 和 `val.csv`，最终评估使用 `test.csv`。当前适配覆盖下一访问预测，填空任务沿用上游入口。
 
-## 四、官方训练预算
+## 五、官方训练预算
 
 | 项目 | 值 | 出处 |
 |---|---|---|
@@ -61,7 +79,7 @@ python cli.py run --model TrajGPT --dataset geolife --mode baseline --epochs 5 -
 
 ---
 
-## 五、可调超参数与含义说明
+## 六、可调超参数与含义说明
 
 模型结构参数以官方 `TrajGPT.__init__` 的默认值为起点，Harness 将 PO 配置传入构造函数。
 
@@ -80,7 +98,7 @@ python cli.py run --model TrajGPT --dataset geolife --mode baseline --epochs 5 -
 
 ---
 
-## 六、约束条件
+## 七、约束条件
 
 1. 区域划分与最大停留、出行时间归一化常数只能由训练集得到。
 2. README 与论文的早停、批大小不一致，复现时以实际使用的值为准并记录。

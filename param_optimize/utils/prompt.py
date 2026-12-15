@@ -55,6 +55,10 @@ PARAM_MEANING = {
 hidden_size: A larger embedding size can better capture the complex relationships between position IDs, but if too large, it may lead to overfitting.
 num_attention_heads: For simple human movement patterns, two layers of Transformer encoders and two attention heads are sufficient. Too many layers and heads may reduce the model's generalization ability.
 num_hidden_layers: The number of Transformer encoder layers in the model needs to balance the model's complexity and generalization ability.
+learning_rate: Adam step size in [1e-5, 1e-3]; too large oscillates, too small underfits within the fixed training budget.
+batch_size: One of 64, 128, 256; smaller batches give more updates per epoch but noisier gradients.
+dropout: Dropout of BERT hidden and attention layers in [0, 0.3]; raise it if sparse trajectories overfit.
+weight_decay: Adam L2 weight decay in [0, 1e-3].
 """
 }
 # 1.Start with a small batch size (32-64) and a small learning rate (0.001-0.01): This will help prevent overshooting and overfitting.

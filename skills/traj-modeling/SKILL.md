@@ -33,7 +33,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 | **3. 轨迹分类** `Trajectory_Classification` | 轨迹用户关联 `Trajectory_User_Linkage`     | `checkin`    | `foursquare`、`brightkite`                        | 首选 [S2TUL](references/models/S2TUL.md)       | `baseline` / `da` / `po` / `joint`  | `Acc@5`（↑） | `[参考待接入]` |
 |                                         | 轨迹用户关联 `Trajectory_User_Linkage`     | `checkin`    | `foursquare`、`brightkite`                        | 备选 [MainTUL](references/models/MainTUL.md)   | `baseline` / `po`（内置长期增强）           | `Acc@5`（↑）           | `[参考待接入]` |
 | **4. 轨迹生成** `Trajectory_Generation`     | 活动轨迹生成 `Trajectory_Generation`       | `checkin`    | `foursquare`                                     | [VOLUNTEER](references/models/VOLUNTEER.md)  | `baseline` / `po`                   | `JSD`（↓）             | `[参考待接入]` |
-|                                         | 可控轨迹生成 `Trajectory_Generation`       | `gps`        | `geolife`、`porto`、`chengdu`                    | [TrajGPT](references/models/TrajGPT.md)      | `baseline` / `po`                   | `Acc@5`（↑，区域预测）      | `[已可执行]` |
+|                                         | 可控轨迹生成 `Trajectory_Generation`       | `gps`        | `geolife`、`porto`（`chengdu` 待接入）           | [TrajGPT](references/models/TrajGPT.md)      | `baseline` / `po`                   | `Acc@5`（↑，区域预测）      | `[已可执行]` |
 | **5. 轨迹表示** `Trajectory_Representation` | 签到轨迹表征 `Trajectory_Representation`   | `checkin`    | `foursquare`、`gowalla`                           | [CACSR](references/models/CACSR.md)          | `baseline` / `da` / `po` / `joint`  | `Acc@5`（↑）           | `[参考待接入]` |
 |                                         | GPS 轨迹表征 `Trajectory_Representation` | `gps` + 路段序列 | `porto`、`chengdu`                                | [MMTEC](references/models/MMTEC.md)          | `baseline` / `po`                   | `Acc@1`（↑，目的地预测）     | `[参考待接入]` |
 | **6. 轨迹检索** `Trajectory_Retrieval`      | 轨迹相似度检索 `Trajectory_Retrieval`       | `gps`        | `porto`、`chengdu`                                | 首选 [TrajCL](references/models/TrajCL.md)     | `baseline` / `po`（内置对比增强）           | `Hit@5`（↑）           | `[参考待接入]` |
@@ -85,7 +85,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 | DeepMove · Foursquare NYC · po/joint | 4 组用户，每组 76 人 | 153 名独立用户 | Recall@5 增加 0.01 | 0.03 |
 | MulT-TTE · Porto · po | 验证轨迹的 40% 分成 4 组，其余 60% 留给内层 | 原始 test.npy | MAE 减少 1 秒 | 3 秒 |
 | TrajBERT · Porto/Chengdu · po | 训练归档中固定留出的 10% 轨迹分成 4 组 | 原始测试归档 | 初始平均基线 MAE 的 1% | 初始平均基线 MAE 的 3% |
-| TrajGPT · GeoLife/Porto/Chengdu · po | 按完整停留点序列分组，将验证序列分为 4 组 | 封存 test.csv | Acc@5 增加 0.01 | 0.03 |
+| TrajGPT · GeoLife（默认）/Porto · po | 按完整停留点序列分组，将验证序列分为 4 组 | 封存 test.csv | Acc@5 增加 0.01 | 0.03 |
 | DSTPP · Earthquake · po | 按原顺序将验证事件序列分成 4 组 | 原始测试序列 | 初始平均基线 MAE 的 1% | 初始平均基线 MAE 的 3% |
 
 每轮用两个轮换分区各一个种子预筛 5 个提案，选 1 个与当前策略配对。正式演进使用四分区各两个种子。接受后复用候选轨迹。
@@ -185,6 +185,6 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 
 ### 恢复与生成训练
 
-- TrajBERT 用 `Trajectory_Recovery`，选 `porto/Porto` 或 `chengdu/Chengdu`。TrajGPT 用 `Trajectory_Generation`，选 `geolife/Beijing`、`porto/Porto` 或 `chengdu/Chengdu`。DSTPP 用 `Trajectory_Generation`，选 `earthquake/Unknown`。斜杠前后分别为 dataset 和 city。
+- TrajBERT 用 `Trajectory_Recovery`，选 `porto/Porto` 或 `chengdu/Chengdu`。TrajGPT 用 `Trajectory_Generation`，选 `geolife/Beijing`（默认）或 `porto/Porto`；`chengdu` 尚无数据，只能作为参考候选返回。DSTPP 用 `Trajectory_Generation`，选 `earthquake/Unknown`。斜杠前后分别为 dataset 和 city。
 - 两个模型使用 `cli.py run`，支持 `baseline`、`po`，主指标 `MAE`，`higher_is_better=false`。多轮演化使用 `cli.py evolve` 并明确指定 PO。新模型不使用签到算子或签到画像。
 - 使用 `--data-root` 指定 input_format 目录或其上两级的数据根目录。详见[数据集说明](references/datasets.md)。

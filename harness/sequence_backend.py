@@ -107,7 +107,7 @@ class GenerationBackend(SequenceBackend):
 
 
 class TrajGPTBackend(SequenceBackend):
-    supported_datasets = ("geolife", "porto", "chengdu")
+    supported_datasets = ("geolife", "porto")
     split = "prepared stop sequences in separate train/val/test CSV files"
 
     def files(self, root):

@@ -31,6 +31,11 @@ DSTPP（Diffusion Spatio-Temporal Point Process）是一种基于**去噪扩散�
 | `batch_size` | `int` | `64` | `[32, 64, 128, 256]` | 每次迭代的训练样本数，影响扩散训练梯度方差与收敛速度。 |
 | `d_inner` | `int` | `64` | `[32, 64, 128, 256]` | Transformer 前馈内部层（FFN）维度；更大维度提升时空分布表达力，但小数据集上易过拟合。 |
 | `n_layers` | `int` | `4` | `[2, 3, 4, 5]` | Transformer 编解码块层数；层数增加可捕捉更长程的事件交互依赖，同时增加计算开销与过拟合风险。 |
+| `learning_rate` | `float` | `1e-3` | `[1e-4, 5e-3]` | AdamW 学习率。扩散训练对步长敏感，过大损失易发散（非有限损失会判为训练失败），过小在固定预算内欠拟合。 |
+| `dropout` | `float` | `0.1` | `[0, 0.3]` | Transformer 编码器 Dropout 比例；事件数较少时可适当调高。 |
+| `weight_decay` | `float` | `0.01` | `[0, 0.1]` | AdamW 解耦权重衰减。 |
+
+**固定不开放**：epochs 由 Harness 统一预算控制；`d_model`（64）、注意力头数（4）、`d_k/d_v`（16）、扩散步数（100）和 `d_rnn`（256）相互耦合或直接决定采样成本，因此保持写死。
 
 ---
 

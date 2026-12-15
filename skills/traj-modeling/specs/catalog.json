@@ -291,7 +291,11 @@
       "parameters": {
         "hidden_size": {"type": "int", "ge": 32, "le": 512, "default": 128, "description": "BERT 隐层与位置嵌入维度；过大易在稀疏轨迹上过拟合。"},
         "num_attention_heads": {"type": "int", "ge": 1, "le": 16, "default": 4, "description": "多头自注意力头数（需整除 hidden_size）。"},
-        "num_hidden_layers": {"type": "int", "ge": 1, "le": 8, "default": 2, "description": "Transformer 编码器层数，平衡表达力与泛化性。"}
+        "num_hidden_layers": {"type": "int", "ge": 1, "le": 8, "default": 2, "description": "Transformer 编码器层数，平衡表达力与泛化性。"},
+        "learning_rate": {"type": "float", "ge": 1e-5, "le": 1e-3, "default": 0.0001, "description": "Adam 学习率；过大易震荡，过小在固定预算内欠拟合。"},
+        "batch_size": {"type": "int", "choices": [64, 128, 256], "default": 256, "description": "训练批大小；较小批每轮更新步数更多，但梯度噪声更大。"},
+        "dropout": {"type": "float", "ge": 0, "le": 0.3, "default": 0.1, "description": "BERT 隐层与注意力的 Dropout 比例，抑制稀疏轨迹上的过拟合。"},
+        "weight_decay": {"type": "float", "ge": 0, "le": 0.001, "default": 1e-05, "description": "Adam L2 权重衰减。"}
       },
       "divisibility": [
         {"dividend": "hidden_size", "divisor": "num_attention_heads"}
@@ -443,7 +447,10 @@
       "parameters": {
         "batch_size": {"type": "int", "choices": [32, 64, 128, 256], "default": 64, "description": "每步训练批次大小。"},
         "d_inner": {"type": "int", "choices": [32, 64, 128, 256], "default": 64, "description": "Transformer 前馈内部层维度，控制时空扩散表达能力。"},
-        "n_layers": {"type": "int", "choices": [2, 3, 4, 5], "default": 4, "description": "Transformer 编解码块层数，增加可捕捉长程时空依赖但易过拟合。"}
+        "n_layers": {"type": "int", "choices": [2, 3, 4, 5], "default": 4, "description": "Transformer 编解码块层数，增加可捕捉长程时空依赖但易过拟合。"},
+        "learning_rate": {"type": "float", "ge": 1e-4, "le": 5e-3, "default": 0.001, "description": "AdamW 学习率；扩散训练对步长敏感，过大损失易发散，过小在固定预算内欠拟合。"},
+        "dropout": {"type": "float", "ge": 0, "le": 0.3, "default": 0.1, "description": "Transformer 编码器 Dropout 比例，小数据集上抑制过拟合。"},
+        "weight_decay": {"type": "float", "ge": 0, "le": 0.1, "default": 0.01, "description": "AdamW 解耦权重衰减。"}
       }
     },
     "CACSR": {
@@ -621,7 +628,7 @@
       "task": "Trajectory_Generation",
       "data_type": "gps",
       "card": "references/models/TrajGPT.md",
-      "harness": {"backend": "trajgpt", "backend_task": "Trajectory_Generation", "datasets": ["geolife", "porto", "chengdu"], "modes": ["baseline", "po"], "metric_name": "Acc@5", "higher_is_better": true, "da_operators": [], "default_proposals": [{"num_layers": 2}, {"d_feedforward": 64}]},
+      "harness": {"backend": "trajgpt", "backend_task": "Trajectory_Generation", "datasets": ["geolife", "porto"], "modes": ["baseline", "po"], "metric_name": "Acc@5", "higher_is_better": true, "da_operators": [], "default_proposals": [{"num_layers": 2}, {"d_feedforward": 64}]},
       "reference": {"candidate_datasets": ["geolife", "porto", "chengdu"], "candidate_modes": ["baseline", "po"], "da_family": "none", "paper_routes": []},
       "metric": {"name": "Acc@5", "higher_is_better": true, "legacy_key": null},
       "parameter_source": "https://github.com/ktxlh/TrajGPT/blob/HEAD/modules/model.py",

@@ -174,3 +174,36 @@ def test_trajgpt_step_floor_rejects_empty_budget(epochs, steps):
     from harness.trajgpt_data import effective_epochs
     with pytest.raises(ValueError):
         effective_epochs(epochs, steps)
+
+
+def test_trajbert_training_parameters():
+    from harness.selection import validate_parameters
+    entry = load_catalog()["models"]["TrajBERT"]
+    defaults = {name: spec["default"] for name, spec in entry["parameters"].items()}
+    assert defaults == {"hidden_size": 128, "num_attention_heads": 4, "num_hidden_layers": 2,
+                        "learning_rate": 1e-4, "batch_size": 256, "dropout": 0.1, "weight_decay": 1e-5}
+    validate_parameters(entry, {"learning_rate": 5e-4, "batch_size": 64, "dropout": 0.2, "weight_decay": 0})
+    for bad in ({"learning_rate": 1e-2}, {"batch_size": 32}, {"dropout": 0.5}, {"weight_decay": -1e-5},
+                {"dropout": float("nan")}):
+        with pytest.raises(ValueError):
+            validate_parameters(entry, bad)
+    import json
+    from pathlib import Path
+    shipped = json.loads(Path("UniEnv/etc/model_config/TrajBERT.json").read_text(encoding="utf8"))
+    assert shipped == defaults
+
+
+def test_dstpp_training_parameters():
+    import json
+    from pathlib import Path
+    from harness.selection import validate_parameters
+    entry = load_catalog()["models"]["DSTPP"]
+    defaults = {name: spec["default"] for name, spec in entry["parameters"].items()}
+    assert defaults == {"batch_size": 64, "d_inner": 64, "n_layers": 4,
+                        "learning_rate": 1e-3, "dropout": 0.1, "weight_decay": 0.01}
+    validate_parameters(entry, {"learning_rate": 5e-4, "dropout": 0.2, "weight_decay": 0})
+    for bad in ({"learning_rate": 1e-2}, {"learning_rate": 0}, {"dropout": 0.5}, {"weight_decay": 0.5}):
+        with pytest.raises(ValueError):
+            validate_parameters(entry, bad)
+    shipped = json.loads(Path("UniEnv/etc/model_config/DSTPP.json").read_text(encoding="utf8"))
+    assert shipped == defaults
