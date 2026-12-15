@@ -189,22 +189,15 @@ calls and argument values by stage and turn along with score and budget deltas.
 
 DeepMove uses aggregate statistics of the original training sessions in the inner prompt and the outer policy proposal. The outer proposer needs measured validation results from two distinct partitions under the current policy to propose changing `da_enabled` alone. The default is `true`. A disabled joint run keeps baseline and PO with the original PO turn limit. Check `effective_mode` in the report and `training_profile` in the preprocessing output.
 
-The default `cli.py evolve --gate noise_aware` uses `eval_harness/criteria_joint76_adaptive.json`.
-Before each study, two independent executions of the starting policy on five fresh seeds
-per selection cohort estimate the nearest-rank 90th percentile of absolute paired net
-validation differences. The selector uses this empirical tolerance, a study-local performance
-floor on original seeds, and the same per-case stage limits for both policies. A gain inside
-the band, a zero noise estimate with positive gain, or at least 20% fewer trainings with
-non-declining validation triggers one paired check on two further seeds. The final decision
-pools original and confirmation cases. Training savings require both mean validation and
-mean net gains to remain nonnegative. This is an exploratory rule, not a significance test.
-See `calibration.json`, `initial_decision.json` (when confirmed) and `decision.json`.
-The standalone evolution command retains fixed criteria unless given the adaptive JSON.
-
-Both selector modes log the candidate minus reference mean elapsed time per case in
-`mean_seconds_delta`. The default `max_mean_extra_seconds` is `null` (also used when omitted).
-Set a nonnegative number of seconds to reject candidates above that limit. Zero permits
-no increase. Token budgets and run timeouts are independent of this setting.
+The Selector applies one fixed quality gate. A candidate replaces the parent policy only if all of the following hold:
+the pair is valid (same data, configuration, seed and budget; every required case completes; both arms run the expected
+policy; baseline scores are present), the mean net gain is at least delta, the mean raw gain is at least zero, at least
+half of the cases strictly improve on net gain, no case regresses by more than 3 delta, and the total number of training
+failures does not increase. Net gain is the candidate-minus-parent final validation gain minus the difference between
+their baseline scores. Only delta is model specific: it is the `gate` entry (`min_gain` and `unit`, either `abs` or
+`relative` to the mean initial baseline score) of each model in `skills/traj-modeling/specs/catalog.json`. The
+write-back minimum gain follows the same delta. The elapsed time and token differences are still logged in the
+Selector decision (`mean_seconds_delta`, `mean_token_delta`) but never decide acceptance.
 
 ### TrajRSI experiments
 
@@ -273,11 +266,8 @@ within this protocol.
 
 The CLI saves the diagnostic-backed patch, both suites' linked evaluation
 reports, all three suite definitions, the comparison, the Selector decision,
-and the retained policy. The default gate requires a mean selection validation
-gain of at least 0.01 (one Recall@5 percentage point), at most 0.02 case
-regression, no extra training or tool calls, no increased failures, and mean
-cost increases within 1,500 tokens and 30 seconds. Use a preregistered
-`--criteria` JSON to change these limits. Mock and real registries are separate.
+and the retained policy. The default gate is the single quality gate described above, with delta read from the
+model's `gate` entry in the catalog (0.01, one Recall@5 percentage point, for DeepMove). Mock and real registries are separate.
 `eval_harness/foursquare_nyc_po_final_test.json` is disjoint and is never run by
 the evolution command. After freezing the decision, the evaluation runner can
 load that suite with `--policy /path/to/retained_policy.json` and a new version

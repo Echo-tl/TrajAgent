@@ -187,14 +187,7 @@ def count_repeated_trials(case):
 
 
 def reliability_totals(rows):
-    policy_checks = {"po_duplicate", "da_duplicate", "po_change_limit", "po_no_change"}
-    training = tools = 0
-    for row in rows:
-        training += row["training_failures"]
-        # Older reports lack the experiment linkage needed to remove overlapping errors.
-        failures = row.get("non_training_tool_failures", row["tool_failures"])
-        tools += sum(count for kind, count in failures.items() if kind not in policy_checks)
-    return {"training_failures": training, "unexpected_tool_failures": tools}
+    return {"training_failures": sum(row["training_failures"] for row in rows)}
 
 
 def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):

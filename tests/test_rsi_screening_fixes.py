@@ -188,4 +188,4 @@ def test_training_timeout_is_counted_once_in_reliability():
         (root / "trace.jsonl").write_text("\n".join(json.dumps(event) for event in events))
         row = collect_case(root, case, SimpleNamespace(metric_name="MAE"), 1, error="timeout")
     assert row["tool_failures"] == {"timeout": 2}
-    assert reliability_totals([row]) == {"training_failures": 1, "unexpected_tool_failures": 1}
+    assert reliability_totals([row]) == {"training_failures": 1}

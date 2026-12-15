@@ -86,6 +86,17 @@ def test_catalog_detects_registration_and_metric_drift(catalog, model, section, 
         validate_catalog(catalog)
 
 
+@pytest.mark.parametrize("gate", [
+    None, {"min_gain": 0.01}, {"min_gain": 0, "unit": "abs"}, {"min_gain": float("nan"), "unit": "abs"},
+    {"min_gain": 0.01, "unit": "percent"}, {"min_gain": True, "unit": "abs"},
+    {"min_gain": 0.01, "unit": "abs", "extra": 1},
+])
+def test_catalog_rejects_invalid_gate(catalog, gate):
+    catalog["models"]["TrajGPT"]["gate"] = gate
+    with pytest.raises(ValueError, match="gate must set"):
+        validate_catalog(catalog)
+
+
 @pytest.mark.parametrize(("model", "parameter", "value"), [
     ("DeepMove", "batch_size", 64),
     ("DeepTTE", "kernel_size", 8),

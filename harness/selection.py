@@ -158,6 +158,11 @@ def validate_catalog(catalog):
         legacy_key = None if name == "LIMP" else EVALUATE_METRIC.get(MODEL_TYPE.get(legacy_model))
         if entry["metric"]["legacy_key"] != legacy_key:
             raise ValueError(f"{name}: legacy metric key differs from UniEnv.")
+        gate = entry.get("gate")
+        if (not isinstance(gate, dict) or set(gate) != {"min_gain", "unit"} or gate["unit"] not in ("abs", "relative")
+                or isinstance(gate["min_gain"], bool) or not isinstance(gate["min_gain"], (int, float))
+                or not math.isfinite(gate["min_gain"]) or gate["min_gain"] <= 0):
+            raise ValueError(f"{name}: gate must set a positive finite min_gain and unit abs or relative.")
         if entry["harness"] is not None:
             validate_harness_entry(name, entry, load_profile(entry["task"], entry["harness"]["datasets"][0], name, catalog)[0], defaults)
 
