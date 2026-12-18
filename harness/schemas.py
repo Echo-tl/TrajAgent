@@ -84,6 +84,7 @@ class RunConfig(CheckedModel):
     formatted_input: Path
     runs_dir: Path
     epochs: int = Field(default=1, ge=1)
+    early_stopping_patience: Optional[int] = Field(default=None, ge=1, exclude_if=lambda v: v is None)
     seed: int = Field(default=0, ge=0, le=2**32 - 1)
     gpu_id: Optional[int] = Field(default=None, ge=0)
     timeout_seconds: Optional[int] = Field(default=1800, ge=1)
@@ -92,6 +93,7 @@ class RunConfig(CheckedModel):
     sample_sequences: Optional[int] = Field(default=None, ge=1)
     sample_users: Optional[int] = Field(default=None, ge=1)
     fixed_partition: Optional[FixedPartition] = None
+    sequence_outer_validation: bool = Field(default=False, exclude_if=lambda v: not v)
     threads: int = Field(default=4, ge=1)
     experience_runs: Tuple[Path, ...] = ()
     experience_retrieval: bool = True

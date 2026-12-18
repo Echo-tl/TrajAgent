@@ -62,21 +62,21 @@ PO 可调整 lr、batch_size、patience、beta、mask_rate 和 loss_val。网络
 python cli.py evolve --query "用 MulT-TTE 在 Porto 做行程时间估计，仅用 PO 优化 MAE" --llm-model MODEL --data-root DATA --gpu-id 0 --rounds 2 --pilot
 ```
 
-- 独立 baseline 和正式终测使用全量 train.npy。演化时按路段数量与行程时间的分位数组合分层，固定种子 42 生成嵌套子集，各策略共享样本。对 val.npy 的轨迹 ID 排序后用种子 42 打乱，60% 用于早停、选权重和 PO 参数，其余 40% 分成四个演进分区。诊断与正式配对使用种子 20、21，预筛轮换两个分区，各取一个种子。每轮从五个提案选一个进行配对，接受后复用执行轨迹。
+- 独立 baseline 和正式终测使用全量 train.npy。演化时按路段数量与行程时间的分位数组合分层，固定种子 42 生成嵌套子集，各策略共享样本。对 val.npy 的轨迹 ID 排序后用种子 42 打乱，60% 用于早停、选权重和 PO 参数，其余 40% 分成四个演进分区。诊断与正式配对使用种子 20、21，预筛轮换两个分区，各取一个种子。每轮从三个提案选一个进行配对，接受后复用执行轨迹。
 - MAE 原始增益按父策略减候选计算。平均净增益至少 1 秒，单案例原始退步最多 3 秒。其余条件见 [Selector 固定单参数门控](../../SKILL.md#selector-固定单参数门控)。
-- 预算见 `eval_harness/porto_po_protocol.json`。正式运行去掉 `--pilot`。中等规模使用 `--medium --rounds 3`，每次最多 3 个 PO 决策，其他两档最多 2 个。只有正式档允许终测。
+- 采样及预筛预算见 `eval_harness/porto_po_protocol.json`，可用 `--comparison-max-epochs` 和 `--comparison-patience` 覆盖。正式运行去掉 `--pilot`，两档每次均最多 2 个 PO 决策。只有正式档允许终测。
 
-| 阶段 | pilot 样本 × Epoch 上限 | medium 样本 × Epoch 上限 | 正式样本 × Epoch 上限 |
-|---|---|---|---|
-| 诊断与配对 | 1024 × 2 | 10000 × 10 | 20000 × 20 |
-| 候选预筛 | 512 × 1 | 5000 × 5 | 10000 × 5 |
-| 终测 | 禁止 | 禁止 | 全量 × 50 |
+| 阶段 | pilot 样本 × Epoch 上限 | 正式样本 × Epoch 上限 |
+|---|---|---|
+| 诊断与配对 | 1024 × 2 | 20000 × 20 |
+| 候选预筛 | 512 × 1 | 10000 × 5 |
+| 终测 | 禁止 | 全量 × 50 |
 
 诊断关注末轮仍有改善、连续停滞、参数敏感性、跨组不稳定和正向调参方向。单分区经验只在本次研究内供外层提案器作为假设使用。拒绝记录保留策略差异，长期记忆仍须满足独立分区和质量要求。study_memory_round_N.json 记录每轮输入，study_memory_after_N.json 记录轮末快照。建议先核对成本。检查 study.json 的 experience_writeback 和后续 report.json 中 experience_steps 的 injected、links。
 - 演化不读 test.npy。确认正式策略冻结后，以下命令让初始和冻结策略使用相同初始记忆分别重新执行 PO，按内层验证选定权重后才评测 test.npy。仅允许创建一次 final 目录，结果在 final/comparison.json，按三个种子汇报 MAE、RMSE、MAPE 的均值和样本标准差，以及配对 MAE 增益，正增益表示改善。该对照不衡量新增记忆的独立贡献。
 
 ```bash
-python -m traj_rsi.porto_final --workflow PATH/TO/workflow.json --data-root DATA
+python -m traj_rsi.final --workflow PATH/TO/workflow.json --data-root DATA
 ```
 
 每个实验的 `artifacts/experiments/<实验编号>/split_info.json` 保存实际轮数、最佳轮次、早停状态及逐轮验证指标和耗时。`validation.json` 和 `test.json` 记录 MAE、RMSE 和 MAPE，MAPE 为比例。使用 `--save-weights` 保存最佳轮次权重。

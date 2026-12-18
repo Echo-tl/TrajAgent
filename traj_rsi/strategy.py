@@ -127,6 +127,11 @@ def check_suite_roles(diagnosis, selection, final, monitoring=None):
     if (not shared and selection.purpose != "policy_selection"
             or selection.mode not in ("po", "joint") or final.purpose != "final_test"):
         raise ValueError("Supply a PO or joint policy-selection suite and a separate final-test suite.")
+    if (diagnosis.budget.early_stopping_patience is not None or
+            selection.budget.early_stopping_patience is not None):
+        if (diagnosis.budget.epochs, diagnosis.budget.early_stopping_patience) != (
+                selection.budget.epochs, selection.budget.early_stopping_patience):
+            raise ValueError("Diagnosis and selection must share the adaptive training rule.")
     suites = (diagnosis, selection, final) if monitoring is None else (diagnosis, selection, final, monitoring)
     if monitoring is not None and monitoring.purpose != "post_release":
         raise ValueError("The monitoring suite must use the post_release purpose.")
@@ -142,8 +147,9 @@ def check_suite_roles(diagnosis, selection, final, monitoring=None):
         for suite in suites[:3]:
             role = "policy_selection" if shared and suite is not final else suite.purpose
             expected = spec["final_budget"] if suite is final else spec[tier][role]
+            adaptive = suite is not final and suite.budget.early_stopping_patience is not None
             if (tier_for(suite) != tier or suite.budget.stage_turns != spec[tier].get("stage_turns", 2)
-                    or suite.budget.epochs != expected["epochs"]
+                    or (not adaptive and suite.budget.epochs != expected["epochs"])
                     or suite.budget.sample_sequences != expected.get("sample_sequences")
                     or {c.seed for c in suite.cases} != set(spec["seeds"][role])):
                 raise ValueError("Unexpected Porto budget or seeds.")

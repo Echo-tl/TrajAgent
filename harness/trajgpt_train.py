@@ -13,7 +13,7 @@ from .sequence_train import save, step
 from .trajgpt_data import effective_epochs, read_visits
 
 
-def train(data, cfg, device, weights):
+def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     default = Path(__file__).resolve().parents[2] / "TrajGPT-upstream"
     upstream = Path(os.environ.get("TRAJGPT_SOURCE", default)).resolve()
     if not (upstream / "modules/model.py").is_file():
@@ -94,8 +94,20 @@ def train(data, cfg, device, weights):
             count += len(batch)
         return {"Acc@5": hits / count}
 
+    if checkpoint is not None:
+        model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
+        if final:
+            test = read_visits(files["test"])
+            if test.keys() & (raw_train.keys() | raw_val.keys()):
+                raise ValueError("TrajGPT test sequence IDs overlap with training or validation.")
+            return evaluate(loader(list(test.values())[:limit], False))
+        return evaluate(val_loader)
+
     best_score = -1
-    epochs = effective_epochs(cfg["epochs"], len(train_loader))
+    patience = cfg.get("early_stopping_patience")
+    minimum_epochs = effective_epochs(1, len(train_loader))
+    epochs = cfg["epochs"] if patience is not None else effective_epochs(cfg["epochs"], len(train_loader))
+    history = []
     for epoch in range(epochs):
         model.train()
         for batch in train_loader:
@@ -122,8 +134,11 @@ def train(data, cfg, device, weights):
             best_score = metrics["Acc@5"]
             best_epoch = epoch
             best_weights = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
-        if epoch - best_epoch >= cfg["patience"]:
-            break
+        history.append(metrics)
+        print(f"Epoch {epoch + 1}/{epochs}: validation {metrics}", flush=True)
+        if patience is None or epoch + 1 >= minimum_epochs:
+            if epoch - best_epoch >= cfg["patience"]:
+                break
     save("validation", {"Acc@5": best_score})
     model.load_state_dict(best_weights)
     if weights:
@@ -134,4 +149,5 @@ def train(data, cfg, device, weights):
             raise ValueError("TrajGPT test sequence IDs overlap with training or validation.")
         save("test", evaluate(loader(list(test.values())[:limit], False)))
     save("split_info", {"train": len(train_visits), "validation": len(validation), "best_epoch": best_epoch + 1,
-                        "epochs_run": epoch + 1, "epochs_budgeted": epochs, "steps_per_epoch": len(train_loader)})
+                        "epochs_run": epoch + 1, "epochs_budgeted": epochs, "steps_per_epoch": len(train_loader),
+                        "history": history, "early_stopped": epoch + 1 < epochs})

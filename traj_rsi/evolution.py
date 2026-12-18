@@ -20,8 +20,11 @@ from .diagnosis import identify_patterns, report_runs
 from .distill import distill
 from .proposer import DEFAULT_MAX_POLICY_EDITS, PROPOSER_MAX_TOKENS, append_sim_entry, policy_diff, propose_with_llm, read_sim_ledger
 from .strategy import Gate, check_suite_roles, count_repeated_trials, propose, select
-from .trajectory_memory import TrajectoryMemory, diagnose_rollouts
+from .trajectory_memory import TrajectoryMemory, behavior_metrics, diagnose_rollouts
 from .writeback import gate, merge, read_gated, write_gated
+
+
+DEFAULT_CANDIDATES_PER_ROUND = 3
 
 
 def commit_decision(registry, patch, decision):
@@ -219,6 +222,7 @@ def pilot_suite(diagnosis, index):
     if diagnosis.model == "MulT-TTE":
         from eval_harness.porto import protocol, tier_for
         updates = protocol()[tier_for(diagnosis)]["screen"]
+    updates = {**updates, "early_stopping_patience": None}
     if len({c.partition.sha256 for c in cases}) == 4:
         groups = {}
         for case in cases:
@@ -317,7 +321,7 @@ def cycle(args):
     distilled = getattr(args, "distilled_experiences", None)
     candidate_count = getattr(args, "candidates_per_round", None)
     if candidate_count is None:
-        candidate_count = 5 if args.backend == "real" and proposer_mode == "llm" else 1
+        candidate_count = DEFAULT_CANDIDATES_PER_ROUND if args.backend == "real" and proposer_mode == "llm" else 1
     if candidate_count > 1 and proposer_mode != "llm":
         raise ValueError("Multiple candidates per round require the LLM proposer.")
     pilot_budget = candidate_count * evidence_cost(pilot_suite(pilot_base, 1)) if candidate_count > 1 else 0
@@ -414,6 +418,7 @@ def cycle(args):
                         report, selection, parent, criteria, history,
                         sim_ledger=sim_ledger, trace_rows=latest_trace_rows, study_memory=memory,
                         trajectory_diagnosis=diagnosis,
+                        inherited_task=getattr(args, "inherited_task", False),
                         proposer_model=proposer_model, proposer_base_url=proposer_base_url,
                         round_candidates=candidates, audit=record["attempts"],
                         max_policy_edits=edit_limit, llm_log=output / "llm_calls.jsonl",
@@ -472,6 +477,8 @@ def cycle(args):
         entry = {**decision, "decision_path": str(root / "decision.json"),
                  "remaining_train_calls": summary["remaining_train_calls"],
                  "distilled_experiences": str(distilled) if distilled is not None else None}
+        if trajectories:
+            entry["behavior_metrics"] = behavior_metrics(trajectories.groups(active_evaluation))
         if collect_evidence:
             try:
                 if shared_evolve:
@@ -516,6 +523,8 @@ def cycle(args):
             entry["study_memory_counts"] = {k: len(v) for k, v in snapshot.items()}
         summary["rounds"].append(entry)
         write_json(output / "study.json", summary)
+        if getattr(args, "checkpoint", None):
+            args.checkpoint(entry, index)
         if not decision["any_case_completed"] or (collect_evidence and rows is None):
             summary["stop_reason"] = "evaluation_failed"
             break
@@ -570,9 +579,9 @@ def parse_args(argv=None):
     parser.add_argument("--writeback-quality", nargs="+", default=["helpful"],
                         choices=("helpful", "neutral", "harmful", "unverified"))
     parser.add_argument("--rounds", type=int, choices=range(1, 21), default=1)
-    parser.add_argument("--candidates-per-round", type=int, choices=(1, 5),
-                        help="Proposal slots per round (default: 5 for real LLM runs, otherwise 1). "
-                        "Five proposals run diagnosis pilots before one receives full paired evaluation.")
+    parser.add_argument("--candidates-per-round", type=int, choices=(1, 3, 5),
+                        help="Proposal slots per round (default: 3 for real LLM runs, otherwise 1). "
+                        "With multiple proposals, each runs a diagnosis pilot before one receives full paired evaluation.")
     parser.add_argument("--max-policy-edits", type=int, choices=range(1, 15), default=DEFAULT_MAX_POLICY_EDITS,
                         help="First-round edit cap. Later rounds allow at most two fields and the last one for 3+ rounds.")
     parser.add_argument("--max-train-calls", type=int)

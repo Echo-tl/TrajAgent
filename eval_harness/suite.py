@@ -21,6 +21,7 @@ class EvaluationCase(CheckedModel):
 class Budget(CheckedModel):
     sample_sequences: Optional[int] = Field(default=None, ge=1, exclude_if=lambda v: v is None)
     epochs: int = Field(ge=1)
+    early_stopping_patience: Optional[int] = Field(default=None, ge=1, exclude_if=lambda v: v is None)
     stage_turns: int = Field(ge=1, le=20)
     timeout_seconds: Optional[int] = Field(ge=1)
     total_seconds: Optional[int] = Field(ge=1)

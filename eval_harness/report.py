@@ -97,17 +97,17 @@ def collect_case(root, case, suite, seconds, error=None):
                 or (mode == "po" and row["da_trials"])):
             row.update(status="incomplete", error="Executed stages do not match the active policy or an expected training failed.")
         sign = 1 if suite.higher_is_better else -1
-        if suite.model == "MulT-TTE" and (root / "outer_metrics.json").exists():
+        if (root / "outer_metrics.json").exists():
             outer = json.loads((root / "outer_metrics.json").read_text())
             selected = outer[summary["best_exp_id"]]
             row.update(data=summary["data"], selected_exp_id=summary["best_exp_id"],
                        inner_validation=summary["best_validation"], effective_mode=mode)
             if suite.purpose == "final_test":
                 row.update(validation=summary["best_validation"], baseline_validation=summary["baseline_validation"],
-                           test=selected["MAE"], test_metrics=selected)
+                           test=selected[suite.metric_name], test_metrics=selected)
             else:
-                row.update(validation=selected["MAE"], validation_metrics=selected,
-                           baseline_validation=outer[baseline["exp_id"]]["MAE"])
+                row.update(validation=selected[suite.metric_name], validation_metrics=selected,
+                           baseline_validation=outer[baseline["exp_id"]][suite.metric_name])
             return row
         if suite.purpose == "diagnosis" and not summary["test"]:
             row.update(data=summary["data"], selected_exp_id=summary["best_exp_id"],

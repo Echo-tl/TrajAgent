@@ -55,7 +55,7 @@ def train_subset(rows, count):
 
 
 def tier_for(suite):
-    for tier in ("pilot", "medium", "formal"):
+    for tier in ("pilot", "formal"):
         if f"-{tier}-" in suite.suite_id:
             return tier
     raise ValueError("Missing Porto training tier.")
@@ -74,7 +74,7 @@ def suites(args, task):
     digest = fingerprint(root)
     result = []
     spec = protocol()
-    tier = "pilot" if args.pilot else "medium" if getattr(args, "medium", False) else "formal"
+    tier = "pilot" if args.pilot else "formal"
     for role in ("policy_selection", "final_test"):
         final = role == "final_test"
         budget = spec["final_budget"] if final else spec[tier][role]

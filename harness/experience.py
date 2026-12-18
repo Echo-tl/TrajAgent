@@ -79,12 +79,44 @@ class DistilledExperience(CheckedModel):
         return self
 
     def prompt_item(self):
+        gains = [item.validation_gain for item in self.supporting_evidence]
+        direction = "mixed"
+        if gains and not self.counterexamples:
+            if min(gains) > 0:
+                direction = "positive"
+            elif max(gains) < 0:
+                direction = "negative"
         return {
             "experience_id": self.experience_id, "source": "distilled", "rule": self.rule,
+            "direction": direction, "mean_support_gain": sum(gains) / len(gains) if gains else None,
+            "epochs": self.conditions.get("epochs"),
             "action": self.action, "validation_status": self.validation_status, "quality": self.quality,
             "supporting_partitions": self.supporting_partitions,
             "counterexample_count": len(self.counterexamples),
         }
+
+
+def distilled_trigger(memory):
+    if memory.problem_type == "stage_entry":
+        return None
+    if memory.last_error_type:
+        return "repeat" if memory.last_error_type in ("po_duplicate", "da_duplicate", "po_no_change") else None
+    valid = [t for t in memory.attempts if t.status == "success" and t.validation_score is not None]
+    recent = [t for t in valid if t.stage == memory.stage]
+    if not recent:
+        return None
+    last = recent[-1]
+    if last.change_from_parent is not None and last.change_from_parent < 0:
+        return "regression"
+    if last.arguments and any(t.arguments == last.arguments and t.parent_exp_id == last.parent_exp_id
+                              for t in recent[:-1]):
+        return "repeat"
+    if len(recent) >= 2:
+        sign = 1 if memory.higher_is_better else -1
+        previous = [sign*t.validation_score for t in valid if t is not recent[-1] and t is not recent[-2]]
+        if previous and max(sign*t.validation_score for t in recent[-2:]) <= max(previous):
+            return "stagnation"
+    return None
 
 
 class ExperienceMemory:
@@ -179,7 +211,8 @@ class ExperienceMemory:
         self.ingest(task, state["run_id"], records, state["config"])
 
     def retrieve(self, memory):
-        if memory.problem_type == "continue":
+        trigger = distilled_trigger(memory)
+        if memory.problem_type == "continue" and not trigger:
             return []
         scope = task_key(memory)
         matches = [entry for entry in self.entries.values()
@@ -199,13 +232,53 @@ class ExperienceMemory:
             seen_problem = any(item.problem_type == memory.problem_type for item in entry.evidence)
             return (relevant, seen_problem, entry.validation_status != "provisional", len(entry.evidence))
 
-        distilled = [entry for entry in self.distilled
+        distilled = [entry for entry in (self.distilled if trigger else ())
                      if (entry.scope.task, entry.scope.dataset, entry.scope.city, entry.scope.model,
                          entry.scope.metric, entry.scope.higher_is_better) == scope
                      and entry.stage == memory.stage
                      and entry.conditions.get("parent_augmentation") == memory.parent_augmentation]
         # Gated rules come first; without a gated catalog the online order is unchanged.
         return (distilled + sorted(matches, key=priority, reverse=True))[:4]
+
+
+def experience_feedback(entry, trial, cited, changes=None):
+    distilled = isinstance(entry, DistilledExperience)
+    if distilled:
+        stage = entry.stage
+        outcomes = {e.outcome for e in entry.supporting_evidence + entry.counterexamples}
+    else:
+        stage = entry.conditions.stage
+        outcomes = {e.outcome for e in entry.evidence}
+    direction = ("positive" if outcomes in ({"improved"}, {"improvement"}) else
+                 "negative" if outcomes in ({"regressed"}, {"regression"}) else "unknown")
+    match = "unknown"
+    gain = None
+    if trial and trial.status == "success" and trial.stage == stage:
+        gain = trial.change_from_parent
+        actual = trial.arguments
+        expected = entry.action if distilled else entry.arguments
+        if distilled and stage == Stage.OPTIMIZE_PO:
+            def edits(items):
+                if not isinstance(items, list) or not all(isinstance(i, dict) and
+                        {"parameter", "before", "after"} <= i.keys() for i in items):
+                    return None
+                return {i["parameter"]: (i["before"], i["after"]) for i in items}
+            expected, actual = edits(expected.get("changes")), edits(changes)
+        if expected and actual:
+            if actual == expected:
+                match = "exact"
+            elif stage == Stage.OPTIMIZE_DA:
+                match = "partial" if expected.get("operator") and expected.get("operator") == actual.get("operator") else "different"
+            else:
+                match = "partial" if any(k in actual and actual[k] == v for k, v in expected.items()) else "different"
+    feedback = "observation_only"
+    if match == "exact" and gain is not None:
+        prefix = {"positive": "adopted", "negative": "repeated"}.get(direction, "matched")
+        feedback = prefix + ("_improved" if gain > 0 else "_regressed" if gain < 0 else "_neutral")
+    elif direction == "negative" and cited and match == "different":
+        feedback = "avoided_cited"
+    return dict(experience_id=entry.experience_id, experience_type=direction, agent_cited=cited,
+                action_matches=match == "exact", match_type=match, validation_gain=gain, feedback=feedback)
 
 
 def cited_ids(value, injected):

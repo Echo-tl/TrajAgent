@@ -74,10 +74,13 @@ def test_evolve_two_rounds(monkeypatch, toggle):
     diagnoses = []
 
     def diagnose(messages, **kwargs):
-        evidence = json.loads(messages[1]["content"])
-        assert len(evidence["groups"]) == 4
+        evidence = messages[1]["content"]
+        assert evidence.count("Partition ") == 4
         diagnoses.append(evidence)
-        return json.dumps({"diagnosis": "Compare actions across partitions"})
+        case = evidence.split("\nCase ", 1)[1].split(":")[0]
+        return json.dumps(dict(problem="search", observation="edits", hypothesis="Compare actions across partitions",
+                               confidence="low", supporting_cases=[case], counterexamples=[],
+                               suggested_strategy="Compare alternative directions"))
 
     monkeypatch.setattr("traj_rsi.trajectory_memory.call_proposer_llm", diagnose)
 
@@ -87,7 +90,8 @@ def test_evolve_two_rounds(monkeypatch, toggle):
                                                       "worst_case_gain", "reasons"}
                    for entry in payload["sim_evolution_ledger"])
         assert "noise_threshold" not in payload["selector_criteria"]
-        assert payload["trajectory_diagnosis"]["hypotheses"] == "Compare actions across partitions"
+        assert payload["trajectory_diagnosis"]["hypotheses"]["hypothesis"] == "Compare actions across partitions"
+        assert "paired" in payload["trajectory_diagnosis"]["summary"]
         feedback.append(len(payload["sim_evolution_ledger"]))
         slot = len(payload.get("other_candidates_in_this_round", []))
         changes = [{"skip_repeated_da": True} if feedback[-1] == 0 else {"skip_repeated_po": True},
@@ -107,10 +111,23 @@ def test_evolve_two_rounds(monkeypatch, toggle):
     monkeypatch.setattr("traj_rsi.evolution.evaluate_suite", evaluate)
     monkeypatch.setattr("traj_rsi.proposer.call_proposer_llm", propose)
     with TemporaryDirectory() as directory:
+        monkeypatch.setattr(workflow, "DEFAULT_MEMORY_ROOT", Path(directory) / "shared")
         assert cli.main(["evolve", "--query", "joint NYC", "--llm-model", "offline", "--pilot",
                          "--data-root", directory, "--output-dir", directory, "--rounds", "2"]) == 0
         manifest = json.loads(next(Path(directory).rglob("workflow.json")).read_text())
         assert manifest["completed"] and not manifest["final_test_run"]
+        from traj_rsi.task_memory import TaskMemory
+        root = Path(directory)
+        protocol = json.loads(next(root.rglob("workflow.json")).with_name("protocol.json").read_text())
+        protocol.update(device=987, source="changed", endpoint_hash="new")
+        shared = TaskMemory(root / "shared", protocol)
+        assert shared.previous["round_index"] == 2
+        restored = root / "restored"
+        shared.restore(restored)
+        assert workflow.active_policy(restored).policy_version == manifest["active_policy"]
+        assert len((restored / "evolution_memory.jsonl").read_text(encoding="utf8").splitlines()) == 2
+        assert (restored / "gated.json").is_file()
+        assert (restored / "trajectories.sqlite3").is_file()
         study = json.loads(Path(manifest["study"]).read_text())
         assert len(diagnoses) == 2
         with closing(sqlite3.connect(manifest["trajectory_memory"])) as db:
@@ -118,17 +135,18 @@ def test_evolve_two_rounds(monkeypatch, toggle):
                 "initial": 4, "candidate": 8, "reference": 8}
             if toggle:
                 assert db.execute("SELECT count(*) FROM trajectories WHERE round_index=1 AND accepted=0").fetchone()[0] == 4
-                assert all(g["current"][0]["role"] == "reference" for g in diagnoses[1]["groups"])
-        assert feedback == [0] * 5 + [1] * 5
-        assert study["candidates_per_round"] == 5 and len(manifest["candidate_audits"]) == 2
+                assert "(reference, round 1," in diagnoses[1]
+                assert "Shared prefix:" in diagnoses[1]
+        assert feedback == [0] * 3 + [1] * 3
+        assert study["candidates_per_round"] == 3 and len(manifest["candidate_audits"]) == 2
         pilot_calls = 0
         for path, decision in zip(manifest["candidate_audits"], study["rounds"]):
             audit = json.loads(Path(path).read_text(encoding="utf8"))
-            assert audit["valid_candidates"] == 5
+            assert audit["valid_candidates"] == 3
             assert audit["selected_patch_id"] in audit["pareto_front"]
             pilot_calls += audit["pilot_train_calls"]
             assert all(len(r["pilot_gains"]) == 2 for r in audit["candidates"])
-            assert sorted(c["rank"] for c in audit["candidates"]) == [1, 2, 3, 4, 5]
+            assert sorted(c["rank"] for c in audit["candidates"]) == [1, 2, 3]
             assert [c["patch_id"] for c in audit["candidates"] if c["status"] == "selected"] == [decision["patch_id"]]
         assert next(Path(directory).rglob("gated.json")).is_file()
         assert {"frozen_policy", "frozen_memory", "final_suite"} <= manifest["freeze"].keys()
@@ -142,11 +160,11 @@ def test_evolve_two_rounds(monkeypatch, toggle):
             else:
                 assert "reused_evidence_report" not in record
         pilots = [r for r in reports if r["suite_id"].endswith("-screen")]
-        assert len(pilots) == 10
+        assert len(pilots) == 6
         reports = [r for r in reports if r not in pilots]
         assert len(reports) == 5
-        assert requests == ["diagnosis"] * 15
-        assert study["max_train_calls"] == 2 * (24 + 30)
+        assert requests == ["diagnosis"] * 11
+        assert study["max_train_calls"] == 2 * (24 + 18)
         assert study["max_train_calls"] - study["remaining_train_calls"] == (
             sum(r["train_calls"] for r in study["rounds"]) + pilot_calls)
         if toggle:

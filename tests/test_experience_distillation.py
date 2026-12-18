@@ -122,7 +122,35 @@ class ExperienceDistillationTest(unittest.TestCase):
                 parent_exp_id="exp-001", parent_augmentation=None, last_error_type=None,
                 problem_type="no_gain", attempts=[],
             )
+            self.assertFalse(memory.retrieve(wm.model_copy(update={"problem_type": "stage_entry"})))
+            self.assertFalse(memory.retrieve(wm.model_copy(update={"last_error_type": "timeout"})))
+            from types import SimpleNamespace
+            def attempt(stage, score, change):
+                return SimpleNamespace(stage=stage, status="success", validation_score=score,
+                                       change_from_parent=change, arguments={"length": score}, parent_exp_id="base")
+            wm.problem_type = "continue"
+            wm.attempts.extend([attempt(Stage.BASELINE, 1, None), attempt(wm.stage, 4, 3)])
+            self.assertFalse(memory.retrieve(wm))
+            wm.attempts.append(attempt(wm.stage, 3, 2))
+            self.assertFalse(memory.retrieve(wm))
+            wm.attempts.append(attempt(wm.stage, 2, 1))
+            self.assertTrue(memory.retrieve(wm))
+            wm.attempts[-1].change_from_parent = -1
             retrieved = memory.retrieve(wm)
             self.assertEqual(len(retrieved), 1)
             self.assertEqual(retrieved[0].experience_id, accepted[0].experience_id)
             self.assertEqual(retrieved[0].prompt_item()["source"], "distilled")
+            from harness.experience import experience_feedback
+            rule = retrieved[0]
+            trial = SimpleNamespace(stage=rule.stage, arguments=rule.action, status="success", change_from_parent=1)
+            self.assertTrue(experience_feedback(rule, trial, False)["action_matches"])
+            edit = dict(parameter="lr", before=1, after=2)
+            trial.stage = Stage.OPTIMIZE_PO
+            po = rule.model_copy(update=dict(stage=trial.stage, action={"changes": [edit]},
+                                             supporting_evidence=[SimpleNamespace(outcome="regressed")]))
+            self.assertEqual(experience_feedback(po, trial, False, [edit])["feedback"], "repeated_improved")
+            other = dict(parameter="batch", before=4, after=8)
+            self.assertEqual(experience_feedback(po, trial, True, [other])["feedback"], "avoided_cited")
+            self.assertEqual(experience_feedback(po, trial, False, [other])["feedback"], "observation_only")
+            self.assertEqual(experience_feedback(po, trial, True, [other, edit])["match_type"], "partial")
+            self.assertEqual(experience_feedback(po, trial, True)["match_type"], "unknown")

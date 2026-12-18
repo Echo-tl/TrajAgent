@@ -181,6 +181,21 @@ def travel_time(data, cfg, device, weights):
                             early_stopped=len(history) < args.epochs, history=history))
 
 
+def score_saved(data, cfg, device, seed, checkpoint, final):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if data["model"] == "TrajGPT":
+        from .trajgpt_train import train
+        return train(data, cfg, device, False, checkpoint=checkpoint, final=final)
+    model, _, val, test_loader, run, _ = recovery(
+        data["files"], cfg, data["sample_sequences"], device, data.get("validation_ids"))
+    model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
+    with torch.no_grad():
+        torch.manual_seed(seed)
+        return run(test_loader() if final else val, False)
+
+
 def main(manifest, device, seed, weights):
     random.seed(seed)
     np.random.seed(seed)
@@ -197,20 +212,47 @@ def main(manifest, device, seed, weights):
     build = {"TrajBERT": recovery, "DSTPP": generation}[data["model"]]
     model, train, val, test_loader, run, info = build(
         data["files"], cfg, data["sample_sequences"], device, data.get("validation_ids"))
+    patience = cfg.get("early_stopping_patience")
+    history = []
+    training_info = {}
+    best_epoch = 0
+    best_mae = float("inf")
+    best_weights = None
     for epoch in range(cfg["epochs"]):
         run(train, True)
-        print("Completed epoch", epoch + 1)
+        if patience is not None:
+            with torch.no_grad(), torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(seed)
+                metrics = run(val, False)
+            history.append(metrics)
+            print(f"Epoch {epoch + 1}: validation MAE={metrics['MAE']:.8g}")
+            if metrics["MAE"] < best_mae:
+                best_mae, best_epoch = metrics["MAE"], epoch + 1
+                best_weights = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+            if epoch + 1 - best_epoch >= patience:
+                break
+        else:
+            print("Completed epoch", epoch + 1)
     with torch.no_grad():
         torch.manual_seed(seed)
-        save("validation", run(val, False))
+        if patience is not None:
+            if best_weights is None:
+                raise ValueError("No valid MAE during adaptive training.")
+            model.load_state_dict(best_weights)
+            training_info = dict(best_epoch=best_epoch, epochs_run=len(history), history=history,
+                                 epochs_budgeted=cfg["epochs"], early_stopped=len(history) < cfg["epochs"])
+            save("validation", history[best_epoch - 1])
+        else:
+            save("validation", run(val, False))
         if weights:
             torch.save(model.state_dict(), "weights.pt")
         if "test" not in data["files"]:
-            save("split_info", dict(train=len(train), validation=len(val), normalization=info))
+            save("split_info", dict(train=len(train), validation=len(val), normalization=info, **training_info))
             return
         test = test_loader()
         save("test", run(test, False))
-    save("split_info", dict(train=len(train), validation=len(val), test=len(test), normalization=info))
+    save("split_info", dict(train=len(train), validation=len(val), test=len(test),
+                            normalization=info, **training_info))
 
 
 if __name__ == "__main__":

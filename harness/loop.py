@@ -6,10 +6,11 @@ from .skill_manager import stage_knowledge
 from .context import build_context
 from .diagnostic_context import DiagnosticReport
 from .env_runner import ExecutionError
-from .experience import ExperienceMemory, cited_ids
+from .backend import config_diff, read_model_config
+from .experience import ExperienceMemory, cited_ids, distilled_trigger, experience_feedback
 from .llm_provider import ModelProvider
 from .memory import working_memory
-from .schemas import ToolResult
+from .schemas import Stage, ToolResult
 from .state import write_json
 
 
@@ -67,7 +68,8 @@ class UnifiedAgentLoop:
         top_k = self.state.config.policy.experience_top_k if self.state.config.policy else 2
         retrieved = self.experiences.retrieve(before) if (enabled and top_k > 0) else []
         injected = retrieved[:top_k]
-        retrieval = {"trigger": before.problem_type if injected else None,
+        trigger = (distilled_trigger(before) or before.problem_type) if enabled and top_k > 0 else None
+        retrieval = {"trigger": trigger if injected else None,
                      "items": [entry.prompt_item() for entry in injected]}
         # Keep local evidence references stable between equivalent runs.
         for item in retrieval["items"]:
@@ -77,7 +79,7 @@ class UnifiedAgentLoop:
                     trial["run_id"] = "current"
         self.state.trace("working_memory", turn=turn, snapshot=before.model_dump(mode="json"))
         self.state.trace("experience_retrieval", turn=turn, enabled=enabled, snapshot_id=before.snapshot_id,
-                         trigger=before.problem_type if enabled else None,
+                         trigger=trigger,
                          items=[entry.model_dump(mode="json") for entry in retrieved],
                          injected=retrieval["items"])
         hints = self.diagnostics.for_stage(self.state.task, self.state.stage, getattr(self.provider, "model", None)) if (
@@ -120,16 +122,13 @@ class UnifiedAgentLoop:
         trial = next((trial for trial in after.attempts if trial.exp_id == exp_id), None)
         learned = self.experiences.observe(self.state.task, trial, self.state.config.model_dump(mode="json"),
                                            before.problem_type) if trial else None
-        links = []
-        for entry in injected:
-            cited = entry.experience_id in reported
-            matches = learned is not None and learned.experience_id == entry.experience_id
-            links.append({
-                "experience_id": entry.experience_id,
-                "agent_cited": cited,
-                "action_matches": matches,
-                "feedback": "adds_evidence" if matches else "observation_only",
-            })
+        changes = None
+        if injected and trial and trial.stage == Stage.OPTIMIZE_PO and trial.status == "success":
+            records = {r.exp_id: r for r in self.state.records}
+            changes = config_diff(read_model_config(self.state.root, records.get(trial.parent_exp_id)),
+                                  read_model_config(self.state.root, records.get(exp_id)))
+        links = [experience_feedback(entry, trial, entry.experience_id in reported, changes)
+                 for entry in injected]
         self.state.trace("experience_feedback", turn=turn, snapshot_id=before.snapshot_id, exp_id=exp_id,
                          learned_experience_id=learned.experience_id if learned else None,
                          validation=trial.validation_score if trial else None,

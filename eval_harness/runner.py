@@ -47,7 +47,8 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
                        gpu_id=getattr(args, "gpu_id", None),
                        experience_retrieval=args.experience_retrieval,
                        distilled_experiences=getattr(args, "distilled_experiences", None),
-                       save_weights=suite.model == "MulT-TTE" or getattr(args, "save_weights", False),
+                       save_weights=suite.model == "MulT-TTE" or sequence.nested_validation(suite) or getattr(args, "save_weights", False),
+                       sequence_outer_validation=sequence.nested_validation(suite),
                        evaluation_id=evaluation_id, evaluation_purpose=suite.purpose, policy=policy,
                        **suite.budget.model_dump())
     if args.backend == "mock":
@@ -64,6 +65,8 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
         harness.run()
         if suite.model == "MulT-TTE" and args.backend == "real":
             porto.score(harness, suite, case, source)
+        elif sequence.nested_validation(suite) and args.backend == "real":
+            sequence.score(harness, suite, case, source)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"[:1200]
     return collect_case(harness.state.root, case, suite, monotonic() - start, error)
@@ -71,6 +74,10 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
 
 def evaluate_suite(args, policy=None):
     suite = Suite.model_validate_json(args.suite.read_text(encoding="utf-8"))
+    if (args.backend == "real" and suite.purpose == "final_test"
+            and suite.model in ("MulT-TTE", *sequence.NESTED_MODELS)
+            and not getattr(args, "sealed_final", False)):
+        raise ValueError("Use python -m traj_rsi.final with a completed frozen workflow.")
     llm_model = args.llm_model or suite.llm_model
     source = Path("mock")
     adapter = {"travel_time": porto, "generation": sequence, "recovery": sequence, "trajgpt": sequence}.get(

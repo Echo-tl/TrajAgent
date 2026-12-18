@@ -34,13 +34,13 @@ def test_retrieve_rejected_and_isolate_protocols(workspace, monkeypatch):
 
     monkeypatch.setattr(tm, "extract_run", extract)
 
-    def record(index, scores, study="first"):
-        report.update(evaluation_id=f"{study}-{index}", cases=[
+    def record(index, scores, study="first", role="candidate"):
+        report.update(evaluation_id=f"{study}-{index}-{role}", cases=[
             dict(case_id=str(seed), seed=seed, partition_sha256="P", status="done", run_id=str(seed),
                  baseline_validation=5, validation=score, training_failures=int(score is None))
             for seed, score in zip((10, 11), scores)])
         path.write_text(json.dumps(report))
-        return memory.record(path, study, index, "candidate", False)
+        return memory.record(path, study, index, role, False)
 
     first = record(1, [4, 3])
     assert memory.groups(first)[0]["category"] == "Positive"
@@ -57,6 +57,15 @@ def test_retrieve_rejected_and_isolate_protocols(workspace, monkeypatch):
     assert memory.groups(later)[0]["category"] == "Incomplete"
     assert memory.groups(later)[0]["history"][0]["study"] == "first"
     assert tm.TrajectoryMemory(db, suite, report, 3).groups(later)[0]["history"] == []
+    ref = record(4, [3, 3], role="reference")
+    assert all(r["reward"] is None for r in memory.groups(ref)[0]["current"])
+    cand = record(4, [1, 5])
+    for evaluation in (ref, cand):
+        paired = memory.groups(evaluation)[0]
+        assert paired["category"] == "Paired"
+        assert [c["policy_gain"] for c in paired["comparisons"]] == [2, -2]
+        assert [r["reward"] for r in paired["current"]] == ([0, 1] if evaluation == ref else [1, 0])
+    assert paired["current"][0]["relative_gain"] == pytest.approx(0.8)
     report["suite_purpose"] = "final_test"
     with pytest.raises(ValueError):
         record(4, [4, 4])
@@ -66,6 +75,22 @@ def test_retrieve_rejected_and_isolate_protocols(workspace, monkeypatch):
     assert tm.TrajectoryMemory(db, suite, report, 1).groups(current) == []
     with pytest.raises(ValueError):
         record(5, [4, 4])
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_best_gain(sign):
+    rows = [dict(stage="po", turn=i, tool="po", effective_changes={"x": i}, augmentation=None,
+                 outcome="improved", gain=g, validation=5 + sign*g) for i, g in enumerate([2, 1, 3])]
+    steps = tm.compact_steps(rows, 5, sign)
+    assert [s["best_gain"] for s in steps] == [2, -1, 1]
+    assert tm.action_sequence(steps) == tm.action_sequence(rows)
+
+
+def test_pair_labels():
+    ref = dict(score=3, baseline=1, delta=1)
+    assert tm.pair_labels(ref, dict(ref, score=5), True) == ((0, "loss"), (1, "win"))
+    assert tm.pair_labels(ref, dict(ref, score=4), True) == ((None, "neutral"),) * 2
+    assert tm.pair_labels(ref, dict(ref, score=5, baseline=4), True) == ((None, "unreliable"),) * 2
 
 
 def test_diagnosis_fallback(monkeypatch, workspace):

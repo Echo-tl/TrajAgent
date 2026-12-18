@@ -42,6 +42,8 @@ TrajGPT 把不定长访问轨迹重排成自回归的“序列填空”格式。
 
 **GeoLife 的参照基线**（`Acc@5`）：全局热门 Top-5 为 val 30.3% / test 28.6%，每用户热门 Top-5 为 val 63.8% / test 60.4%。当前 baseline 为 val 约 59%、test 约 55%，用于判断模型是否真正学到了个体规律。
 
+GeoLife 常规策略演进的诊断和配对使用 50 轮上限。完成至少 120 个优化步后，验证 Acc@5 连续 6 轮未刷新早停，恢复验证最优权重。Porto 使用 25 轮上限及 8 轮早停耐心值。可用 `cli.py evolve --comparison-max-epochs` 和 `--comparison-patience` 覆盖。
+
 **训练步数下限**：GeoLife 训练窗口很少（stride 16 时共 509 个，每 epoch 8 步），按 5 个 epoch 训练会严重欠拟合且种子噪声大。Harness 因此保证至少 120 个优化步，不足时自动增加 epoch（GeoLife 实际 15 个）。Porto 每 epoch 约 253 步，不受影响。
 
 ---
@@ -64,7 +66,7 @@ train-001,r02,130,360,1700001200,1700001800
 python cli.py run --model TrajGPT --dataset geolife --mode baseline --epochs 5 --data-root DATA
 ```
 
-使用 `--mode po` 执行参数优化。使用 `cli.py evolve` 并在查询中明确指定 TrajGPT、数据集和 PO，可用四个验证分区运行两集协议。演进阶段使用 `train.csv` 和 `val.csv`，最终评估使用 `test.csv`。当前适配覆盖下一访问预测，填空任务沿用上游入口。
+使用 `--mode po` 执行参数优化。使用 `cli.py evolve` 并在查询中明确指定 TrajGPT、数据集和 PO，演进使用 `train.csv` 进行梯度训练，按固定种子 42 将 `val.csv` 的序列分为 60% 内层验证和 40% 外层演化，演化部分均分为四组。内层完成搜索后才计算外层指标。Final Test 套件仅在内层结束后读取 `test.csv` 并评估选中模型。当前适配覆盖下一访问预测，填空任务沿用上游入口。
 
 ## 五、官方训练预算
 
@@ -103,3 +105,5 @@ python cli.py run --model TrajGPT --dataset geolife --mode baseline --epochs 5 -
 1. 区域划分与最大停留、出行时间归一化常数只能由训练集得到。
 2. README 与论文的早停、批大小不一致，复现时以实际使用的值为准并记录。
 3. 区域预测 `Acc@5` 越高越好（`higher_is_better = true`）。
+
+完整常规演进结束并冻结策略后，使用 `python -m traj_rsi.final --workflow PATH/TO/workflow.json --data-root DATA` 进行独立终测。初始策略和冻结策略在相同训练数据、验证数据及三个终测种子下重新执行参数搜索。终测仅加载各 Case 选出的最佳权重，报告测试指标的均值、标准差及配对收益。Pilot 不允许执行该终测。

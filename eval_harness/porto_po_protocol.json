@@ -44,20 +44,5 @@
       "sample_sequences": 10000,
       "epochs": 5
     }
-  },
-  "medium": {
-    "stage_turns": 3,
-    "diagnosis": {
-      "sample_sequences": 10000,
-      "epochs": 10
-    },
-    "policy_selection": {
-      "sample_sequences": 10000,
-      "epochs": 10
-    },
-    "screen": {
-      "sample_sequences": 5000,
-      "epochs": 5
-    }
   }
 }

@@ -169,6 +169,8 @@ dataset/
 /UniEnv/model_lib/GETNext/runs/
 /runs/
 /eval_runs/
+/long_term_memory/
+/runtime/long_term_memory/
 /UniEnv/model_lib/DeepTTE/logs/
 /UniEnv/model_lib/DPLink/output/
 /UniEnv/model_lib/DPLink/codes/output/

@@ -38,6 +38,11 @@ class WorkingMemory(CheckedModel):
     last_error_type: Optional[str]
     problem_type: str
     attempts: List[Trial]
+    last_action: Optional[Dict[str, Any]] = None
+    gain_from_parent: Optional[float] = None
+    gain_from_best: Optional[float] = None
+    consecutive_non_improvements: int = 0
+    repeated_action: Optional[bool] = None
 
 
 def summarize_trials(task, run_id, records):
@@ -80,7 +85,27 @@ def working_memory(task, run_id, records, stage, turn, total_turns, seconds,
                "no_gain" if recent and recent.change_from_parent is not None and recent.change_from_parent <= 0
                else "continue")
     decision_turn = turn if moment == "before" else turn - 1
+    # Compare successful trials to the best available BEFORE each measurement.
+    direction = 1 if task.higher_is_better else -1
+    previous_best = last_gain = None
+    streak = 0
+    for trial in valid:
+        value = direction * trial.validation_score
+        gain = value - previous_best if previous_best is not None else None
+        if trial is recent:
+            last_gain = gain
+        if trial.stage == stage and gain is not None:
+            streak = streak + 1 if gain <= 0 else 0
+        if previous_best is None or value > previous_best:
+            previous_best = value
+    repeated = None
+    if recent:
+        repeated = any(t.stage == stage and t.parent_exp_id == recent.parent_exp_id
+                       and t.arguments == recent.arguments and t.exp_id != recent.exp_id for t in trials)
     return WorkingMemory(
+        last_action=recent.arguments if recent else None,
+        gain_from_parent=recent.change_from_parent if recent and recent.status == "success" else None,
+        gain_from_best=last_gain, consecutive_non_improvements=streak, repeated_action=repeated,
         snapshot_id=f"{run_id}/{stage.value}:{decision_turn}/{moment}",
         run_id=run_id, task=task.task, dataset=task.dataset, city=task.city, model=task.model,
         metric=task.metric_name, higher_is_better=task.higher_is_better, stage=stage, turn=turn,

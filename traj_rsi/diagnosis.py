@@ -66,9 +66,10 @@ def extract_run(root, case_id, version=None, provider_model=None, protocol=None,
         raise ValueError("Monitoring runs are reserved for rollback.")
     if suite_purpose == "final_test":
         raise ValueError("Final-test runs are reserved for reporting after strategy selection.")
-    if task.model == "MulT-TTE" and saved["config"].get("fixed_partition"):
+    if ((task.model == "MulT-TTE" and saved["config"].get("fixed_partition"))
+            or saved["config"].get("sequence_outer_validation")):
         if actual != "diagnosis":
-            raise ValueError("Only Porto diagnosis runs supply evidence.")
+            raise ValueError("Only outer diagnosis runs supply evidence.")
         outer = read_json(root / "outer_metrics.json")
         records = [r.model_copy(update={"validation": outer[r.exp_id]}) if r.status == "success" else r
                    for r in records]

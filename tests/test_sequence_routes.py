@@ -125,13 +125,28 @@ def test_sequence_evolve_without_test_archive(sequence_dir, model, dataset, city
     with pytest.raises(ValueError, match="Unauthorized"):
         sequence.verify(root, evolve.model_copy(update={"cases": final.cases}))
     profile, model_profile = load_profile(task.task, dataset, model, mode="po")
+    nested = sequence.nested_validation(evolve)
     config = SimpleNamespace(sample_users=None, fixed_partition=evolve.cases[0].partition,
-                             formatted_input=root, evaluation_purpose="diagnosis", sample_sequences=None, epochs=1)
+                             formatted_input=root, evaluation_purpose="diagnosis", sample_sequences=None, epochs=1,
+                             sequence_outer_validation=nested)
     state = SimpleNamespace(config=config, root=sequence_dir, task=task)
     backend = BACKENDS[profile["backend"]](state, None, profile, model_profile)
     manifest = json.loads(backend.format_data().read_text(encoding="utf8"))
     assert "test" not in manifest["files"]
-    assert manifest["validation_ids"] == list(config.fixed_partition.user_ids)
+    if nested:
+        parts = sequence.partitions(root)
+        assert manifest["validation_ids"] == parts["inner"]
+        outer = {i for group in parts["evolve"] for i in group}
+        assert outer == {i for case in evolve.cases for i in case.partition.user_ids}
+        assert set(parts["inner"]).isdisjoint(outer)
+        assert set(parts["inner"]) | outer == set(sequence.validation_indices(root))
+        assert len(parts["inner"]) == len(sequence.validation_indices(root)) * 6 // 10
+        config.evaluation_purpose = "final_test"
+        config.fixed_partition = final.cases[0].partition
+        sealed = json.loads(backend.format_data().read_text(encoding="utf8"))
+        assert "test" not in sealed["files"] and sealed["validation_ids"] == parts["inner"]
+    else:
+        assert manifest["validation_ids"] == list(config.fixed_partition.user_ids)
     gate = Gate.for_model(task.model)
     if model == "TrajGPT":
         assert gate.resolve().max_case_validation_regression == 0.03

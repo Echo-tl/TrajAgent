@@ -165,9 +165,10 @@ class HarnessTest(unittest.TestCase):
             self.assertEqual(decision["arguments"], {"overrides": {"learning_rate": 0.0005}})
             self.assertEqual(decision["snapshot_id"], feedback["snapshot_id"])
             self.assertEqual(len(decision["agent_report"]["cited_experience_ids"]), 1)
-            self.assertEqual(feedback["links"], [{"experience_id": feedback["learned_experience_id"],
-                                                 "agent_cited": True, "action_matches": True,
-                                                 "feedback": "adds_evidence"}])
+            link, = feedback["links"]
+            self.assertEqual(link["experience_id"], feedback["learned_experience_id"])
+            self.assertTrue(link["agent_cited"] and link["action_matches"])
+            self.assertEqual(link["match_type"], "exact")
             ledger = [json.loads(line) for line in (root / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertEqual(ledger[-1]["exp_id"], feedback["exp_id"])
             self.assertEqual(ledger[-1]["step_id"], feedback["step_id"])

@@ -47,13 +47,6 @@ def test_porto_protocol(tmp_path):
     assert quick[1].budget.sample_sequences == 1024
     assert pilot_suite(quick[0], 1).budget.epochs == 1
     assert selection.budget.epochs == 20 and selection.budget.timeout_seconds is None
-    args.pilot, args.medium = False, True
-    diag, select, seal = prepare_suites(args, task)
-    assert select.budget.stage_turns == 3
-    assert (diag.budget.sample_sequences, select.budget.epochs) == (10000, 10)
-    assert pilot_suite(diag, 1).budget.sample_sequences == 5000
-    assert pilot_suite(diag, 1).budget.epochs == 5
-    assert seal.budget.sample_sequences is None
     groups = porto.partitions(root)
     assert len(groups["inner"]) == 60
     ids = groups["inner"] + sum(groups["diagnosis"] + groups["policy_selection"], [])

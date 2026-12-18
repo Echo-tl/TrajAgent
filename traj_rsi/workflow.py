@@ -13,14 +13,42 @@ from harness.selection import RunnableSelection, select_from_query
 from harness.state import write_json
 from .__main__ import agent_report
 from .diagnosis import identify_patterns, report_runs
-from .evolution import cycle, parse_args, save_suite_paths
+from .evolution import DEFAULT_CANDIDATES_PER_ROUND, cycle, parse_args, save_suite_paths
 from .strategy import Gate, check_suite_roles
+from .task_memory import TaskMemory
+from .policy_guard import quarantine
 from .writeback import read_gated
 
 
+# Per-training caps and patience from the AutoDL baseline calibration.
+CALIBRATED_COMPARISON_BUDGETS = {
+    ("TrajBERT", "porto"): (80, 10),
+    ("TrajBERT", "chengdu"): (80, 10),
+    ("TrajGPT", "geolife"): (50, 6),
+    ("TrajGPT", "porto"): (25, 8),
+}
+
+
+def comparison_budget(args, suite):
+    cap = getattr(args, "comparison_max_epochs", None)
+    patience = getattr(args, "comparison_patience", None)
+    if suite.model not in ("TrajBERT", "TrajGPT", "MulT-TTE"):
+        if cap is not None or patience is not None:
+            raise ValueError("Adaptive comparison training is supported for TrajBERT, TrajGPT and MulT-TTE.")
+        return suite
+    calibrated = None if args.pilot else CALIBRATED_COMPARISON_BUDGETS.get((suite.model, suite.dataset))
+    if cap is None and patience is None and calibrated is None:
+        return suite
+    fallback_patience = 10 if suite.model in ("TrajBERT", "MulT-TTE") else 4
+    default_cap, default_patience = calibrated or (suite.budget.epochs, fallback_patience)
+    budget = type(suite.budget).model_validate({
+        **suite.budget.model_dump(), "epochs": default_cap if cap is None else cap,
+        "early_stopping_patience": default_patience if patience is None else patience,
+    })
+    return suite.model_copy(update={"budget": budget})
+
+
 def prepare_suites(args, task):
-    if getattr(args, "medium", False) and task.model != "MulT-TTE":
-        raise ValueError("--medium requires MulT-TTE Porto PO.")
     entry = load_catalog()["models"][task.model]
     route = entry["harness"]
     if (task.task, task.metric_name, task.higher_is_better) != (
@@ -31,12 +59,17 @@ def prepare_suites(args, task):
         raise ValueError("Evolution requires a runnable PO or joint Harness route.")
     if route["backend"] in ("generation", "recovery", "trajgpt"):
         from eval_harness.sequence import suites as sequence_suites
-        prepared = sequence_suites(args, task)
+        evolve, _, final = sequence_suites(args, task)
+        evolve = comparison_budget(args, evolve)
+        final = final.model_copy(update={"budget": evolve.budget})
+        prepared = (evolve, evolve, final)
         check_suite_roles(*prepared)
         return prepared
     if route["backend"] == "travel_time":
         from eval_harness.porto import suites as porto_suites
-        prepared = porto_suites(args, task)
+        evolve, _, final = porto_suites(args, task)
+        evolve = comparison_budget(args, evolve)
+        prepared = (evolve, evolve, final)
         check_suite_roles(*prepared)
         return prepared
     suites = []
@@ -58,6 +91,7 @@ def prepare_suites(args, task):
         **selection.model_dump(), "purpose": "diagnosis", "cases": cases,
         "suite_id": "foursquare-nyc-joint76-evolve-v1" + ("-pilot" if args.pilot else ""),
     })
+    comparison_budget(args, evolve)
     check_suite_roles(evolve, evolve, final)
     return evolve, evolve, final
 
@@ -82,7 +116,9 @@ def diagnose(report, directory, suite, output):
     return path
 
 
-CANDIDATES_PER_ROUND = 5
+CANDIDATES_PER_ROUND = DEFAULT_CANDIDATES_PER_ROUND
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MEMORY_ROOT = PROJECT_ROOT / "runtime" / "long_term_memory"
 
 
 def run_workflow(args):
@@ -104,8 +140,8 @@ def run_workflow(args):
         from eval_harness.porto import protocol
         identity["porto_protocol"] = protocol()
     base = args.output_dir.resolve() / digest_json(identity)
-    registry = base / "real"
     output = base / "workflows" / uuid4().hex
+    registry = output / "real"
     output.mkdir(parents=True)
     print(f"Workflow: {output}", flush=True)
     write_json(output / "selection.json", result.model_dump(mode="json"))
@@ -119,9 +155,34 @@ def run_workflow(args):
     if porto:
         from eval_harness.porto import partitions, source_dir
         write_json(output / "trajectory_ids.json", partitions(source_dir(args.data_root)))
+    from eval_harness import sequence
+    nested = sequence.nested_validation(suites[0])
+    if nested:
+        write_json(output / "validation_partitions.json",
+                   sequence.partitions(sequence.source_dir(args.data_root, result.selection)))
+    shared = None
+    if not getattr(args, "no_long_term_memory", False):
+        default_root = DEFAULT_MEMORY_ROOT / "validation-v2" if nested else DEFAULT_MEMORY_ROOT
+        root = getattr(args, "memory_root", None) or default_root
+        legacy = getattr(args, "import_memory", None)
+        shared = TaskMemory(root.resolve(), identity, legacy)
+        if not nested and not shared.source and not getattr(args, "memory_root", None):
+            for old in (PROJECT_ROOT / "long_term_memory", args.output_dir.resolve() / "long_term_memory"):
+                if old != root and old.is_dir():
+                    shared.source = TaskMemory(old, identity).source
+                    if shared.source:
+                        break
+        if not shared.source and (base / "real" / "gated.json").is_file():
+            shared = TaskMemory(root.resolve(), identity, base)
+    count = shared.restore(registry) if shared else 0
     memory = registry / "gated.json"
     prior = memory if memory.is_file() else None
-    parent = active_policy(registry)
+    parent, blocked = quarantine(registry, active_policy(registry))
+    inherited = dict(enabled=bool(shared), source=str(shared.source) if shared and shared.source else None,
+                     root=str(shared.root) if shared else None, policy=parent.policy_version, experiences=count,
+                     quarantined_guidance=blocked)
+    write_json(output / "inheritance.json", inherited)
+    print("Memory:", inherited)
     write_json(output / "initial_policy.json", parent.model_dump(mode="json"))
     write_json(output / "initial_memory.json", read_json(prior) if prior else None)
     if prior:
@@ -136,17 +197,14 @@ def run_workflow(args):
     resolved = gate.resolve(report["cases"])
     write_json(output / "protocol.json", {**identity, "resolved_criteria": resolved.model_dump()})
     config = parse_args([*paths, "--diagnosis-report", str(diagnosis), "--backend", "real",
-                         "--output-dir", str(base), "--rounds", str(args.rounds),
+                         "--output-dir", str(output), "--rounds", str(args.rounds),
                          "--experience-retrieval", "--auto-writeback", "--candidates-per-round", str(CANDIDATES_PER_ROUND)])
     config.initial_evaluation = directory / "report.json"
     config.resolved_criteria = resolved
-    if porto and getattr(args, "medium", False):
-        config.max_consecutive_rejections = args.rounds
     config.data_root, config.gpu_id = args.data_root, args.gpu_id
     config.llm_base_url, config.save_weights = args.llm_base_url, args.save_weights
     config.distilled_experiences = prior
-    study, summary = cycle(config)
-    rounds = summary["rounds"]
+    config.inherited_task = bool(shared and shared.source)
     def complete_pair(record):
         for arm in ("reference_report", "candidate_report"):
             report = read_json(Path(record["decision_path"]).parent / record[arm])
@@ -154,10 +212,23 @@ def run_workflow(args):
                 return False
         return "comparison_error" not in record
 
+    def complete_round(record):
+        return (complete_pair(record) and record["diagnosis_refresh"]["status"] == "refreshed"
+                and record["experience_writeback"]["status"] == "written")
+
+    if shared:
+        def checkpoint(record, index):
+            if complete_round(record):
+                shared.publish(registry, Path(record["experience_writeback"]["path"]), index)
+            else:
+                config.checkpoint = None
+        config.checkpoint = checkpoint
+    study, summary = cycle(config)
+    rounds = summary["rounds"]
+
     # Early stops after completed rounds (consecutive rejections, budget, no candidate) are normal outcomes.
     success = bool(rounds) and summary["stop_reason"] not in ("evaluation_failed", "interrupted") and all(
-        complete_pair(r) and r["diagnosis_refresh"]["status"] == "refreshed"
-        and r["experience_writeback"]["status"] == "written" for r in rounds)
+        complete_round(r) for r in rounds)
     if success:
         last = Path(rounds[-1]["experience_writeback"]["path"])
         read_gated(last)

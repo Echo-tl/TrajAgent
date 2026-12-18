@@ -62,10 +62,16 @@ def main(argv=None):
     evolve.add_argument("--data-root", type=Path, default=os.environ.get("AUGMOVE_DATA_ROOT"))
     evolve.add_argument("--gpu-id", type=int)
     evolve.add_argument("--output-dir", type=Path, default=Path("eval_runs/workflows"))
+    evolve.add_argument("--memory-root", type=Path, help="Optional override; defaults to project/runtime/long_term_memory regardless of --output-dir")
+    memory = evolve.add_mutually_exclusive_group()
+    memory.add_argument("--no-long-term-memory", action="store_true", help="Run without reading or publishing shared memory")
+    memory.add_argument("--import-memory", type=Path, help="Seed empty memory from a legacy experiment hash directory or its real/ folder")
     evolve.add_argument("--rounds", type=int, choices=range(1, 21), default=2)
-    tiers = evolve.add_mutually_exclusive_group()
-    tiers.add_argument("--medium", action="store_true", help="Porto only: 10000 rows x 10 epochs, screen 5000 x 5, three PO turns.")
-    tiers.add_argument("--pilot", action="store_true", help="One epoch for user, recovery and event tasks. MulT-TTE Porto uses 1024 training rows for two epochs.")
+    evolve.add_argument("--pilot", action="store_true", help="One epoch for user, recovery and event tasks. MulT-TTE Porto uses 1024 training rows for two epochs.")
+    evolve.add_argument("--comparison-max-epochs", type=int,
+                        help="Override the per-training epoch cap for diagnosis and paired evaluation.")
+    evolve.add_argument("--comparison-patience", type=int,
+                        help="Stop after this many epochs without validation improvement.")
     evolve.add_argument("--save-weights", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
 

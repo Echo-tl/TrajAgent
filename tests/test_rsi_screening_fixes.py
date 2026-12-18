@@ -145,7 +145,8 @@ def test_workflow_early_stop_after_completed_rounds_counts_as_success(monkeypatc
     monkeypatch.setattr(workflow, "cycle", stopped_cycle)
     with TemporaryDirectory() as directory:
         assert cli.main(["evolve", "--query", "joint NYC", "--llm-model", "offline", "--pilot",
-                         "--data-root", directory, "--output-dir", directory, "--rounds", "3"]) == 0
+                         "--data-root", directory, "--output-dir", directory, "--rounds", "3",
+                         "--memory-root", directory]) == 0
         manifest = json.loads(next(Path(directory).rglob("workflow.json")).read_text())
         assert manifest["completed"] and manifest["rounds"] == 1
         assert next(Path(directory).rglob("gated.json")).is_file()

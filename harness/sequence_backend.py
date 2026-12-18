@@ -26,12 +26,18 @@ class SequenceBackend:
         if self.config.sample_users or (self.config.fixed_partition and not (outer or cohort or sealed)):
             raise ValueError("These sequence files have no Joint76 user IDs. Use --sample-sequences.")
         files = self.files(self.config.formatted_input)
-        if outer or cohort:
+        nested = getattr(self.config, "sequence_outer_validation", False)
+        if nested:
+            from eval_harness.sequence import partitions
+            inner_ids = partitions(self.config.formatted_input)["inner"]
+        else:
+            inner_ids = list(self.config.fixed_partition.user_ids) if cohort else None
+        if outer or cohort or nested:
             del files["test"]
         for path in files.values():
             if not path.is_file():
                 raise ValueError(f"Missing sequence input: {path}")
-        write_json(self.baseline, {"validation_ids": list(self.config.fixed_partition.user_ids) if cohort else None,
+        write_json(self.baseline, {"validation_ids": inner_ids,
                                    "files": {k: str(v) for k, v in files.items()},
                                    "dataset": self.task.dataset, "model": self.task.model,
                                    "sample_sequences": self.config.sample_sequences})
@@ -44,6 +50,11 @@ class SequenceBackend:
 
     def model_configuration(self, overrides):
         config = {**self.defaults, **overrides, "epochs": self.config.epochs}
+        patience = getattr(self.config, "early_stopping_patience", None)
+        if patience is not None:
+            config["early_stopping_patience"] = patience
+            if "patience" in config:
+                config["patience"] = patience
         if self.task.model == "TrajBERT" and config["hidden_size"] % config["num_attention_heads"]:
             raise ValueError("hidden_size must be divisible by num_attention_heads")
         return config
@@ -72,7 +83,8 @@ class SequenceBackend:
                 raise ValueError("Invalid sequence metrics.")
             return data
         paths["split_info"] = root / "split_info.json"
-        if cfg.fixed_partition and (self.task.model == "MulT-TTE" or cfg.evaluation_purpose == "diagnosis"):
+        if cfg.fixed_partition and (self.task.model == "MulT-TTE" or cfg.evaluation_purpose == "diagnosis"
+                                    or getattr(cfg, "sequence_outer_validation", False)):
             del paths["test"]
             return read("validation"), {}, {k: self.state.relative(p) for k, p in paths.items()}
         return read("validation"), read("test"), {k: self.state.relative(p) for k, p in paths.items()}
