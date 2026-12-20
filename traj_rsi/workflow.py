@@ -20,13 +20,7 @@ from .policy_guard import quarantine
 from .writeback import read_gated
 
 
-# Per-training caps and patience from the AutoDL baseline calibration.
-CALIBRATED_COMPARISON_BUDGETS = {
-    ("TrajBERT", "porto"): (80, 10),
-    ("TrajBERT", "chengdu"): (80, 10),
-    ("TrajGPT", "geolife"): (50, 6),
-    ("TrajGPT", "porto"): (25, 8),
-}
+from harness.budgets import budget_for
 
 
 def comparison_budget(args, suite):
@@ -36,11 +30,11 @@ def comparison_budget(args, suite):
         if cap is not None or patience is not None:
             raise ValueError("Adaptive comparison training is supported for TrajBERT, TrajGPT and MulT-TTE.")
         return suite
-    calibrated = None if args.pilot else CALIBRATED_COMPARISON_BUDGETS.get((suite.model, suite.dataset))
-    if cap is None and patience is None and calibrated is None:
+    if cap is None and patience is None:
         return suite
-    fallback_patience = 10 if suite.model in ("TrajBERT", "MulT-TTE") else 4
-    default_cap, default_patience = calibrated or (suite.budget.epochs, fallback_patience)
+    plan = budget_for(suite.model, suite.dataset)
+    default_cap = suite.budget.epochs
+    default_patience = suite.budget.early_stopping_patience or plan.patience
     budget = type(suite.budget).model_validate({
         **suite.budget.model_dump(), "epochs": default_cap if cap is None else cap,
         "early_stopping_patience": default_patience if patience is None else patience,
@@ -57,6 +51,9 @@ def prepare_suites(args, task):
     if (not route or task.dataset not in route["datasets"] or task.mode not in ("po", "joint")
             or task.mode not in route["modes"]):
         raise ValueError("Evolution requires a runnable PO or joint Harness route.")
+    if getattr(args, "search_turns", None) is not None and (
+            args.pilot or task.model not in ("TrajBERT", "TrajGPT")):
+        raise ValueError("--search-turns requires a formal TrajBERT or TrajGPT run.")
     if route["backend"] in ("generation", "recovery", "trajgpt"):
         from eval_harness.sequence import suites as sequence_suites
         evolve, _, final = sequence_suites(args, task)
@@ -131,11 +128,16 @@ def run_workflow(args):
     if not isinstance(result, RunnableSelection):
         return 1
     suites = prepare_suites(args, result.selection)
+    from eval_harness import sequence
     porto = result.selection.model == "MulT-TTE"
     gate = Gate.for_model(result.selection.model)
     identity = {"candidates_per_round": CANDIDATES_PER_ROUND, "suites": [s.model_dump(mode="json") for s in suites[1:]],
                 "source": harness_source(), "gate": gate.model_dump(),
                 "device": args.gpu_id, "endpoint_hash": digest_json(provider.base_url)}
+    if porto or sequence.nested_validation(suites[0]):
+        identity["outer_evaluation"] = dict(partitions=1, screen_seeds=[20, 21],
+                                             search_seeds=[c.seed for c in suites[0].cases],
+                                             baseline_sharing="within_screen_or_pair")
     if porto:
         from eval_harness.porto import protocol
         identity["porto_protocol"] = protocol()
@@ -155,14 +157,13 @@ def run_workflow(args):
     if porto:
         from eval_harness.porto import partitions, source_dir
         write_json(output / "trajectory_ids.json", partitions(source_dir(args.data_root)))
-    from eval_harness import sequence
     nested = sequence.nested_validation(suites[0])
     if nested:
         write_json(output / "validation_partitions.json",
                    sequence.partitions(sequence.source_dir(args.data_root, result.selection)))
     shared = None
     if not getattr(args, "no_long_term_memory", False):
-        default_root = DEFAULT_MEMORY_ROOT / "validation-v2" if nested else DEFAULT_MEMORY_ROOT
+        default_root = DEFAULT_MEMORY_ROOT / "validation-single-outer" if nested or porto else DEFAULT_MEMORY_ROOT
         root = getattr(args, "memory_root", None) or default_root
         legacy = getattr(args, "import_memory", None)
         shared = TaskMemory(root.resolve(), identity, legacy)

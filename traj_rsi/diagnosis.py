@@ -66,6 +66,8 @@ def extract_run(root, case_id, version=None, provider_model=None, protocol=None,
         raise ValueError("Monitoring runs are reserved for rollback.")
     if suite_purpose == "final_test":
         raise ValueError("Final-test runs are reserved for reporting after strategy selection.")
+    inner = {r.exp_id: r.validation.get(task.metric_name) for r in records}
+    outer = None
     if ((task.model == "MulT-TTE" and saved["config"].get("fixed_partition"))
             or saved["config"].get("sequence_outer_validation")):
         if actual != "diagnosis":
@@ -132,6 +134,18 @@ def extract_run(root, case_id, version=None, provider_model=None, protocol=None,
                 learning = (len(history) >= 2 and not info["early_stopped"]
                             and info["best_epoch"] == len(history)
                             and history[-1]["MAE"] <= .99 * history[-2]["MAE"])
+        feedback_pair = {}
+        if outer is not None and trial and parent and delta is not None:
+            value, base = inner.get(trial.exp_id), inner.get(parent_id)
+            if value is not None and base is not None:
+                inner_gain = (1 if task.higher_is_better else -1) * (value - base)
+                inner_outcome = "improved" if inner_gain > 0 else "regressed" if inner_gain < 0 else "tied"
+                feedback_pair = dict(
+                    inner_feedback=dict(validation=value, parent_validation=base,
+                                        gain=inner_gain, outcome=inner_outcome),
+                    outer_feedback=dict(validation=score, parent_validation=parent_score,
+                                        gain=delta, outcome=outcome),
+                    feedback_consistent=inner_outcome == outcome)
         recorded = step["recorded_retrieval"] or {}
         feedback = step["recorded_feedback"] or {}
         rows.append({
@@ -160,6 +174,7 @@ def extract_run(root, case_id, version=None, provider_model=None, protocol=None,
             "augmentation": trial.augmentation if trial else None,
             "parent_augmentation": parent.augmentation if parent else None,
             "still_learning": learning,
+            **feedback_pair,
             "validation": score, "parent_validation": parent_score, "gain": delta, "outcome": outcome,
             "effective_changes": changes, "repeats_step_id": repeated["step_id"] if repeated else None,
             "experiment_log": trial.artifacts.get("log") if trial else None,
@@ -228,13 +243,14 @@ def identify_patterns(rows):
             if not hits:
                 continue
             partitions = sorted({row["partition_sha256"] for row in hits if row["partition_sha256"]})
+            seeds = sorted({row["seed"] for row in hits if row.get("single_outer") and row.get("seed") is not None and row["partition_sha256"]})
             text = {key: value.replace("{operator}", subject) if subject else value
                     for key, value in RULES[rule].items()}
             patterns.append({
                 "rule": rule, "subject": subject, "scope": dict(scope), "stage": stage, "protocol_sha256": protocol,
                 "llm_model": model, "version": version, **text,
-                "status": "recurring" if len(partitions) >= 2 and protocol and model and version else "observed",
-                "supporting_partitions": partitions, "observation_count": len(hits),
+                "status": "recurring" if max(len(partitions), len(seeds)) >= 2 and protocol and model and version else "observed",
+                "supporting_seeds": seeds, "supporting_partitions": partitions, "observation_count": len(hits),
                 "reference_count": (len(broad) if rule == "multi_parameter_regression"
                                     else len(hits) + len(counterexamples) if subject else len(group)),
                 "evidence": [evidence(row) for row in hits],
@@ -255,9 +271,12 @@ def report_runs(reports, runs):
             if case["run_id"] in seen:
                 continue
             seen.add(case["run_id"])
-            rows.extend(extract_run(root, case["case_id"], manifest.get("version"),
+            extracted = extract_run(root, case["case_id"], manifest.get("version"),
                                     manifest.get("llm_model"), manifest.get("protocol_sha256"),
-                                    manifest.get("suite_purpose")))
+                                    manifest.get("suite_purpose"))
+            for row in extracted:
+                row["single_outer"] = bool(manifest.get("single_outer"))
+            rows.extend(extracted)
     for root in runs:
         run_id = read_json(root / "state.json")["run_id"]
         if run_id not in seen:

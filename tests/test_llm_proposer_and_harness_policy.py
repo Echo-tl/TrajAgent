@@ -130,12 +130,12 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
         report = DiagnosticReport.model_validate(sample_diagnosis())
         parent = OptimizerPolicy(policy_version="po-unrestricted-v1")
         criteria = AcceptanceCriteria(min_mean_net_validation_gain=0.01)
-        already_tried = OptimizerPolicy(policy_version="po-tried", skip_repeated_po=True)
+        already_tried = OptimizerPolicy(policy_version="po-tried", experience_top_k=3)
         sim_ledger = [{
             "round_index": 1,
             "candidate_fingerprint": policy_fingerprint(already_tried),
             "candidate_policy": already_tried.model_dump(mode="json"),
-            "policy_diff": {"skip_repeated_po": {"before": False, "after": True}},
+            "policy_diff": {"experience_top_k": {"before": 2, "after": 3}},
             "rationale": "Avoid repeats",
             "expected_effect": "Save budget",
             "observed_outcome": {"acceptance_status": "rejected", "reasons": ["Mean validation gain too low."]},
@@ -147,7 +147,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
             # Attempt 0: illegal key
             json.dumps({"rationale": "bad", "expected_effect": "bad", "changes": {"eval_metric": "hack"}}),
             # Attempt 1: duplicate of already_tried in SIM ledger
-            json.dumps({"rationale": "dup", "expected_effect": "dup", "changes": {"skip_repeated_po": True}}),
+            json.dumps({"rationale": "dup", "expected_effect": "dup", "changes": {"experience_top_k": 3}}),
             # Attempt 2: valid novel policy wrapped in think + markdown fence
             "<think>Let us allow hill climbing with soft guidance.</think>\n```json\n"
             + json.dumps({
@@ -279,9 +279,9 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
                 "changes": {"po_parent_mode": "best_overall", "system_guidance": "Focus on lr."},
             }),
             json.dumps({
-                "rationale": "Round 1 was rejected; try skip_repeated_po with concise prompt.",
+                "rationale": "Round 1 was rejected; increase experience_top_k with concise prompt.",
                 "expected_effect": "Avoid redundant training.",
-                "changes": {"skip_repeated_po": True, "system_guidance": "Avoid repeating configs."},
+                "changes": {"experience_top_k": 3, "system_guidance": "Avoid repeating configs."},
             }),
         ]
         seen_ledgers = []
@@ -323,7 +323,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
             diagnostic = root / "diagnosis.json"
             diagnostic.write_text(json.dumps(sample_diagnosis()), encoding="utf-8")
             reply = json.dumps({"rationale": "Avoid repeats", "expected_effect": "Reduce cost",
-                                "changes": {"skip_repeated_po": True}})
+                                "changes": {"experience_top_k": 3}})
             with patch("traj_rsi.proposer.call_proposer_llm", return_value=reply), patch(
                     "traj_rsi.evolution.evaluate_round") as evaluate:
                 evolution_main(["--diagnosis-report", str(diagnostic), "--proposer", "llm",
@@ -339,8 +339,8 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
     def test_evolution_screens_five_distinct_proposals_with_separate_pilot_budget(self):
         changes = [
             {"system_guidance": "Focus on learning rate.", "max_effective_changes": 2},
-            {"skip_repeated_po": True},
-            {"avoid_noop_po": True},
+            {"experience_top_k": 3},
+            {"max_effective_changes": 3},
             {"po_parent_mode": "best_overall"},
             {"recent_trials_window": 1},
         ]

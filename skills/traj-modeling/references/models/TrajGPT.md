@@ -1,5 +1,7 @@
 # 模型卡片：TrajGPT
 
+> [TrajRSI 训练预算](../../specs/training_budgets.json) · GeoLife 校准上限 80，预筛 20，正式 50，早停 6。Porto 分别为 50、20、25、8。PO 决策上限为预筛 2、正式 4。旧版 GeoLife 的验证窗口按序列随机切分，同一用户相邻窗口共享历史。本地副本 668 个外层目标中，616 个也出现在同一用户内层窗口的上下文里。该结果不能证明用户或时间独立。新版按预测目标时间排序，前 1,000 条作内层，后 668 条分成 4 组，需重新校准。
+
 **本轮实验**　轨迹生成 · 主指标 `Acc@5` ↑。该指标用于区域预测。若另行评估时间回归，可单列 `MAE` ↓，需先实现对应评测。
 
 **建议分区单位**　轨迹或事件序列组。按原始序列分组，保留事件顺序，同一序列的重叠窗口归入同组。
@@ -44,7 +46,7 @@ TrajGPT 把不定长访问轨迹重排成自回归的“序列填空”格式。
 
 GeoLife 常规策略演进的诊断和配对使用 50 轮上限。完成至少 120 个优化步后，验证 Acc@5 连续 6 轮未刷新早停，恢复验证最优权重。Porto 使用 25 轮上限及 8 轮早停耐心值。可用 `cli.py evolve --comparison-max-epochs` 和 `--comparison-patience` 覆盖。
 
-**训练步数下限**：GeoLife 训练窗口很少（stride 16 时共 509 个，每 epoch 8 步），按 5 个 epoch 训练会严重欠拟合且种子噪声大。Harness 因此保证至少 120 个优化步，不足时自动增加 epoch（GeoLife 实际 15 个）。Porto 每 epoch 约 253 步，不受影响。
+**训练步数下限**：GeoLife 训练窗口很少（stride 16 时共 509 个，每 epoch 8 步），按 5 个 epoch 训练会严重欠拟合且种子噪声大。未配置自适应早停时会补足 120 个优化步。使用正式预算时，120 步只限制早停生效时机，显式 epoch 上限仍然有效。Porto 每 epoch 约 253 步，不受影响。
 
 ---
 
@@ -63,21 +65,21 @@ train-001,r02,130,360,1700001200,1700001800
 每行是一个停留点。坐标使用同一投影的米制坐标，时间使用秒。同一序列至少两条记录，按到达时间排列，各文件使用互斥的序列 ID。区域词表用训练数据构建，测试时遇到训练未见的目标区域计为未命中。每条验证或测试序列以上下文预测最后一个访问区域，按 `Acc@5` 选权重。原始点级 GPS 需要在导出 CSV 前完成停留点识别、投影和区域划分。
 
 ```bash
-python cli.py run --model TrajGPT --dataset geolife --mode baseline --epochs 5 --data-root DATA
+python cli.py run --model TrajGPT --dataset geolife --mode baseline --data-root DATA
 ```
 
-使用 `--mode po` 执行参数优化。使用 `cli.py evolve` 并在查询中明确指定 TrajGPT、数据集和 PO，演进使用 `train.csv` 进行梯度训练，按固定种子 42 将 `val.csv` 的序列分为 60% 内层验证和 40% 外层演化，演化部分均分为四组。内层完成搜索后才计算外层指标。Final Test 套件仅在内层结束后读取 `test.csv` 并评估选中模型。当前适配覆盖下一访问预测，填空任务沿用上游入口。
+使用 `--mode po` 执行参数优化。使用 `cli.py evolve` 并在查询中明确指定 TrajGPT、数据集和 PO，演进使用 `train.csv` 进行梯度训练，按新版清单划分内外层（Porto 保留种子 42，GeoLife 按时间），演化部分均分为四组。内层完成搜索后才计算外层指标。Final Test 套件仅在内层结束后读取 `test.csv` 并评估选中模型。当前适配覆盖下一访问预测，填空任务沿用上游入口。
 
 ## 五、官方训练预算
 
-| 项目 | 值 | 出处 |
-|---|---|---|
-| 最大 epochs / 早停 | 2000 / patience 50（代码与 README）。论文附录写 patience 10 | [utils/parser.py](https://github.com/ktxlh/TrajGPT/blob/HEAD/utils/parser.py)、[论文](https://arxiv.org/abs/2411.04381) |
-| batch size | 训练 64、测试 256（代码默认）。论文附录写 128 | parser.py、论文 |
-| 优化器 | `Adafactor()` 默认参数，**命令行 `--lr`（默认 1e-4）实际未传入优化器** | [main.py](https://github.com/ktxlh/TrajGPT/blob/HEAD/main.py) |
-| 选优 | 验证损失最低的轮次 | main.py |
-| 硬件 | 论文：AMD EPYC 7V13 CPU 加 NVIDIA A100 80GB。README 建议显存大于 4GB | 论文附录 A、README |
-| 训练耗时 | A100 上约 45 分钟，或在数百轮后触发早停 | [README](https://github.com/ktxlh/TrajGPT/blob/HEAD/README.md) |
+| 项目             | 值                                                         | 出处                                                                                                                   |
+| -------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| 最大 epochs / 早停 | 2000 / patience 50（代码与 README）。论文附录写 patience 10          | [utils/parser.py](https://github.com/ktxlh/TrajGPT/blob/HEAD/utils/parser.py)、[论文](https://arxiv.org/abs/2411.04381) |
+| batch size     | 训练 64、测试 256（代码默认）。论文附录写 128                              | parser.py、论文                                                                                                         |
+| 优化器            | `Adafactor()` 默认参数，**命令行** `--lr`**（默认 1e-4）实际未传入优化器**    | [main.py](https://github.com/ktxlh/TrajGPT/blob/HEAD/main.py)                                                        |
+| 选优             | 验证损失最低的轮次                                                 | main.py                                                                                                              |
+| 硬件             | 论文：AMD EPYC 7V13 CPU 加 NVIDIA A100 80GB。README 建议显存大于 4GB | 论文附录 A、README                                                                                                        |
+| 训练耗时           | A100 上约 45 分钟，或在数百轮后触发早停                                  | [README](https://github.com/ktxlh/TrajGPT/blob/HEAD/README.md)                                                       |
 
 ---
 
@@ -93,7 +95,7 @@ python cli.py run --model TrajGPT --dataset geolife --mode baseline --epochs 5 -
 | `d_feedforward` | `int` | `32` | `[16, 256]` | 解码器前馈宽度。 |
 | `d_embed` | `int` | `32` | `[8, 128]` | 单字段嵌入维度，`d_model` 为其 4 倍。 |
 | `train_batch_size` | `int` | `64` | `[16, 256]` | 训练批大小。 |
-| `patience` | `int` | `50` | `[5, 100]` | 早停耐心轮数。 |
+| `patience` | `int` | `50` | `[5, 100]` | 上游默认值，当前 PO 不开放，按数据集预算执行。 |
 | `max_num_epochs` | `int` | `2000` | 预算项 | 轮数上限。 |
 
 `lr` 当前无效，若要调学习率，须先修改 `main.py` 让优化器读取它。

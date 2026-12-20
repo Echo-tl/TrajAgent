@@ -25,6 +25,9 @@ def compact_steps(rows, baseline, sign):
     for row in rows:
         step = {k: row[k] for k in ("stage", "turn", "tool", "effective_changes", "augmentation",
                                     "outcome", "gain") if row[k] is not None}
+        for field in ("inner_feedback", "outer_feedback", "feedback_consistent", "parent_config_sha256", "parent_augmentation"):
+            if field in row:
+                step[field] = row[field]
         score = row.get("validation")
         if row["outcome"] in ("improved", "regressed", "tied") and score is not None and math.isfinite(score):
             step["best_gain"] = sign * (score - best)
@@ -254,6 +257,44 @@ def behavior_metrics(groups):
     return metrics
 
 
+def contrast_examples(groups):
+    """Keep paired outcomes and matched action counterexamples distinct."""
+    results = defaultdict(list)
+    actions = defaultdict(dict)
+    conflicts = []
+    for group in groups:
+        rows = {r["id"]: r for r in group.get("current", []) + group.get("history", [])}
+        for pair in group.get("comparisons", []):
+            if pair.get("baseline_warning"):
+                continue
+            ref, cand = rows[pair["reference"]], rows[pair["candidate"]]
+            results[pair["candidate_result"]].append(dict(
+                case=f"R{ref['id']}-C{cand['id']}", gain=pair["policy_gain"],
+                reference_gain=ref["gain"], candidate_gain=cand["gain"],
+                same_actions=pair["same_actions"]))
+        for row in rows.values():
+            for step in row["steps"]:
+                label = row["role"][0].upper() + str(row["id"])
+                example = dict(trajectory=label, turn=step.get("turn"), changes=step.get("effective_changes"),
+                               inner=step.get("inner_feedback"), outer=step.get("outer_feedback"),
+                               gain=step.get("gain"), best_gain=step.get("best_gain"))
+                if step.get("feedback_consistent") is False:
+                    conflicts.append(example)
+                parent = step.get("parent_config_sha256")
+                if not parent or not step.get("effective_changes") or row["comparison"] == "unreliable":
+                    continue
+                key = digest_json([parent, step.get("parent_augmentation"), step["stage"],
+                                   step["effective_changes"], step.get("augmentation")])
+                actions[key].setdefault(step.get("outcome"), example)
+    counterexamples = []
+    for matches in actions.values():
+        if "improved" in matches and "regressed" in matches:
+            counterexamples.append([matches["improved"], matches["regressed"]])
+    return dict(paired={k: sorted(v, key=lambda x: -abs(x["gain"]))[:2] for k, v in results.items()},
+                opposite_outcomes_same_edit=counterexamples[:3], feedback_disagreements=conflicts[:3],
+                disagreement_count=len(conflicts))
+
+
 def comparison_report(evidence):
     groups = evidence["groups"]
     pairs = [p for g in groups for p in g.get("comparisons", [])]
@@ -266,6 +307,8 @@ def comparison_report(evidence):
     counts.update(behavior_metrics(groups))
     lines = ["Task: " + "; ".join(f"{k}={v}" for k, v in evidence.items() if k != "groups"),
              "Candidate results: " + "; ".join(f"{k}={v}" for k, v in counts.items())]
+    counts["contrast_examples"] = contrast_examples(groups)
+    lines.append("Contrast evidence: " + json.dumps(counts["contrast_examples"], ensure_ascii=False))
     cases = set()
 
     def describe(row):
@@ -275,6 +318,9 @@ def comparison_report(evidence):
                      f"relative_gain={row['relative_gain']}, accepted={row['accepted']}, "
                      f"{row['comparison']} reward={row['reward']}")
         for step in row["steps"]:
+            if "inner_feedback" in step:
+                lines.append(f"  Inner feedback seen by agent: {step['inner_feedback']}; "
+                             f"outer feedback: {step['outer_feedback']}")
             lines.append(f"  Turn {step.get('turn')} {step.get('stage')}/{step.get('tool')}: "
                          f"{json.dumps(step.get('effective_changes') or step.get('augmentation'), ensure_ascii=False)} "
                          f"{step.get('outcome')}; parent gain={step.get('gain')}, best_gain={step.get('best_gain')}")
@@ -337,6 +383,9 @@ def diagnose_rollouts(memory, evaluation, model, endpoint, extra_body, output, i
             "(within delta), unreliable or unpaired. Fallback group categories describe baseline "
             "attainment only, not policy wins. Candidate acceptance "
             "is separate. Missing pairs or incomplete groups are weak evidence. Avoid causal claims. "
+            "Judge adaptation using inner feedback only. Outer gains describe generalization. "
+            "Compare successful and failed trajectories and cite opposing cases where available. "
+            "A failed combined patch cannot identify which field caused the effect. "
             "Return one JSON object: problem, observation, hypothesis, suggested_strategy (short strings), "
             "confidence (low/moderate/high), supporting_cases (nonempty array of exact Case labels), "
             "counterexamples (array of other Case labels, possibly empty). Separate observed facts from "
@@ -344,11 +393,25 @@ def diagnose_rollouts(memory, evaluation, model, endpoint, extra_body, output, i
         )},
         {"role": "user", "content": report},
     ]
-    try:
-        reply = call_proposer_llm(messages, model=model, base_url=endpoint, extra_body=extra_body,
-                                  log=output / "llm_calls.jsonl", context={"kind": "trajectory_diagnosis",
-                                                                         "round": index})
+    options = dict(extra_body or {})
+    options["max_tokens"] = max(8192, int(options.get("max_tokens", 0)))
+    errors = []
+    result["diagnosis_errors"] = errors
+    for attempt in (1, 2):
+        try:
+            reply = call_proposer_llm(
+                messages, model=model, base_url=endpoint, extra_body=options.copy(),
+                log=output / "llm_calls.jsonl",
+                context={"kind": "trajectory_diagnosis", "round": index, "attempt": attempt})
+        except RuntimeError as exc:
+            errors.append(str(exc))
+            break
         data = extract_json_object(reply) or {}
+        for key in ("problem", "observation", "hypothesis", "suggested_strategy"):
+            value = data.get(key)
+            if isinstance(value, list) and all(isinstance(s, str) for s in value):
+                data[key] = " ".join(s.strip() for s in value)
+        result["attempts"] = attempt
         if valid_diagnosis(data, cases):
             keys = ("problem", "observation", "hypothesis", "suggested_strategy", "confidence",
                     "supporting_cases", "counterexamples")
@@ -356,7 +419,13 @@ def diagnose_rollouts(memory, evaluation, model, endpoint, extra_body, output, i
         text = data.get("diagnosis")
         if isinstance(text, str) and text.strip():
             return dict(result, status="analyzed", diagnosis=text[:3000])
-        reason = "Invalid diagnosis response"
-    except RuntimeError as exc:
-        reason = str(exc)
-    return dict(result, status="evidence_only", reason=reason)
+        truncated = reply.startswith("Truncated response")
+        errors.append("Output truncated" if truncated else "Invalid diagnosis response")
+        if attempt == 1:
+            if truncated:
+                options["max_tokens"] = max(12288, options["max_tokens"])
+            messages = messages + [{"role": "user", "content": (
+                "The previous response failed: " + errors[-1] + ". Return concise JSON only. "
+                "Use strings of at most 800 characters for the four narrative fields. "
+                "Use exact labels from " + json.dumps(sorted(cases)) + " in disjoint evidence arrays.")}]
+    return dict(result, status="evidence_only", reason=errors[-1])

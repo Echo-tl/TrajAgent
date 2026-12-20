@@ -2,6 +2,7 @@ import json
 import os
 import threading
 import time
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,7 +71,22 @@ def fallback_routes(environ=None):
     return routes
 
 
-def create_with_fallback(request, base_url, budget=None, clients=None, waits=INNER_WAITS):
+def inference_request(request, endpoint, *, thinking):
+    """Apply per-role settings only to the official DeepSeek endpoint."""
+    if urlsplit(endpoint or "").hostname != "api.deepseek.com":
+        return request
+    options = dict(request.get("extra_body") or {})
+    options.pop("temperature", None)
+    options["thinking"] = {"type": "enabled" if thinking else "disabled"}
+    configured = dict(request, extra_body=options)
+    if thinking:
+        configured.pop("temperature", None)
+    else:
+        configured["temperature"] = 0
+    return configured
+
+
+def create_with_fallback(request, base_url, budget=None, clients=None, waits=INNER_WAITS, *, thinking=False):
     """Send a chat request to the primary endpoint, then to each fallback in turn while none has answered.
 
     Endpoint i waits waits[i] seconds and the last endpoint waits[-1], all within the caller's remaining
@@ -98,7 +114,8 @@ def create_with_fallback(request, base_url, budget=None, clients=None, waits=INN
             timeout = min(timeout, deadline - time.monotonic())
         try:
             started = time.monotonic()
-            reply = clients[(url, api_key)].chat.completions.create(**{**request, "model": model}, timeout=timeout)
+            sent = inference_request(dict(request, model=model), url, thinking=thinking)
+            reply = clients[(url, api_key)].chat.completions.create(**sent, timeout=timeout)
             latency = round(time.monotonic() - started, 3)
         except Exception as error:
             retry = any(kind.__name__ in FALLBACK_ERRORS for kind in type(error).__mro__)
@@ -107,6 +124,9 @@ def create_with_fallback(request, base_url, budget=None, clients=None, waits=INN
                 raise
             primary_error = primary_error or type(error).__name__
             continue
+        # Keep the logged request identical to the successful route.
+        request.clear()
+        request.update(sent)
         route = {"fallback_model": model, "primary_error": primary_error} if index else None
         return reply, latency, route
 

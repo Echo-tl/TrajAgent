@@ -92,11 +92,15 @@ class DistilledExperience(CheckedModel):
             "epochs": self.conditions.get("epochs"),
             "action": self.action, "validation_status": self.validation_status, "quality": self.quality,
             "supporting_partitions": self.supporting_partitions,
+            "supporting_seeds": len({e.seed for e in self.supporting_evidence if e.seed is not None}),
             "counterexample_count": len(self.counterexamples),
         }
 
 
-def distilled_trigger(memory):
+def distilled_trigger(memory, triggers=None):
+    if triggers is not None and memory.stage == Stage.OPTIMIZE_PO:
+        from .conditional_policy import signals, memory_trigger
+        return memory_trigger(triggers, signals(memory), memory.last_error_type, memory.repeated_action)
     if memory.problem_type == "stage_entry":
         return None
     if memory.last_error_type:
@@ -210,9 +214,9 @@ class ExperienceMemory:
         state, task, records = read_run(root)
         self.ingest(task, state["run_id"], records, state["config"])
 
-    def retrieve(self, memory):
-        trigger = distilled_trigger(memory)
-        if memory.problem_type == "continue" and not trigger:
+    def retrieve(self, memory, *, triggers=None, mode="legacy", parent_config=None, audit=None):
+        trigger = distilled_trigger(memory, triggers)
+        if memory.problem_type == "continue" and not trigger and audit is None:
             return []
         scope = task_key(memory)
         matches = [entry for entry in self.entries.values()
@@ -232,13 +236,35 @@ class ExperienceMemory:
             seen_problem = any(item.problem_type == memory.problem_type for item in entry.evidence)
             return (relevant, seen_problem, entry.validation_status != "provisional", len(entry.evidence))
 
-        distilled = [entry for entry in (self.distilled if trigger else ())
+        distilled = [entry for entry in self.distilled
                      if (entry.scope.task, entry.scope.dataset, entry.scope.city, entry.scope.model,
                          entry.scope.metric, entry.scope.higher_is_better) == scope
                      and entry.stage == memory.stage
                      and entry.conditions.get("parent_augmentation") == memory.parent_augmentation]
+        def reliability(entry):
+            seeds = {e.seed for e in entry.supporting_evidence if e.seed is not None}
+            return (not entry.counterexamples, entry.supporting_partitions, len(seeds),
+                    len(entry.supporting_evidence), -len(entry.counterexamples))
+
+        def similarity(entry):
+            changes = entry.action.get("changes") or []
+            known = [c for c in changes if c.get("parameter") in (parent_config or {}) and "before" in c]
+            matches = sum(parent_config[c["parameter"]] == c["before"] for c in known)
+            return (matches / max(1, len(changes)), matches, reliability(entry))
+
+        orders = {"legacy": distilled}
+        if trigger or audit is not None:
+            for name, key in (("similarity_first", similarity), ("reliability_first", reliability)):
+                if name == mode or audit is not None:
+                    orders[name] = sorted(distilled, key=key, reverse=True)
+        if audit is not None:
+            audit["eligible"] = len(distilled)
+            audit["ranking_ids"] = {name: [e.experience_id for e in rows[:5]] for name, rows in orders.items()}
+        if memory.problem_type == "continue" and not trigger:
+            return []
+        distilled = orders[mode] if trigger else []
         # Gated rules come first; without a gated catalog the online order is unchanged.
-        return (distilled + sorted(matches, key=priority, reverse=True))[:4]
+        return (distilled + sorted(matches, key=priority, reverse=True))[:5]
 
 
 def experience_feedback(entry, trial, cited, changes=None):

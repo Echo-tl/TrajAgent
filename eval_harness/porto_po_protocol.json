@@ -5,17 +5,15 @@
       10
     ],
     "policy_selection": [
-      20,
-      21
+      10,
+      11,
+      12
     ],
     "final_test": [
       100,
       101,
       102
     ]
-  },
-  "final_budget": {
-    "epochs": 50
   },
   "pilot": {
     "diagnosis": {
@@ -32,17 +30,8 @@
     }
   },
   "formal": {
-    "diagnosis": {
-      "sample_sequences": 20000,
-      "epochs": 20
-    },
-    "policy_selection": {
-      "sample_sequences": 20000,
-      "epochs": 20
-    },
-    "screen": {
-      "sample_sequences": 10000,
-      "epochs": 5
-    }
+    "diagnosis": {},
+    "policy_selection": {},
+    "screen": {}
   }
 }

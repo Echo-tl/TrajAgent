@@ -1,0 +1,35 @@
+{
+  "policy_version": "po-unrestricted-v1",
+  "parent_policy_version": null,
+  "patch_id": null,
+  "max_effective_changes": null,
+  "search_strategy": {
+    "initial": "llm_decide",
+    "improving": "llm_decide",
+    "non_improving": "llm_decide",
+    "final": "llm_decide"
+  },
+  "failure_recovery": {
+    "trigger_after": null,
+    "action": "llm_decide"
+  },
+  "retrieval_triggers": [
+    "regressing",
+    "repeat",
+    "stagnating"
+  ],
+  "experience_selection_mode": "legacy",
+  "skip_repeated_po": true,
+  "avoid_noop_po": true,
+  "da_enabled": true,
+  "da_guidance": "",
+  "allowed_da_operators": null,
+  "skip_repeated_da": false,
+  "system_guidance": "",
+  "tool_description_hint": "",
+  "include_parent_config": true,
+  "include_previous_overrides": false,
+  "recent_trials_window": 3,
+  "po_parent_mode": "fixed_baseline",
+  "experience_top_k": 2
+}

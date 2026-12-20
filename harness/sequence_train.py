@@ -154,7 +154,13 @@ def travel_time(data, cfg, device, weights):
     inner_ids = None
     if "test" not in data["files"]:
         from eval_harness.porto import partitions
-        inner_ids = partitions(Path(args.data_path))["inner"]
+        if data.get("calibration"):
+            train_ids, val_ids = (np.load(data["files"][key], allow_pickle=True)[:, 0].astype(np.int64)
+                                  for key in ("train", "val"))
+            if (len(np.unique(train_ids)) != len(train_ids) or len(np.unique(val_ids)) != len(val_ids)
+                    or np.intersect1d(train_ids, val_ids).size):
+                raise ValueError("Calibration requires unique, disjoint training and validation IDs.")
+        inner_ids = data.get("validation_ids") or partitions(Path(args.data_path))["inner"]
     loaders, args.scaler = load_datadict(args, ("train", "val"), limit, inner_ids=inner_ids)
     model = create_model(args).to(device)
     if any(cfg[k] != v for k, v in args.model_config.items() if k != "pad_token_id"):
@@ -188,7 +194,8 @@ def score_saved(data, cfg, device, seed, checkpoint, final):
     if data["model"] == "TrajGPT":
         from .trajgpt_train import train
         return train(data, cfg, device, False, checkpoint=checkpoint, final=final)
-    model, _, val, test_loader, run, _ = recovery(
+    build = {"TrajBERT": recovery, "DSTPP": generation}[data["model"]]
+    model, _, val, test_loader, run, _ = build(
         data["files"], cfg, data["sample_sequences"], device, data.get("validation_ids"))
     model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
     with torch.no_grad():

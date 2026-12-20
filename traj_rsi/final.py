@@ -31,7 +31,7 @@ def summarize_sequence(scores, suite):
     seeds = sorted(case.seed for case in suite.cases)
     def stats(values):
         return {"mean": mean(values), "std": stdev(values)}
-    names = ("MAE", "RMSE") if suite.model == "TrajBERT" else ("Acc@5",)
+    names = ("MAE", "RMSE") if suite.model in ("TrajBERT", "DSTPP") else ("Acc@5",)
     metrics = {arm: {name: stats([values[seed][name] for seed in seeds]) for name in names}
                for arm, values in scores.items()}
     direction = 1 if suite.higher_is_better else -1
@@ -39,6 +39,25 @@ def summarize_sequence(scores, suite):
                           scores["initial"][s][suite.metric_name]) for s in seeds]
     return dict(scores=scores, metrics=metrics, metric=suite.metric_name,
                 paired_test_gain=stats(gains), memory="initial")
+
+
+def ablation_summary(scores, suite):
+    """Compute paired gains with positive values always denoting improvement."""
+    direction = 1 if suite.higher_is_better else -1
+    metric = suite.metric_name
+    comparisons = {}
+    for left, right in (("A", "B"), ("A", "C"), ("A", "D"), ("B", "D"), ("C", "D")):
+        gains = {seed: direction * (scores[right][seed][metric] - row[metric])
+                 for seed, row in scores[left].items()}
+        comparisons[f"{right}_vs_{left}"] = dict(by_seed=gains, mean=mean(gains.values()),
+                                                   std=stdev(gains.values()))
+    metrics = {}
+    for arm, rows in scores.items():
+        metrics[arm] = {}
+        for name in next(iter(rows.values())):
+            values = [v[name] for v in rows.values()]
+            metrics[arm][name] = dict(mean=mean(values), std=stdev(values))
+    return dict(metric=metric, scores=scores, metrics=metrics, paired_gains=comparisons)
 
 
 def evaluate(args):
@@ -67,18 +86,18 @@ def evaluate(args):
     elif sequence.nested_validation(suite):
         adapter = sequence
         root = sequence.source_dir(args.data_root, suite)
-        # Pilot sequence suites use only seed 10; formal evolution uses both seeds.
-        evolve = read_json(folder / "evolve_suite.json")
-        formal = (len(evolve["cases"]) == 8
-                  and {case["seed"] for case in evolve["cases"]} == {10, 11}
-                  and {case["partition"]["sha256"] for case in evolve["cases"]} ==
-                      {digest_json(group) for group in sequence.partitions(root)["evolve"]}
-                  and evolve == protocol["suites"][0])
+        formal = True
         seeds = {100, 101, 102}
-        name = "test.csv" if suite.model == "TrajGPT" else f"TrajBERT_{suite.dataset}_test.npz"
+        name = sequence.held_out_file(suite.model, suite.dataset)
         test = root / name
     else:
-        raise ValueError("Final evaluation requires MulT-TTE or a nested TrajBERT/TrajGPT workflow.")
+        raise ValueError("Final evaluation requires MulT-TTE or a nested sequence workflow.")
+    evolve = read_json(folder / "evolve_suite.json")
+    outer, = adapter.partitions(root)["evolve"]
+    formal = (formal and evolve == protocol["suites"][0] and len(evolve["cases"]) == 3
+              and {case["seed"] for case in evolve["cases"]} == {10, 11, 12}
+              and all(case["partition"]["sha256"] == digest_json(outer)
+                      and case["partition"]["user_ids"] == outer for case in evolve["cases"]))
     if (suite.purpose != "final_test" or not formal
             or {case.seed for case in suite.cases} != seeds or len(suite.cases) != len(seeds)
             or suite.model_dump(mode="json") != protocol["suites"][-1]
@@ -92,8 +111,12 @@ def evaluate(args):
     if (policies["initial"].policy_version != result["initial_policy"]
             or policies["frozen"].policy_version != result["active_policy"]):
         raise ValueError("Policy version mismatch.")
-    memory = folder / "initial_memory.json" if snapshot("initial_memory") is not None else None
-    snapshot("frozen_memory")
+    memories = {key: snapshot(key + "_memory") for key in policies}
+    ablation = getattr(args, "ablation", False)
+    arms = {"initial": ("initial", "initial"), "frozen": ("frozen", "initial")}
+    if ablation:
+        arms = {"A": ("initial", "initial"), "B": ("frozen", "initial"),
+                "C": ("initial", "frozen"), "D": ("frozen", "frozen")}
     output = folder / "final"
     test_hash = digest_file(test)
     if travel:
@@ -106,7 +129,13 @@ def evaluate(args):
             raise ValueError("Invalid or overlapping Porto test IDs.")
     output.mkdir(exist_ok=False)
     scores = {}
-    for arm, policy in policies.items():
+    plan = {arm: dict(policy=p, memory=m) for arm, (p, m) in arms.items()}
+    write_json(output / "plan.json", plan)
+    for arm, (policy_key, memory_key) in arms.items():
+        policy = policies[policy_key]
+        memory = folder / (memory_key + "_memory.json") if memories[memory_key] is not None else None
+        if snapshot(memory_key + "_memory") != memories[memory_key]:
+            raise ValueError("Memory changed during final evaluation.")
         options = argparse.Namespace(
             suite=folder / "final_suite.json", backend="real", data_root=args.data_root,
             gpu_id=protocol["device"], version=policy.policy_version, mock_fault=None,
@@ -120,7 +149,15 @@ def evaluate(args):
                 or digest_file(test) != test_hash):
             raise ValueError(f"Invalid final evaluation: {directory}")
         scores[arm] = {c["seed"]: c["test_metrics"] for c in cases}
-    summary = dict(summarize(scores) if travel else summarize_sequence(scores, suite), test_sha256=test_hash)
+    if ablation:
+        summary = ablation_summary(scores, suite)
+        summary["arms"] = plan
+        summary["same_policy"] = policies["initial"] == policies["frozen"]
+        summary["same_memory_entries"] = ((memories["initial"] or {}).get("entries", []) ==
+                                          (memories["frozen"] or {}).get("entries", []))
+    else:
+        summary = summarize(scores) if travel else summarize_sequence(scores, suite)
+    summary["test_sha256"] = test_hash
     write_json(output / "comparison.json", summary)
     write_json(args.workflow, {**result, "final_test_run": True, "final_comparison": "final/comparison.json"})
     print(summary)
@@ -130,6 +167,8 @@ def evaluate(args):
 def main():
     load_dotenv_file()
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ablation", action="store_true",
+                        help="Run all four policy/memory combinations in one sealed evaluation.")
     parser.add_argument("--workflow", required=True, type=Path)
     parser.add_argument("--data-root", required=True, type=Path)
     parser.add_argument("--llm-base-url", default=os.environ.get("TRAJAGENT_LLM_BASE_URL"))

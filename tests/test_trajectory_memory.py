@@ -99,3 +99,59 @@ def test_diagnosis_fallback(monkeypatch, workspace):
     result = tm.diagnose_rollouts(memory, "run", "offline", None, {}, workspace, 1)
     assert result["status"] == "evidence_only"
     assert result["evidence"]["groups"][0]["category"] == "Negative"
+
+
+def test_diagnosis_retries_truncation_and_normalizes_list(monkeypatch, workspace):
+    budgets = []
+    def respond(messages, **kwargs):
+        budgets.append(kwargs["extra_body"]["max_tokens"])
+        if len(budgets) == 1:
+            return "Truncated response (finish_reason=length)."
+        return json.dumps(dict(problem="p", observation="obs", hypothesis="h",
+                               suggested_strategy=["compare", "then refine"], confidence="low",
+                               supporting_cases=["I1"], counterexamples=[]))
+
+    monkeypatch.setattr(tm, "call_proposer_llm", respond)
+    monkeypatch.setattr(tm, "comparison_report", lambda _: ("report", {}, {"I1"}))
+    memory = SimpleNamespace(groups=lambda _: [{}], task={}, delta=1)
+    result = tm.diagnose_rollouts(memory, "run", "offline", None, {}, workspace, 1)
+    assert budgets == [8192, 12288]
+    assert result["diagnosis"]["suggested_strategy"] == "compare then refine"
+    assert result["diagnosis_errors"] == ["Output truncated"]
+
+
+def test_contrast_requires_same_parent_and_keeps_both_feedbacks():
+    def row(index, parent, gain):
+        outcome = "improved" if gain > 0 else "regressed"
+        step = dict(stage="po", tool="try_parameters", turn=1, augmentation=None,
+                    parent_config_sha256=parent, effective_changes=[{"parameter": "x", "after": 2}],
+                    outcome=outcome, gain=gain, validation=2+gain,
+                    inner_feedback={"gain": 1}, outer_feedback={"gain": gain}, feedback_consistent=gain > 0)
+        return dict(id=index, role="initial", comparison="unpaired", steps=tm.compact_steps([step], 2, 1))
+
+    rows = [row(1, "a", 1), row(2, "b", -1)]
+    assert not tm.contrast_examples([dict(current=rows)])["opposite_outcomes_same_edit"]
+    rows.append(row(3, "a", -1))
+    examples = tm.contrast_examples([dict(current=rows)])
+    assert examples["disagreement_count"] == 2
+    positive, negative = examples["opposite_outcomes_same_edit"][0]
+    assert positive["trajectory"] == "I1" and negative["trajectory"] == "I3"
+    assert negative["inner"]["gain"] == 1 and negative["outer"]["gain"] == -1
+
+
+def test_activation_observes_actual_context():
+    from harness.schemas import OptimizerPolicy
+    from traj_rsi.evolution import policy_activation
+
+    parent = OptimizerPolicy(policy_version="v1")
+    candidate = OptimizerPolicy(policy_version="v2", recent_trials_window=6, experience_top_k=4,
+                                skip_repeated_po=True, po_parent_mode="best_overall")
+    cases = [dict(case_id="case1", policy_contexts=[
+        dict(stage_name="optimize_po", records=4, recent=4, available=1, injected=1)],
+        tool_failures={"po_duplicate": 1},
+        po_trials=[dict(exp_id="a"), dict(exp_id="b", parent_exp_id="a")])]
+    observed = policy_activation(parent, candidate, cases)
+    assert observed["recent_trials_window"]["events"] == 1
+    assert observed["experience_top_k"]["events"] == 0
+    assert "skip_repeated_po" not in observed
+    assert observed["po_parent_mode"]["events"] == 1

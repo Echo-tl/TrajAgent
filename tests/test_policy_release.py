@@ -46,7 +46,7 @@ def run_drill(root):
         return read_json(path)
 
     patch = propose(DiagnosticReport.model_validate(diagnosis_input()), suites["selection"],
-                    INITIAL_POLICY, AcceptanceCriteria(min_mean_net_validation_gain=0.01), avoid_noop=True)
+                    INITIAL_POLICY, AcceptanceCriteria(min_mean_net_validation_gain=0.01))
     write_json(root / "patch.json", patch.model_dump(mode="json"))
     write_json(root / "stable_policy.json", INITIAL_POLICY.model_dump(mode="json"))
     write_json(root / "candidate_policy.json", patch.changes.model_dump(mode="json"))
@@ -111,7 +111,7 @@ class PolicyReleaseTest(unittest.TestCase):
         self.assertEqual(result["first_process"]["policy_version"], result["rollback"]["from_policy_version"])
         self.assertGreater(result["first_process"]["policy_checks"], 0)
         self.assertEqual(result["second_process"]["policy_version"], INITIAL_POLICY.policy_version)
-        self.assertEqual(result["second_process"]["policy_checks"], 0)
+        self.assertGreater(result["second_process"]["policy_checks"], 0)
 
     def test_single_case_regression_triggers_rollback_even_when_mean_passes(self):
         with tempfile.TemporaryDirectory() as folder:

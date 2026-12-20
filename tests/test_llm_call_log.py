@@ -77,7 +77,7 @@ def test_inner_decisions_are_written_next_to_the_trace():
 
 def test_proposer_call_is_logged_with_round_and_slot():
     from traj_rsi.proposer import call_proposer_llm
-    module, _ = fake_openai('{"rationale": "r", "expected_effect": "e", "changes": {"avoid_noop_po": true}}')
+    module, _ = fake_openai('{"rationale": "r", "expected_effect": "e", "changes": {"experience_top_k": 3}}')
     with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {"openai": module}):
         log = Path(folder) / "llm_calls.jsonl"
         text = call_proposer_llm([{"role": "user", "content": "P"}], model="fixture-model", base_url="http://local",

@@ -88,7 +88,7 @@ def harness_source():
         if path.is_file() and path.suffix in (".py", ".json", ".yaml", ".yml")
         and excluded.isdisjoint(path.relative_to(REPO).parts)
     ]
-    files.append(CATALOG_PATH)
+    files.extend([CATALOG_PATH, SKILL / "specs/training_budgets.json", REPO / "eval_harness/porto_po_protocol.json"])
     files.extend(SKILL.rglob("*.md"))
     hashes = {}
     for path in sorted(files):

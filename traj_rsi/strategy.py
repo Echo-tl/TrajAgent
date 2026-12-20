@@ -53,57 +53,25 @@ class PolicyPatch(CheckedModel):
 
 
 def propose(report: DiagnosticReport, suite, parent: OptimizerPolicy, criteria: AcceptanceCriteria,
-            history=(), *, avoid_noop=False):
+            history=()):
     scope = {"task": suite.task, "dataset": suite.dataset, "city": suite.city, "model": suite.model,
              "metric": suite.metric_name, "higher_is_better": suite.higher_is_better}
     finding = next((entry for entry in report.findings
                     if entry.diagnostic_id.startswith("multi_parameter_regression-")
                     and entry.module == "po_proposal" and entry.stage == "optimize_po"
                     and entry.llm_model == suite.llm_model and entry.scope.model_dump() == scope
-                    and entry.supporting_partitions >= 2 and entry.evidence), None)
+                    and max(entry.supporting_partitions, entry.supporting_seeds) >= 2 and entry.evidence), None)
     if finding is None:
         raise ValueError("No matching multi-parameter regression diagnosis supports a PO patch.")
     suite_hash = digest_json(suite.model_dump(mode="json"))
     relevant = [item for item in history if item["selection_suite_sha256"] == suite_hash]
     tried = {item["policy_rule"] for item in relevant if item["parent_policy_version"] == parent.policy_version}
     feedback = relevant[-1] if relevant else None
-    noop_failures = sum(
-        (item.get("candidate_tool_failures") or {}).get("po_no_change", 0)
-        for item in relevant
-        if item["parent_policy_version"] == parent.policy_version
-        and item.get("acceptance_status") == "rejected"
-    )
-    if avoid_noop:
-        rule = "single_change_avoid_noop"
-        if parent.avoid_noop_po or rule in tried:
-            return None
-        change = {"max_effective_changes": 1, "avoid_noop_po": True}
-        reason = "Test isolated parameter changes with explicit parent-value and prior-attempt guidance."
-        expected = "Reduce no-op proposals while preserving gains from isolated changes."
-    elif parent.max_effective_changes is None and "single_change" not in tried:
+    if parent.max_effective_changes is None and "single_change" not in tried:
         rule = "single_change"
         change = {"max_effective_changes": 1}
         reason = finding.observation
         expected = "Test whether isolated changes improve validation Recall@5."
-    elif noop_failures > 0 and not parent.avoid_noop_po and "single_change_avoid_noop" not in tried:
-        rule = "single_change_avoid_noop"
-        change = {"max_effective_changes": 1, "avoid_noop_po": True}
-        reason = (f"Previous round was rejected with {noop_failures} po_no_change tool failure(s). "
-                  "Add explicit parent-value and prior-attempt guidance while keeping single-parameter isolation.")
-        expected = "Eliminate no-op proposals caused by the single-change guard while preserving validation gains."
-    elif not parent.skip_repeated_po and "skip_repeated_po" not in tried:
-        rule = "skip_repeated_po"
-        change = {"skip_repeated_po": True}
-        observed = (feedback or {}).get("active_repeated_trials")
-        reason = (f"Previous round was {feedback['acceptance_status']}. " if feedback else "")
-        reason += (f"The active arm repeated {observed} effective PO configurations. " if observed is not None else "")
-        repeated = [entry.diagnostic_id for entry in report.findings
-                    if entry.diagnostic_id.startswith("repeated_non_improving_action-")
-                    and entry.llm_model == suite.llm_model and entry.scope.model_dump() == scope]
-        reason += (f"Diagnosis reports {len(repeated)} recurring repeated non-improving action finding(s). "
-                   if repeated else "")
-        reason += "Evaluate a separate constraint that preserves budget for unexplored configurations."
-        expected = "Test whether skipping already evaluated configurations improves validation within the same budget."
     else:
         return None
     patch_key = digest_json([parent.policy_version, finding.model_dump(mode="json"), suite_hash,
@@ -186,6 +154,20 @@ def parent_signatures_match(left_sig, right_sig):
     return left_sig is not None and left_sig == right_sig
 
 
+def paired_parents_match(left, right, policies):
+    dynamic = any(
+        policy.get("po_parent_mode") == "best_overall" or
+        any(c.get("resolved", {}).get("parent_mode") == "best_overall" for c in row.get("policy_contexts", []))
+        for policy, row in zip(policies, (left, right))
+    )
+    if not dynamic:
+        return parent_signatures_match(parent_signature(left), parent_signature(right))
+    baseline = initial_parent_signature(left)
+    return (parent_signatures_match(baseline, initial_parent_signature(right))
+            and all(t["parent_sessions_sha256"] == baseline[0]
+                    for row in (left, right) for t in row["po_trials"]))
+
+
 def count_repeated_trials(case):
     completed = [(trial["parent_exp_id"], digest_json(trial["effective_changes"])) for trial in case["po_trials"]
                  if trial["status"] == "success" and trial["effective_changes"] is not None]
@@ -250,6 +232,11 @@ def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
                       if all(v is not None and isfinite(v) for v in (left_base, right_base, gain)) else None)
         if base_delta is None:
             reasons.append(f"{case_id}: missing or invalid baseline or validation score.")
+        if left.get("baseline_weights_sha256") or right.get("baseline_weights_sha256"):
+            if (not right.get("baseline_reused") or not left.get("baseline_weights_sha256")
+                    or left["baseline_weights_sha256"] != right.get("baseline_weights_sha256")
+                    or base_delta != 0):
+                reasons.append(f"{case_id}: shared baseline weights or scores differ.")
         net_gain = gain - base_delta if base_delta is not None else None
         if base_delta is not None:
             baseline_deltas.append(base_delta)
@@ -279,14 +266,8 @@ def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
                         reasons.append(f"{case_id}: executed stages disagree with DA policy.")
             if not left.get("baseline_signature") or left["baseline_signature"] != right.get("baseline_signature"):
                 reasons.append(f"{case_id}: joint arms require identical baseline configuration and data.")
-        elif patch.changes.po_parent_mode == "best_overall":
-            baseline_parent = initial_parent_signature(left)
-            if not parent_signatures_match(baseline_parent, initial_parent_signature(right)):
-                reasons.append(f"{case_id}: PO did not start from the same baseline configuration and data.")
-        else:
-            baseline_parent = parent_signature(left)
-            if not parent_signatures_match(baseline_parent, parent_signature(right)):
-                reasons.append(f"{case_id}: PO did not use the same fixed parent configuration and data.")
+        elif not paired_parents_match(left, right, (parent, candidate_policy or {})):
+            reasons.append(f"{case_id}: PO parent configuration or data differs across paired arms.")
 
     paired_ids = [pair["case_id"] for pair in comparison["pairs"]]
     previous = reliability_totals(by_case[key] for key in paired_ids)
@@ -317,8 +298,10 @@ def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
             positive = sum(gain > 0 for gain in net_gains)
             result["positive_case_fraction"] = positive / len(net_gains)
             result["positive_case_metric"] = "net_validation_gain"
-            if result["positive_case_fraction"] < 0.5:
-                reasons.append(f"Only {positive}/{len(net_gains)} cases improved. Minimum positive-case fraction is 0.5.")
+            minimum = 2 / 3 if shared_evolve and len(net_gains) == 3 else 0.5
+            result["minimum_positive_fraction"] = minimum
+            if result["positive_case_fraction"] < minimum:
+                reasons.append(f"Only {positive}/{len(net_gains)} cases improved. Minimum positive-case fraction is {minimum:g}.")
 
     if not reasons:
         result["acceptance_status"] = "accepted"

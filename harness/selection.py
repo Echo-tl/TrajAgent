@@ -69,6 +69,9 @@ def validate_parameters(entry, overrides):
     unknown = overrides.keys() - parameters.keys()
     if unknown:
         raise ValueError(f"Unknown parameter(s): {', '.join(sorted(unknown))}.")
+    for key in overrides:
+        if not parameters[key].get("tunable", True):
+            raise ValueError(f"{key} is fixed by the training budget.")
     values = {name: spec["default"] for name, spec in parameters.items()}
     values.update(overrides)
     for name, spec in parameters.items():
@@ -97,6 +100,15 @@ def validate_catalog(catalog):
     if catalog["schema_version"] != 2:
         raise ValueError("Expected catalog version 2.")
 
+    from .budgets import registry
+    plans = registry()
+    for name, entry in catalog["models"].items():
+        if entry.get("skill_enabled", True) and entry.get("harness"):
+            if set(plans.get(name, {})) != set(entry["harness"]["datasets"]):
+                raise ValueError(f"Training budget coverage mismatch: {name}")
+            if entry["harness"]["backend"] != "libcity_trajectory" and any(
+                    plan.split is None for plan in plans[name].values()):
+                raise ValueError(f"Missing split registration: {name}")
     if not load_profiles(catalog):
         raise ValueError("Catalog has no registered Harness routes.")
 
@@ -143,7 +155,7 @@ def validate_catalog(catalog):
                                     if kw.arg == "default":
                                         configured[flag.value[2:]] = ast.literal_eval(kw.value)
                 configured["batch_size"] = defaults["batch_size"]
-                if entry["training_defaults"]["epochs"] != configured["epochs"]:
+                if entry["upstream_epochs"] != configured["epochs"]:
                     raise ValueError("MulT-TTE epoch budget differs from main.py.")
         elif name == "LIMP":
             # Read the literal defaults without importing the legacy LLM stack.
@@ -198,7 +210,7 @@ def validate_harness_entry(name, entry, profile, defaults):
     metric = entry["metric"]
     if (metric["name"], metric["higher_is_better"]) != (profile["metric_name"], profile["higher_is_better"]):
         raise ValueError(f"{name}: execution route metric differs from the model metric.")
-    parameter_schema(model_profile).model_validate(defaults)
+    parameter_schema(model_profile, include_fixed=True).model_validate(defaults)
     task = TaskSpec(task=entry["task"], model=name, dataset=route["datasets"][0], city="Unknown",
                     mode="baseline", metric_name=profile["metric_name"], higher_is_better=profile["higher_is_better"])
     config = RunConfig(python=Path(sys.executable), formatted_input=ROOT, runs_dir=ROOT)
@@ -225,6 +237,8 @@ def validate_selection(catalog, payload, overrides=None):
     entry = catalog["models"].get(selected.model)
     if entry is None or selected.task != entry["task"]:
         raise ValueError(f"Unknown model for task: {selected.model} / {selected.task}.")
+    if not entry.get("skill_enabled", True):
+        raise ValueError(f"Model temporarily disabled in Skill: {selected.model}")
     route = entry["harness"]
     is_runnable = route is not None and selected.dataset in route["datasets"] and selected.mode in route["modes"]
     if isinstance(result, RunnableSelection):
@@ -262,6 +276,8 @@ def select_from_query(query: str, provider: ModelProvider, catalog, timeout=None
     validate_catalog(catalog)
     routes = {}
     for name, entry in catalog["models"].items():
+        if not entry.get("skill_enabled", True):
+            continue
         route = entry["harness"]
         routes[name] = {
             "task": entry["task"],

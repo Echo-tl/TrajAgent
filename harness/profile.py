@@ -65,10 +65,12 @@ def load_profile(task, dataset, model, catalog=None, *, mode=None):
     return profile, selected
 
 
-def parameter_schema(profile):
+def parameter_schema(profile, *, include_fixed=False):
     fields = {}
     types = {"int": int, "float": float, "str": str}
     for name, spec in profile["parameters"].items():
+        if not include_fixed and not spec.get("tunable", True):
+            continue
         kind = types[spec["type"]]
         limits = {key: spec[key] for key in ("gt", "ge", "lt", "le") if key in spec}
         annotation = Literal[tuple(spec["choices"])] if "choices" in spec else kind

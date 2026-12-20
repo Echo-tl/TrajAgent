@@ -52,6 +52,9 @@ def collect_case(root, case, suite, seconds, error=None):
         "case_id": case.case_id, "seed": case.seed, "partition_sha256": case.partition.sha256,
         "run_id": root.name, "run_dir": str(root), "seconds": round(seconds, 3), "error": error,
         "completed": error is None, "status": "failed" if error else "done",
+        "baseline_reused": any(e["event"] == "baseline_reused" for e in events),
+        "baseline_weights_sha256": next((e["weights_sha256"] for e in events
+                                         if e["event"] in ("baseline_created", "baseline_reused")), None),
         "train_attempts": sum(e["event"] == "training_start" for e in events),
         "successful_trainings": sum(entry["status"] == "success" for entry in ledger),
         "tool_calls": sum(e["event"] == "tool_start" for e in events),
@@ -62,6 +65,7 @@ def collect_case(root, case, suite, seconds, error=None):
         "training_failures": sum(entry["status"] in ("train_failed", "timeout") for entry in ledger),
         "retrieval_hits": sum(bool(event.get("items")) for event in events if event["event"] == "experience_retrieval"),
         "experience_steps": experience_steps(events),
+        "policy_contexts": [e for e in events if e["event"] == "policy_context"],
         "da_trials": [
             {"exp_id": entry["exp_id"], "status": entry["status"], "augmentation": entry.get("augmentation"),
              "validation": (entry.get("validation") or {}).get(suite.metric_name)}

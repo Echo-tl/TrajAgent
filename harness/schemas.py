@@ -1,6 +1,6 @@
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Literal, Optional, Tuple
+from typing import Annotated, Union, Any, Dict, Literal, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -48,14 +48,66 @@ LegacyDAOperatorName = Literal[LEGACY_DA_OPERATOR_NAMES]
 PolicyDAOperatorName = Literal[LEGACY_DA_OPERATOR_NAMES + PAPER_DA_OPERATOR_NAMES]
 
 
+ChangeCount = Annotated[int, Field(strict=True, ge=1, le=5)]
+Trigger = Literal["initial", "improving", "non_improving", "regressing", "stagnating", "repeat"]
+
+
+class ChangeLimits(CheckedModel):
+    default: Optional[ChangeCount] = None
+    initial: Optional[ChangeCount] = None
+    improving: Optional[ChangeCount] = None
+    non_improving: Optional[ChangeCount] = None
+    regressing: Optional[ChangeCount] = None
+    final: Optional[ChangeCount] = None
+
+
+class SearchStrategy(CheckedModel):
+    initial: Literal["llm_decide", "explore", "experience_guided", "conservative"] = "llm_decide"
+    improving: Literal["llm_decide", "continue_direction", "local_refine", "explore"] = "llm_decide"
+    non_improving: Literal["llm_decide", "adjust_direction", "switch_parameter", "local_refine"] = "llm_decide"
+    final: Literal["llm_decide", "exploit_best", "verify_best", "explore"] = "llm_decide"
+
+
+class FailureRecovery(CheckedModel):
+    trigger_after: Optional[Annotated[int, Field(strict=True, ge=1, le=3)]] = None
+    action: Literal["llm_decide", "revert_best", "switch_parameter", "reduce_step"] = "llm_decide"
+
+
 class OptimizerPolicy(CheckedModel):
     policy_version: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     parent_policy_version: Optional[str] = None
     patch_id: Optional[str] = None
     # PO guardrails
-    max_effective_changes: Optional[int] = Field(default=None, ge=1, le=5)
-    skip_repeated_po: bool = False
-    avoid_noop_po: bool = False
+    max_effective_changes: Optional[Union[ChangeCount, ChangeLimits]] = None
+    search_strategy: SearchStrategy = Field(default_factory=SearchStrategy)
+    failure_recovery: FailureRecovery = Field(default_factory=FailureRecovery)
+    retrieval_triggers: Tuple[Trigger, ...] = ("regressing", "repeat", "stagnating")
+    experience_selection_mode: Literal["legacy", "similarity_first", "reliability_first"] = "legacy"
+
+    @model_validator(mode="after")
+    def check_conditional_policy(self):
+        if len(set(self.retrieval_triggers)) != len(self.retrieval_triggers):
+            raise ValueError("Repeated retrieval trigger.")
+        self.retrieval_triggers = tuple(sorted(self.retrieval_triggers))
+        recovery = self.failure_recovery
+        if (recovery.trigger_after is None) != (recovery.action == "llm_decide"):
+            raise ValueError("Set recovery threshold and action together, or use null and llm_decide.")
+        return self
+
+    # Keep legacy snapshots readable, but enforce all PO invariants on load.
+    skip_repeated_po: Literal[True] = Field(default=True, frozen=True)
+    avoid_noop_po: Literal[True] = Field(default=True, frozen=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def upgrade_po_guards(cls, data):
+        if isinstance(data, dict):
+            data = dict(data)
+            for field in ("skip_repeated_po", "avoid_noop_po", "include_parent_config"):
+                if data.get(field) is False:
+                    data[field] = True
+        return data
+
     # DA guardrails & guidance
     da_enabled: bool = Field(default=True, strict=True)
     da_guidance: str = Field(default="", max_length=600)
@@ -64,7 +116,7 @@ class OptimizerPolicy(CheckedModel):
     # Prompt & context assembly
     system_guidance: str = Field(default="", max_length=1200)
     tool_description_hint: str = Field(default="", max_length=400)
-    include_parent_config: bool = True
+    include_parent_config: Literal[True] = Field(default=True, frozen=True)
     include_previous_overrides: bool = False
     recent_trials_window: int = Field(default=3, ge=1, le=10)
     # Orchestration & experience memory
@@ -84,6 +136,7 @@ class RunConfig(CheckedModel):
     formatted_input: Path
     runs_dir: Path
     epochs: int = Field(default=1, ge=1)
+    calibration: bool = Field(default=False, exclude_if=lambda v: not v)
     early_stopping_patience: Optional[int] = Field(default=None, ge=1, exclude_if=lambda v: v is None)
     seed: int = Field(default=0, ge=0, le=2**32 - 1)
     gpu_id: Optional[int] = Field(default=None, ge=0)

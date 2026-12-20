@@ -1,5 +1,7 @@
 # MulT-TTE｜出行时间估计
 
+> [TrajRSI 训练预算](../../specs/training_budgets.json) · Porto 校准上限 60，预筛 5，正式 20，终测 50，早停 10。成都校准上限 60，单次正式 50，早停 10，暂未接入演化。成都原始 train/val/test 各有 85,213 / 11,033 / 10,986 个唯一 ID，训练与验证、训练与测试、验证与测试分别重叠 408 / 183 / 175 个 ID。新版自动选择 _splits_v2 下按原始 ID 隔离的成都副本，训练 94,717 条、验证 11,742 条、测试 11,911 条。历史仅处理训练与验证的副本不足以证明测试独立。
+
 **本轮实验**　出行时间估计 · 主指标 `MAE` ↓。Porto 使用 val.npy 中的四组外层行程，封存 test.npy。
 
 **建议分区单位**　行程轨迹组。按完整行程 ID 分组，路段、行程特征和时长标签随行程一起划分，按秒计算误差。
@@ -50,9 +52,9 @@ python cli.py run --model MulT-TTE --dataset porto --data-root ../data --mode ba
 python cli.py run --model MulT-TTE --dataset chengdu --data-root ../data --mode po --stage-turns 2
 ```
 
-每个训练进程默认最多 50 轮，`--epochs` 覆盖上限。按验证 MAE 选择最佳轮次。默认不设置墙钟截止时间，`--timeout` 控制单次训练秒数，`--total-time` 控制整个运行的秒数。小样本联调可加 `--sample-sequences 8 --epochs 1`。
+单次训练默认 Porto 20 轮、成都 50 轮，`--epochs` 覆盖上限。按验证 MAE 选择最佳轮次。默认不设置墙钟截止时间，`--timeout` 控制单次训练秒数，`--total-time` 控制整个运行的秒数。小样本联调可加 `--sample-sequences 8 --epochs 1`。
 
-PO 可调整 lr、batch_size、patience、beta、mask_rate 和 loss_val。网络结构沿用作者配置。无底座模型时使用预设提案，指定 `--llm-model` 可使用已配置的模型服务。不支持 DA 和 Joint76。仅 Porto 支持 PO 外层演化。
+PO 可调整 lr、batch_size、beta、mask_rate 和 loss_val。网络结构沿用作者配置。无底座模型时使用预设提案，指定 `--llm-model` 可使用已配置的模型服务。不支持 DA 和 Joint76。仅 Porto 支持 PO 外层演化。
 
 ## Porto 策略演化
 
@@ -62,9 +64,9 @@ PO 可调整 lr、batch_size、patience、beta、mask_rate 和 loss_val。网络
 python cli.py evolve --query "用 MulT-TTE 在 Porto 做行程时间估计，仅用 PO 优化 MAE" --llm-model MODEL --data-root DATA --gpu-id 0 --rounds 2 --pilot
 ```
 
-- 独立 baseline 和正式终测使用全量 train.npy。演化时按路段数量与行程时间的分位数组合分层，固定种子 42 生成嵌套子集，各策略共享样本。对 val.npy 的轨迹 ID 排序后用种子 42 打乱，60% 用于早停、选权重和 PO 参数，其余 40% 分成四个演进分区。诊断与正式配对使用种子 20、21，预筛轮换两个分区，各取一个种子。每轮从三个提案选一个进行配对，接受后复用执行轨迹。
+- 新版独立 baseline、校准和正式比较均默认使用 20,000 条，预筛 10,000 条，终测全量。演化时按路段数量与行程时间的分位数组合分层，固定种子 42 生成嵌套子集，各策略共享样本。对 val.npy 的轨迹 ID 排序后用种子 42 打乱，60% 用于早停、选权重和 PO 参数，其余 40% 分成四个演进分区。诊断与正式配对使用种子 20、21，预筛轮换两个分区，各取一个种子。每轮从三个提案选一个进行配对，接受后复用执行轨迹。
 - MAE 原始增益按父策略减候选计算。平均净增益至少 1 秒，单案例原始退步最多 3 秒。其余条件见 [Selector 固定单参数门控](../../SKILL.md#selector-固定单参数门控)。
-- 采样及预筛预算见 `eval_harness/porto_po_protocol.json`，可用 `--comparison-max-epochs` 和 `--comparison-patience` 覆盖。正式运行去掉 `--pilot`，两档每次均最多 2 个 PO 决策。只有正式档允许终测。
+- 采样规模见 `eval_harness/porto_po_protocol.json`，可用 `--comparison-max-epochs` 和 `--comparison-patience` 覆盖。正式运行去掉 `--pilot`，两档每次均最多 2 个 PO 决策。只有正式档允许终测。
 
 | 阶段 | pilot 样本 × Epoch 上限 | 正式样本 × Epoch 上限 |
 |---|---|---|

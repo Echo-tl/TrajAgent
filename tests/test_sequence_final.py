@@ -14,7 +14,8 @@ from traj_rsi.evolution import save_suite_paths
 
 
 @pytest.mark.parametrize("model", ["TrajBERT", "TrajGPT"])
-def test_frozen_sequence_final(model, tmp_path, monkeypatch):
+@pytest.mark.parametrize("ablation", [False, True])
+def test_frozen_sequence_final(model, tmp_path, monkeypatch, ablation):
     bert = model == "TrajBERT"
     dataset = "porto" if bert else "geolife"
     task = TaskSpec(task="Trajectory_Recovery" if bert else "Trajectory_Generation",
@@ -46,7 +47,7 @@ def test_frozen_sequence_final(model, tmp_path, monkeypatch):
     protocol = dict(suites=[suite.model_dump(mode="json") for suite in suites[1:]],
                     source=harness_source(), endpoint_hash=digest_json("example"), device=None)
     snapshots = dict(initial_policy=policies["initial"], frozen_policy=policies["frozen"],
-                     initial_memory=None, frozen_memory=None, protocol=protocol,
+                     initial_memory=None, frozen_memory={"entries": []}, protocol=protocol,
                      final_suite=suites[-1].model_dump(mode="json"))
     for name, value in snapshots.items():
         write_json(workflow / (name + ".json"), value)
@@ -54,13 +55,15 @@ def test_frozen_sequence_final(model, tmp_path, monkeypatch):
     write_json(manifest, dict(completed=True, final_test_run=False, initial_policy="initial",
                              active_policy="frozen",
                              freeze={name: digest_json(value) for name, value in snapshots.items()}))
-    opts = SimpleNamespace(workflow=manifest, data_root=data_root, llm_base_url="example")
+    opts = SimpleNamespace(ablation=ablation, workflow=manifest, data_root=data_root, llm_base_url="example")
     with pytest.raises(ValueError, match="completed frozen workflow"):
         evaluate_suite(SimpleNamespace(suite=workflow / "final_suite.json", backend="real"))
 
     calls = []
     def fake_evaluate(options, policy):
         assert options.sealed_final and options.save_weights
+        expected = workflow / "frozen_memory.json" if len(calls) >= 2 else None
+        assert options.distilled_experiences == expected
         calls.append(policy.policy_version)
         value = 2.0 if bert else 0.5
         if policy.policy_version == "frozen":
@@ -77,13 +80,18 @@ def test_frozen_sequence_final(model, tmp_path, monkeypatch):
     write_json(workflow / "frozen_policy.json", policies["frozen"])
 
     result = final.evaluate(opts)
-    assert calls == ["initial", "frozen"]
-    assert result["paired_test_gain"]["mean"] == pytest.approx(1.0 if bert else 0.2)
+    assert calls == ["initial", "frozen"] * (2 if ablation else 1)
+    if ablation:
+        assert set(result["scores"]) == set("ABCD")
+        assert result["paired_gains"]["D_vs_B"]["mean"] == 0
+        assert result["paired_gains"]["D_vs_A"]["mean"] == pytest.approx(1.0 if bert else 0.2)
+    else:
+        assert result["paired_test_gain"]["mean"] == pytest.approx(1.0 if bert else 0.2)
     assert final.read_json(manifest)["final_test_run"] is True
 
     with pytest.raises(ValueError, match="already started"):
         final.evaluate(opts)
-    assert calls == ["initial", "frozen"]
+    assert calls == ["initial", "frozen"] * (2 if ablation else 1)
 
 
 def test_only_winner_passed_to_sealed_inference(tmp_path):

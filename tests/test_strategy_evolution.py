@@ -104,9 +104,7 @@ class StrategyEvolutionTest(unittest.TestCase):
             following = propose(DiagnosticReport(schema_version=1, findings=[proposal.diagnostic]),
                                 selection, active_policy(registry), proposal.validation_criteria,
                                 prior_feedback(registry))
-            self.assertEqual(following.rule, "skip_repeated_po")
-            self.assertEqual(following.changes.max_effective_changes, 1)
-            self.assertEqual(following.parent_policy_version, proposal.changes.policy_version)
+            self.assertIsNone(following)
 
     def test_two_rounds_use_saved_rejection_and_respect_budget(self):
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()):
@@ -114,7 +112,7 @@ class StrategyEvolutionTest(unittest.TestCase):
             diagnostic = root / "diagnosis.json"
             diagnostic.write_text(json.dumps(diagnosis_input()), encoding="utf-8")
             command = ["--diagnosis-report", str(diagnostic), "--rounds", "2"]
-            for budget, expected_rounds, stop in ((32, 2, "consecutive_rejections"), (16, 1, "train_budget")):
+            for budget, expected_rounds, stop in ((32, 1, "no_new_candidate"), (16, 1, "train_budget")):
                 out = root / str(budget)
                 self.assertEqual(main([*command, "--max-train-calls", str(budget), "--output-dir", str(out)]), 0)
                 path = next(out.glob("mock/studies/*/study.json"))
@@ -123,19 +121,15 @@ class StrategyEvolutionTest(unittest.TestCase):
                 self.assertEqual(len(rounds), expected_rounds)
                 self.assertEqual(result["stop_reason"], stop)
                 self.assertEqual(result["remaining_train_calls"], budget - sum(row["train_calls"] for row in rounds))
-                if expected_rounds == 2:
-                    self.assertEqual([row["policy_rule"] for row in rounds], ["single_change", "skip_repeated_po"])
-                    self.assertEqual(rounds[1]["parent_policy_version"], rounds[0]["retained_policy_version"])
-                    patch_file = Path(rounds[1]["decision_path"]).with_name("patch.json")
-                    second = PolicyPatch.model_validate_json(patch_file.read_text(encoding="utf-8"))
-                    self.assertEqual(second.feedback["patch_id"], rounds[0]["patch_id"])
-                    self.assertEqual(second.feedback["acceptance_status"], "rejected")
+                self.assertEqual(rounds[0]["policy_rule"], "single_change")
 
     def test_duplicate_policy_blocks_equivalent_config_before_training(self):
         class RepeatedProvider:
             def complete(self, messages, tools, turn, timeout):
                 values = {"learning_rate": 0.0005}
-                if turn == 2:
+                if turn == 3:
+                    values = {"batch_size": 32}
+                elif turn == 2:
                     values["batch_size"] = 32
                 return ToolCall("try_parameters", {"overrides": values})
 
@@ -147,7 +141,7 @@ class StrategyEvolutionTest(unittest.TestCase):
                 BACKENDS, fixture=lambda state, *_: MockBackend(state, None, model)):
             root = Path(folder)
             config = RunConfig(python=Path(sys.executable), formatted_input=root / "mock.csv", runs_dir=root,
-                               stage_turns=2, policy=OptimizerPolicy(policy_version="skip", skip_repeated_po=True),
+                               stage_turns=3, policy=None,
                                fixed_partition=suite.cases[0].partition)
             run = HarnessOrchestrator(task, config, {**profile, "backend": "fixture"}, model, RepeatedProvider()).run()
             trace = [json.loads(line) for line in (run / "trace.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -155,6 +149,7 @@ class StrategyEvolutionTest(unittest.TestCase):
             duplicate = next(event for event in trace if event["event"] == "po_duplicate_skipped")
             self.assertEqual(duplicate["step_id"], "optimize_po:2")
             self.assertEqual(duplicate["previous_exp_id"], "exp-002")
+            self.assertTrue(any(e.get("error_type") == "po_no_change" for e in trace))
 
     def test_selection_and_final_protocols_cannot_share_users(self):
         base = Suite.model_validate_json(DEFAULT_SUITE.read_text(encoding="utf-8"))
@@ -198,8 +193,7 @@ class StrategyEvolutionTest(unittest.TestCase):
             self.assertNotIn("candidate_tool_failures", history[-1])
             self.assertNotIn("reasons", history[-1])
             second = propose(report, selection, active_policy(registry), first.validation_criteria, history)
-            self.assertEqual(second.rule, "skip_repeated_po")
-            self.assertNotIn("po_no_change", second.reason)
+            self.assertIsNone(second)
 
     def test_no_feedback_flag_disables_history_and_changes_second_round_behavior(self):
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()):
@@ -227,7 +221,7 @@ class StrategyEvolutionTest(unittest.TestCase):
             out_on = root / "on"
             self.assertEqual(main([
                 "--diagnosis-report", str(diagnostic), "--rounds", "2",
-                "--experience-retrieval", "--auto-writeback", "--writeback-quality", "helpful", "unverified",
+                "--no-feedback", "--experience-retrieval", "--auto-writeback", "--writeback-quality", "helpful", "unverified",
                 "--max-train-calls", "32", "--output-dir", str(out_on),
             ]), 0)
             study_path = next(out_on.glob("mock/studies/*/study.json"))

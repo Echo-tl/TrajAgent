@@ -52,9 +52,9 @@ def test_sequence_routes(model, dataset, city, sequence_dir):
 
 
 @pytest.mark.parametrize("model,options,expected", [
-    ("MulT-TTE", [], (50, None, None)),
+    ("MulT-TTE", [], (20, None, None)),
     ("MulT-TTE", ["--epochs", "4", "--timeout", "60", "--total-time", "180"], (4, 60, 180)),
-    ("TrajBERT", [], (1, 1800, 7200)),
+    ("TrajBERT", [], (80, 1800, 7200)),
 ])
 def test_training_budget(monkeypatch, sequence_dir, model, options, expected):
     import cli
@@ -119,9 +119,21 @@ def test_sequence_evolve_without_test_archive(sequence_dir, model, dataset, city
         for split in ("train", "val"):
             (root / f"data_{split}.pkl").write_bytes(pickle.dumps([[[1, 2, 3], [4, 5, 6]]] * 8))
     evolve, selection, final = prepare_suites(args, task)
-    assert evolve == selection and len(evolve.cases) == 8
+    assert evolve == selection and len(evolve.cases) == (3 if sequence.nested_validation(evolve) else 8)
     sequence.verify(root, evolve)
-    sequence.verify(root, pilot_suite(evolve, 2))
+    screen = pilot_suite(evolve, 2)
+    sequence.verify(root, screen)
+    if sequence.nested_validation(evolve):
+        assert [c.seed for c in evolve.cases] == [10, 11, 12]
+        assert [c.seed for c in screen.cases] == [20, 21]
+        assert len({c.partition.sha256 for c in evolve.cases + screen.cases}) == 1
+    if model in ("TrajBERT", "TrajGPT"):
+        assert evolve.budget.stage_turns == final.budget.stage_turns == 4
+        assert screen.budget.stage_turns == (2 if model == "TrajGPT" and dataset == "porto" else 4)
+        assert screen.budget.epochs == min(evolve.budget.epochs, 30 if model == "TrajBERT" else 20)
+        assert screen.budget.early_stopping_patience == evolve.budget.early_stopping_patience
+        args.search_turns = 3
+        assert prepare_suites(args, task)[0].budget.stage_turns == 3
     with pytest.raises(ValueError, match="Unauthorized"):
         sequence.verify(root, evolve.model_copy(update={"cases": final.cases}))
     profile, model_profile = load_profile(task.task, dataset, model, mode="po")

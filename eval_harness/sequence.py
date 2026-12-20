@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from harness import splits
 from .suite import Suite, digest_file, digest_json
 
 
@@ -15,8 +16,7 @@ class EventReader(pickle.Unpickler):
 
 
 def source_dir(root, task):
-    inputs = root if root.name == "input_format" else root / "dataset/input_format"
-    return (inputs / ("Earthquake" if task.dataset == "earthquake" else f"{task.dataset}/{task.model}")).resolve()
+    return splits.resolve_source(root, task.model, task.dataset)
 
 
 def fingerprint(root):
@@ -26,14 +26,14 @@ def fingerprint(root):
         files = [root / "data_train.pkl", root / "data_val.pkl"]
     else:
         files = [root / f"TrajBERT_{root.parent.name}_train.npz"]
-    return digest_json({path.name: digest_file(path) for path in files})
+    return splits.fingerprint(root, digest_json({path.name: digest_file(path) for path in files}))
 
 
 NESTED_MODELS = ("TrajBERT", "TrajGPT")
 
 
 def nested_validation(suite):
-    return suite.model in NESTED_MODELS and suite.suite_id.endswith(("-v2", "-v2-screen"))
+    return suite.model in (*NESTED_MODELS, "DSTPP") and suite.suite_id.endswith(("-v2", "-v2-screen"))
 
 
 def validation_indices(root):
@@ -59,17 +59,23 @@ def cohorts(root):
 
 
 def partitions(root):
+    saved = splits.manifest(root)
+    if saved:
+        return saved
     indices = validation_indices(root)
     if root.name == "TrajGPT":
         indices = np.random.default_rng(42).permutation(indices)
     cut = len(indices) * 6 // 10
-    if cut < 1 or len(indices) - cut < 4:
-        raise ValueError("Nested validation needs an inner set and four nonempty outer cohorts.")
+    if cut < 1 or cut >= len(indices):
+        raise ValueError("Nested validation needs an inner set and a nonempty outer cohort.")
     return {"inner": indices[:cut].tolist(),
-            "evolve": [group.tolist() for group in np.array_split(indices[cut:], 4)]}
+            "evolve": [indices[cut:].tolist()]}
 
 
 def verify(root, suite):
+    saved = splits.manifest(root, final=suite.purpose == "final_test")
+    if saved and not nested_validation(suite):
+        raise ValueError("Managed splits require a nested validation suite")
     if suite.purpose == "final_test":
         allowed = [[-1]]
     elif suite.purpose == "diagnosis":
@@ -85,10 +91,17 @@ def verify(root, suite):
 def suites(args, task):
     root = source_dir(args.data_root, task)
     digest = fingerprint(root)
-    budget = dict(epochs=1 if args.pilot else 5, stage_turns=1 if args.pilot else 2,
+    from harness.budgets import budget_for
+    plan = budget_for(task.model, task.dataset)
+    budget = dict(epochs=1 if args.pilot else plan.formal_epochs,
+                  early_stopping_patience=None if args.pilot else plan.patience,
+                  stage_turns=1 if args.pilot else plan.stage_turns,
                   threads=4, timeout_seconds=None, total_seconds=None)
 
-    nested = task.model in NESTED_MODELS
+    nested = task.model in NESTED_MODELS or splits.manifest(root) is not None
+    turns = getattr(args, "search_turns", None)
+    if nested and not args.pilot:
+        budget["stage_turns"] = plan.stage_turns if turns is None else turns
     version = "v2" if nested else "v1"
 
     def build(role, groups, seeds):
@@ -101,12 +114,12 @@ def suites(args, task):
                      llm_tool_mode=args.llm_tool_mode, llm_extra_body=args.llm_extra_body)
 
     groups = partitions(root)["evolve"] if nested else cohorts(root)
-    evolve = build("diagnosis", groups, [10] if args.pilot else [10, 11])
+    evolve = build("diagnosis", groups, [10] if args.pilot else ([10, 11, 12] if nested else [10, 11]))
     final = build("final_test", [[-1]], [100, 101, 102])
     return evolve, evolve, final
 
 
-def score(harness, suite, case, source):
+def score(harness, suite, case, source, *, skip_baseline=False):
     """Read the outer fold only after inner search has committed to its winner."""
     from harness.state import write_json
     state = harness.state
@@ -115,6 +128,8 @@ def score(harness, suite, case, source):
     final = suite.purpose == "final_test"
     experiments = [summary["best_exp_id"]] if final else [
         record.exp_id for record in state.records if record.status == "success"]
+    if skip_baseline and suite.purpose == "diagnosis":
+        experiments.remove(summary["baseline_exp_id"])
     write_json(root / "outer_request.json", {
         "experiments": experiments, "ids": list(case.partition.user_ids),
         "source": str(source), "final": final, "seed": case.seed,
@@ -127,6 +142,10 @@ def score(harness, suite, case, source):
                            root / "logs/outer.log", train=False)
 
 
+def held_out_file(model, dataset):
+    return {"TrajGPT": "test.csv", "DSTPP": "data_test.pkl"}.get(model, f"TrajBERT_{dataset}_test.npz")
+
+
 def evaluate_weights():
     import math
     from harness.sequence_train import score_saved
@@ -136,7 +155,7 @@ def evaluate_weights():
     data = json.loads((root / "artifacts/splits.json").read_text(encoding="utf8"))
     source = Path(req["source"])
     if req["final"]:
-        name = "test.csv" if data["model"] == "TrajGPT" else f"TrajBERT_{data['dataset']}_test.npz"
+        name = held_out_file(data["model"], data["dataset"])
         data["files"]["test"] = str(source / name)
     else:
         data["validation_ids"] = req["ids"]

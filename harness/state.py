@@ -1,4 +1,5 @@
 import json
+from time import sleep
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -10,7 +11,15 @@ def write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    # Windows can briefly lock the snapshot while a reader still has it open.
+    for delay in (0.01, 0.03, 0.09, None):
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            sleep(delay)
 
 
 class RunState:
@@ -20,6 +29,7 @@ class RunState:
         self.run_id = uuid4().hex
         self.root = config.runs_dir.resolve() / self.run_id
         self.root.mkdir(parents=True, exist_ok=False)
+        self.po_decision = None
         self.stage = Stage.PLAN
         self.step_id = None
         self.snapshot_id = None

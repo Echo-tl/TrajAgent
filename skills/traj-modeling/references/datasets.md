@@ -1,8 +1,8 @@
 # TrajRSI 实验数据
 
-## Foursquare NewYork
+## 历史套件 Foursquare NewYork（暂不参与选型）
 
-当前主实验和纯 PO 对照使用 Foursquare NewYork 的格式化签到 CSV。配置新实验时核对[实验套件](experiments.md)的 `data_sha256`、用户分区和种子。复核已有结果时读取该次运行记录的数据口径。
+历史主实验和纯 PO 对照使用 Foursquare NewYork 的格式化签到 CSV。配置新实验时核对[实验套件](experiments.md)的 `data_sha256`、用户分区和种子。复核已有结果时读取该次运行记录的数据口径。
 
 运行前需自备数据，或先按项目 README 的 “Data Format” 一节放置原始 Foursquare 文件，再用项目的数据格式化流程生成。固定套件要求文件的 `data_sha256` 与配置一致。
 
@@ -41,12 +41,16 @@ CLI 可通过 `--formatted-input` 读取现成 CSV。用数据根目录时，纽
 
 需要接入 GETNext 时单独核对 Brightkite 的 POI 类别来源及预处理。
 
-TrajBERT 论文另用 CDR（运营商基站记录，位置是离散基站 ID）。该数据未公开，目录暂未登记，需要时单独核对来源与字段。T-Drive、GeoLife 同样不在目录内，只在模型卡中作为论文数据记录。
+TrajBERT 论文另用 CDR（运营商基站记录，位置是离散基站 ID）。该数据未公开，目录暂未登记，需要时单独核对来源与字段。T-Drive 仅作论文参考。GeoLife 已接入 TrajGPT。
 
-## 当前序列后端的实际数据
+## 当前序列后端的输入协议
+
+下列规模是协议或历史记录。使用前在实际数据根目录核验文件与分区。校准只用训练和验证数据，新版常规 run 只评估内层验证集，旧目录的独立常规 run 还会评估测试集。
+
+- `{geolife,porto}/TrajGPT/{train,val,test}.csv` 分别为 96 / 1,668 / 1,709 和 16,167 / 2,340 / 2,437 条序列。按序列 ID 隔离，GeoLife 的重叠窗口风险见 [TrajGPT 模型卡](models/TrajGPT.md)。
 
 - `{porto,chengdu}/MulTTTE/` 使用原始 train.npy、val.npy、test.npy 和城市路网。按训练、验证、测试顺序，Porto 为 93,817、11,837、11,840 条，Chengdu 为 95,361、11,933、11,911 条。目录结构和参数见 [MulT-TTE 模型卡](models/MulT-TTE.md)。
 
 - `Earthquake/data_{train,val,test}.pkl` 为 950、50、50 条时空事件序列，按既有边界读取。事件为时间、经度、纬度。
 - `{porto,chengdu}/TrajBERT/TrajBERT_{dataset}_{train,test}.npz` 每个城市各有 16,000 条训练序列和 4,000 条测试序列。使用 NumPy default_rng(42) 排列训练行，前 1,600 条作验证，其余 14,400 条训练。新演进套件将验证集按 60% 内层（960 条）和 40% 外层（640 条）切分，外层为四组各 160 条。历史 v1 套件保留原分区。文件不提供用户 ID，无法据此保证按用户隔离。
-- `--sample-sequences N` 仅用于冒烟测试，每个划分最多读取 N 条参与训练或评测，不改变切分边界。
+- `--sample-sequences N` 的作用范围取决于后端。MulT-TTE Porto 校准对齐正式演化时训练抽取 20,000 条，内层验证仍使用固定分区。成都原始归档存在重复和跨集 ID，见 [MulT-TTE 模型卡](models/MulT-TTE.md)。

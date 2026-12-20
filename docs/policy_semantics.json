@@ -1,0 +1,197 @@
+{
+  "fields": {
+    "search_strategy": {
+      "default": {
+        "initial": "llm_decide",
+        "improving": "llm_decide",
+        "non_improving": "llm_decide",
+        "final": "llm_decide"
+      },
+      "enforcement": "mixed",
+      "meaning": "Choose a phase action. Direction and magnitude are advice, parent choice is enforced."
+    },
+    "failure_recovery": {
+      "default": {
+        "trigger_after": null,
+        "action": "llm_decide"
+      },
+      "enforcement": "mixed",
+      "meaning": "Set trigger_after=1..3 consecutive successful trials missing the historical best and action together. Threshold must be lower than stage_turns. Disable with null and llm_decide."
+    },
+    "max_effective_changes": {
+      "default": null,
+      "enforcement": "hard",
+      "meaning": "Limit effective differences from the selected parent. Use null (uncapped), integer 1..5 or partial map default/initial/improving/non_improving/regressing/final. Null child inherits default. A final cap overrides progress unless recovering. Errors use default."
+    },
+    "po_parent_mode": {
+      "default": "fixed_baseline",
+      "enforcement": "hard",
+      "meaning": "fixed_baseline resets to the best baseline/DA parent. best_overall accumulates changes on the validation winner. Certain actions override this setting."
+    },
+    "retrieval_triggers": {
+      "default": [
+        "regressing",
+        "repeat",
+        "stagnating"
+      ],
+      "enforcement": "hard",
+      "meaning": "Unique list of PO events for gated memory. Requires enabled retrieval, positive experience_top_k and matching gated examples. Independent of action guidance."
+    },
+    "experience_selection_mode": {
+      "default": "legacy",
+      "enforcement": "hard",
+      "meaning": "legacy preserves catalog order. similarity_first prefers the fraction of matching before-values in the selected parent. reliability_first prefers no counterexamples, then more supporting partitions, distinct seeds and evidence. Requires two or more eligible memories. Only gated examples are ranked."
+    },
+    "experience_top_k": {
+      "default": 2,
+      "enforcement": "hard",
+      "meaning": "0..5 injected examples per turn, 0 disables retrieval. Gated entries precede online ones."
+    },
+    "recent_trials_window": {
+      "default": 3,
+      "enforcement": "hard",
+      "meaning": "1..10 recent experiment records visible to the inner LLM. A larger window matters only when more records exist."
+    },
+    "system_guidance": {
+      "default": "",
+      "enforcement": "soft",
+      "meaning": "Reusable inner search instructions up to 1200 characters. Do not prescribe fixed model parameters."
+    },
+    "tool_description_hint": {
+      "default": "",
+      "enforcement": "soft",
+      "meaning": "Extra try_parameters guidance up to 400 characters. Cannot override a cap."
+    },
+    "da_enabled": {
+      "default": true,
+      "enforcement": "hard",
+      "meaning": "Toggle alone only in joint mode when da_toggle_allowed. Never adds PO turns."
+    },
+    "da_guidance": {
+      "default": "",
+      "enforcement": "soft",
+      "meaning": "DA operator and parameter guidance up to 600 characters."
+    },
+    "allowed_da_operators": {
+      "default": null,
+      "enforcement": "hard",
+      "meaning": "Nonempty subset of active_da_operators. Null restores the full pool."
+    },
+    "skip_repeated_da": {
+      "default": false,
+      "enforcement": "hard",
+      "meaning": "Block already evaluated identical DA operator and argument combinations."
+    },
+    "include_previous_overrides": {
+      "default": false,
+      "enforcement": "hard",
+      "meaning": "Show earlier DA actions. Already visible when skip_repeated_da is active. PO always shows previous overrides."
+    }
+  },
+  "search_strategy": {
+    "initial": {
+      "trigger": "First PO decision, including a one-turn budget.",
+      "choices": [
+        "llm_decide",
+        "explore",
+        "experience_guided",
+        "conservative"
+      ]
+    },
+    "improving": {
+      "trigger": "Last successful trial beat the previous validation best.",
+      "choices": [
+        "llm_decide",
+        "continue_direction",
+        "local_refine",
+        "explore"
+      ]
+    },
+    "non_improving": {
+      "trigger": "Missed the best, including a regression when no recovery overrides it.",
+      "choices": [
+        "llm_decide",
+        "adjust_direction",
+        "switch_parameter",
+        "local_refine"
+      ]
+    },
+    "final": {
+      "trigger": "Last turn after entry. llm_decide falls through to the progress rule.",
+      "choices": [
+        "llm_decide",
+        "exploit_best",
+        "verify_best",
+        "explore"
+      ]
+    }
+  },
+  "failure_recovery.action": [
+    "llm_decide",
+    "revert_best",
+    "switch_parameter",
+    "reduce_step"
+  ],
+  "actions": {
+    "llm_decide": {
+      "advice_only": "Leave the action unspecified. Keep the configured parent unless another rule applies.",
+      "enforced_parent": "configured"
+    },
+    "explore": {
+      "advice_only": "Explore an untested direction supported by task evidence.",
+      "enforced_parent": "configured"
+    },
+    "experience_guided": {
+      "advice_only": "Use relevant retrieved examples when available. Otherwise explore from the parent.",
+      "enforced_parent": "configured"
+    },
+    "conservative": {
+      "advice_only": "Prefer a small, low-risk adjustment to the parent.",
+      "enforced_parent": "configured"
+    },
+    "continue_direction": {
+      "advice_only": "Continue the most recent successful parameter direction from the best trial.",
+      "enforced_parent": "best_overall"
+    },
+    "local_refine": {
+      "advice_only": "Refine the best trial locally, preserving unrelated settings.",
+      "enforced_parent": "best_overall"
+    },
+    "adjust_direction": {
+      "advice_only": "Change direction after the unsuccessful attempt.",
+      "enforced_parent": "configured"
+    },
+    "switch_parameter": {
+      "advice_only": "Try a different parameter from the last unsuccessful move.",
+      "enforced_parent": "configured"
+    },
+    "exploit_best": {
+      "advice_only": "Use the remaining turn for a local improvement to the best trial.",
+      "enforced_parent": "best_overall"
+    },
+    "verify_best": {
+      "advice_only": "Probe a nearby distinct configuration to check the best trial's sensitivity.",
+      "enforced_parent": "best_overall"
+    },
+    "revert_best": {
+      "advice_only": "Resume from the best configuration and make a fresh change.",
+      "enforced_parent": "best_overall"
+    },
+    "reduce_step": {
+      "advice_only": "Try a smaller adjustment from the best configuration.",
+      "enforced_parent": "best_overall"
+    }
+  },
+  "trigger_events": [
+    "initial",
+    "improving",
+    "non_improving",
+    "regressing",
+    "stagnating",
+    "repeat"
+  ],
+  "events": "initial and improving as above. regressing means worse than actual parent. non_improving trigger means missed best without regression. stagnating means at least two consecutive misses. repeat covers a repeated proposal or duplicate/no-change tool feedback.",
+  "precedence": "Tool error, recovery, explicit final action, progress. Recovery actions do not rerun a known configuration. experience_guided never enables retrieval by itself.",
+  "execution_boundary": "Only parent selection is enforced by an action. switch_parameter, conservative, adjust_direction and explore do not reject any legal proposal. reduce_step selects the best parent but never enforces a numeric step size. llm_decide does not select another action by itself. Caps independently constrain the count of actual changes.",
+  "distinctions": "continue_direction extends the successful direction; local_refine permits either direction nearby. adjust_direction can keep the parameter; switch_parameter asks for another. exploit_best aims for score; verify_best probes sensitivity."
+}

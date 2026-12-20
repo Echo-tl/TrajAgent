@@ -15,6 +15,7 @@
   "sources": {"trajagent_table1": "https://proceedings.neurips.cc/paper_files/paper/2025/file/1f170d33c836cbebde939fb49c4e7d6e-Paper-Conference.pdf#page=7", "trajagent_table2": "https://proceedings.neurips.cc/paper_files/paper/2025/file/1f170d33c836cbebde939fb49c4e7d6e-Paper-Conference.pdf#page=7", "trajagent_table7": "https://proceedings.neurips.cc/paper_files/paper/2025/file/1f170d33c836cbebde939fb49c4e7d6e-Paper-Conference.pdf#page=17", "actstd_table1": "https://fi.ee.tsinghua.edu.cn/~dingjingtao/papers/ActSTD-KDD22.pdf#page=6", "trajcl_section5": "https://people.eng.unimelb.edu.au/jianzhongq/papers/ICDE2023_TrajCL.pdf#page=7"},
   "models": {
     "DeepMove": {
+      "skill_enabled": false,
       "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Prediction",
       "task": "Next_Location_Prediction",
@@ -211,7 +212,8 @@
           "type": "int",
           "default": 10,
           "gt": 0,
-          "description": "patience"
+          "tunable": false,
+          "description": "上游早停默认值，实际由 training_budgets.json 控制。"
         },
         "lr": {
           "type": "float",
@@ -240,8 +242,8 @@
           "description": "loss val"
         }
       },
+      "upstream_epochs": 50,
       "training_defaults": {
-        "epochs": 50,
         "timeout_seconds": null,
         "total_seconds": null
       }
@@ -506,6 +508,7 @@
       ]
     },
     "ROTAN": {
+      "skill_enabled": false,
       "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Prediction",
       "task": "Next_Location_Prediction",
@@ -534,6 +537,7 @@
       }
     },
     "HierETA": {
+      "skill_enabled": false,
       "gate": {"min_gain": 1, "unit": "abs"},
       "task_category": "Trajectory_Prediction",
       "task": "Travel_Time_Estimation",
@@ -551,6 +555,7 @@
       }
     },
     "TERI": {
+      "skill_enabled": false,
       "gate": {"min_gain": 0.01, "unit": "abs"},
       "task_category": "Trajectory_Recovery",
       "task": "Trajectory_Recovery",
@@ -639,7 +644,7 @@
         "d_feedforward": {"type": "int", "ge": 16, "le": 256, "default": 32, "description": "解码器前馈层宽度。"},
         "d_embed": {"type": "int", "ge": 8, "le": 128, "default": 32, "description": "单字段嵌入维度，模型维度为其 4 倍。"},
         "train_batch_size": {"type": "int", "ge": 16, "le": 256, "default": 64, "description": "训练批大小。"},
-        "patience": {"type": "int", "ge": 5, "le": 100, "default": 50, "description": "早停耐心轮数。"}
+        "patience": {"type": "int", "ge": 5, "le": 100, "default": 50, "tunable": false, "description": "上游早停默认值，实际由 training_budgets.json 控制。"}
       }
     },
     "MMTEC": {

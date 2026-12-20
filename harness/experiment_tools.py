@@ -2,6 +2,7 @@ from time import monotonic
 
 from pydantic import create_model
 
+from .conditional_policy import resolve
 from .backend import TrainingBackend, config_diff, read_model_config
 from .env_runner import ExecutionError
 from .profile import parameter_schema
@@ -13,11 +14,8 @@ from .tool_base import Tool
 def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
     state = registry.state
     policy = state.config.policy
-    limit = policy.max_effective_changes if policy else None
-    skip_repeats = policy.skip_repeated_po if policy else False
     skip_da_repeats = policy.skip_repeated_da if policy else False
     allowed_da = tuple(policy.allowed_da_operators) if (policy and policy.allowed_da_operators) else None
-    parent_mode = policy.po_parent_mode if policy else "fixed_baseline"
     tool_hint = policy.tool_description_hint.strip() if (policy and policy.tool_description_hint) else ""
     model_args = create_model(
         "ParameterProposal", __base__=CheckedModel,
@@ -50,8 +48,12 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
                 outcome = backend.augment(sessions, destination, action)
                 state.trace("augmentation_end", exp_id=exp_id, **outcome.data)
                 sessions = destination
-            state.trace("training_start", exp_id=exp_id)
-            validation, test, trained_artifacts = backend.train(exp_id, sessions, overrides)
+            pool = getattr(state, "baseline_pool", None)
+            if pool is not None and state.stage == Stage.BASELINE and not (action or parent or overrides):
+                validation, test, trained_artifacts = pool.train(state, backend, exp_id, sessions)
+            else:
+                state.trace("training_start", exp_id=exp_id)
+                validation, test, trained_artifacts = backend.train(exp_id, sessions, overrides)
             artifacts.update(trained_artifacts)
         except (OSError, ValueError, RuntimeError) as exc:
             validation, test = {}, {}
@@ -82,6 +84,8 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
         values = proposal.overrides.model_dump(exclude_unset=True)
         if not values or any(value is None for value in values.values()):
             raise ValueError("Provide at least one non-null model parameter override.")
+        decision = getattr(state, "po_decision", None) or resolve(policy, "initial", False, 0)
+        limit, parent_mode = decision["limit"], decision["parent_mode"]
         if parent_mode == "best_overall":
             ranked = [record for record in state.ranked()
                       if record.stage in (Stage.BASELINE, Stage.OPTIMIZE_DA, Stage.OPTIMIZE_PO)]
@@ -89,42 +93,34 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
             ranked = [record for record in state.ranked() if record.stage in (Stage.BASELINE, Stage.OPTIMIZE_DA)]
         parent = ranked[0]
         effective_overrides = {**(parent.overrides or {}), **values} if parent_mode == "best_overall" else dict(values)
+        before = read_model_config(state.root, parent)
+        if before is None:
+            return ToolResult(ok=False, error_type="policy_configuration_missing",
+                              summary="The parent model configuration is required for PO.")
+        config = backend.model_configuration(effective_overrides)
+        changes = config_diff(before, config)
+        error = None
+        if not changes:
+            error = "po_no_change"
+        elif limit is not None and len(changes) > limit:
+            error = "po_change_limit"
+        state.trace("po_proposal_check", parent_exp_id=parent.exp_id, effective_changes=changes,
+                    limit=limit, error_type=error)
+        if error:
+            msg = ("Change at least one parameter from its parent value." if not changes else
+                   f"Change at most {limit} parameters from the parent. Effective changes: {len(changes)}.")
+            return ToolResult(ok=False, error_type=error, summary=msg)
+        previous = next((record for record in state.records
+                         if record.status == "success"
+                         and record.artifacts.get("sessions") == parent.artifacts["sessions"]
+                         and read_model_config(state.root, record) == config), None)
+        if previous is not None:
+            state.trace("po_duplicate_skipped", parent_exp_id=parent.exp_id, previous_exp_id=previous.exp_id)
+            return ToolResult(ok=False, error_type="po_duplicate",
+                              summary=f"Configuration already evaluated in {previous.exp_id}. Propose a different one.")
         if limit is not None:
-            before = read_model_config(state.root, parent)
-            if before is None:
-                return ToolResult(ok=False, error_type="policy_configuration_missing",
-                                  summary="The parent model configuration is required by the PO policy.")
-            changes = config_diff(before, backend.model_configuration(effective_overrides))
-            error = ("po_no_change" if not changes else "po_change_limit" if len(changes) > limit else None)
-            state.trace("po_proposal_check", parent_exp_id=parent.exp_id, effective_changes=changes,
-                        limit=limit, error_type=error)
-            if error:
-                if limit == 1:
-                    msg = f"Change one parameter from its parent value. Effective changes: {len(changes)}."
-                else:
-                    msg = f"Change between 1 and {limit} parameters from the parent value. Effective changes: {len(changes)}."
-                return ToolResult(ok=False, error_type=error, summary=msg)
-            if parent_mode == "best_overall":
-                effective_overrides = {**(parent.overrides or {}), **{change["parameter"]: change["after"] for change in changes}}
-            else:
-                effective_overrides = {change["parameter"]: change["after"] for change in changes}
-        if skip_repeats:
-            config = backend.model_configuration(effective_overrides)
-            if parent_mode == "best_overall":
-                parent_sessions = parent.artifacts.get("sessions")
-                previous = next((record for record in state.records
-                                 if record.stage in (Stage.BASELINE, Stage.OPTIMIZE_PO)
-                                 and record.status == "success"
-                                 and record.artifacts.get("sessions") == parent_sessions
-                                 and read_model_config(state.root, record) == config), None)
-            else:
-                previous = next((record for record in state.records
-                                 if record.stage == Stage.OPTIMIZE_PO and record.parent_exp_id == parent.exp_id
-                                 and record.status == "success" and read_model_config(state.root, record) == config), None)
-            if previous is not None:
-                state.trace("po_duplicate_skipped", parent_exp_id=parent.exp_id, previous_exp_id=previous.exp_id)
-                return ToolResult(ok=False, error_type="po_duplicate",
-                                  summary=f"Configuration already evaluated in {previous.exp_id}. Propose a different one.")
+            effective_overrides = dict(parent.overrides or {}) if parent_mode == "best_overall" else {}
+            effective_overrides.update({change["parameter"]: change["after"] for change in changes})
         return run_experiment(overrides=effective_overrides, parent=parent)
 
     def try_augmentation(action):
@@ -156,14 +152,7 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
         registry.register(Tool("try_augmentation", da_desc,
                                backend.augmentation.arguments, try_augmentation))
     description = "Train and evaluate with validated model parameter overrides."
-    if limit == 1:
-        description += " Submit one effective change from the parent configuration per training attempt."
-    elif limit is not None:
-        description += f" Submit between 1 and {limit} effective changes from the parent configuration per training attempt."
-    if skip_repeats:
-        description += " Choose a configuration that has not already completed training against this parent."
-    if parent_mode == "best_overall":
-        description += " Overrides are applied on top of the current best configuration so improvements accumulate."
+    description += " Follow po_decision.limit (null means uncapped). Override the shown parent. Avoid repeats."
     if tool_hint:
         description += " " + tool_hint
     registry.register(Tool("try_parameters", description,

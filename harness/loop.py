@@ -1,8 +1,10 @@
+import json
 from hashlib import sha256
 from typing import Tuple
 
 from .skill_manager import stage_knowledge
 
+from .conditional_policy import resolve, signals
 from .context import build_context
 from .diagnostic_context import DiagnosticReport
 from .env_runner import ExecutionError
@@ -65,10 +67,35 @@ class UnifiedAgentLoop:
         before = self._memory(turn, remaining, observations[-1]["error_type"] if observations else None)
         self.state.snapshot_id = before.snapshot_id
         enabled = self.state.config.experience_retrieval
-        top_k = self.state.config.policy.experience_top_k if self.state.config.policy else 2
-        retrieved = self.experiences.retrieve(before) if (enabled and top_k > 0) else []
+        policy = self.state.config.policy
+        top_k = policy.experience_top_k if policy else 2
+        context, audit = {}, {}
+        triggers, mode, parent_config = None, "legacy", None
+        self.state.po_decision = None
+        if before.stage == Stage.OPTIMIZE_PO:
+            inputs = signals(before)
+            decision = resolve(policy, **inputs)
+            self.state.po_decision = decision
+            parent_id = before.best_exp_id if decision["parent_mode"] == "best_overall" else before.parent_exp_id
+            parent = next((r for r in self.state.records if r.exp_id == parent_id), None)
+            parent_config = read_model_config(self.state.root, parent)
+            if parent:
+                before = before.model_copy(update={"parent_exp_id": parent_id, "parent_augmentation": parent.augmentation})
+            if policy:
+                triggers, mode = policy.retrieval_triggers, policy.experience_selection_mode
+            context = dict(signals=inputs, resolved=decision, parent_id=parent_id)
+        active = enabled and top_k > 0
+        retrieved = self.experiences.retrieve(before, triggers=triggers, mode=mode, parent_config=parent_config,
+                                              audit=audit if context else None) if active else []
         injected = retrieved[:top_k]
-        trigger = (distilled_trigger(before) or before.problem_type) if enabled and top_k > 0 else None
+        matched = distilled_trigger(before, triggers) if active else None
+        trigger = (matched or before.problem_type) if active else None
+        if context:
+            rankings = {k: ids[:top_k] for k, ids in audit.get("ranking_ids", {}).items()}
+            context.update(memory_trigger=matched, memory_mode=mode, ranking_ids=rankings,
+                           selected_ids=rankings.get(mode, []) if matched else [],
+                           eligible=audit.get("eligible", 0), retrieval_enabled=active,
+                           repeated=before.repeated_action, error=before.last_error_type)
         retrieval = {"trigger": trigger if injected else None,
                      "items": [entry.prompt_item() for entry in injected]}
         # Keep local evidence references stable between equivalent runs.
@@ -88,12 +115,24 @@ class UnifiedAgentLoop:
             self.state.trace("diagnosis_context", turn=turn, snapshot_id=before.snapshot_id, injected=hints)
         messages = build_context(self.state, instruction, observations, before, retrieval, hints)
         tools = self.registry.definitions(allowed)
+        if context:
+            for tool in tools:
+                if tool["name"] == "try_parameters":
+                    if decision["limit"] is not None:
+                        tool["description"] += f' Submit between 1 and {decision["limit"]} effective changes.'
+                    if decision["parent_mode"] == "best_overall":
+                        tool["description"] += " Apply overrides on top of the best configuration."
         if injected:
             for tool in tools:
                 tool["parameters"]["properties"]["experience_ids"] = {
                     "type": "array", "items": {"type": "string", "enum": [e.experience_id for e in injected]},
                     "description": "IDs of injected experiences actually relied on for this decision. Omit when unused.",
                 }
+        payload = json.loads(messages[-1]["content"])
+        self.state.trace("policy_context", turn=turn, records=len(self.state.records),
+                         recent=len(payload["recent"]), injected=len(injected), available=len(retrieved),
+                         overrides=len(payload.get("po_previous_overrides", [])),
+                         stage_name=self.state.stage.value, **context)
         # The provider splits the remaining budget across its endpoints (INNER_WAITS).
         call = self.provider.complete(messages, tools, turn, remaining)
         arguments = dict(call.arguments) if call.arguments is not None else None

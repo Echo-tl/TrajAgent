@@ -43,12 +43,17 @@ class FakeBackend:
         output.write_text("augmented", encoding="utf-8")
         return ToolResult(summary="Cropped", data={"changed_sessions": 3})
 
+    def model_configuration(self, overrides):
+        return {"learning_rate": 0.001, **overrides}
+
     def train(self, exp_id, sessions, overrides):
+        path = self.state.root / (exp_id + ".json")
+        path.write_text(json.dumps(self.model_configuration(overrides)), encoding="utf-8")
         self.training_calls.append((sessions, overrides))
         augmented = sessions != self.baseline
         score = 0.7 if overrides else 0.6 if augmented else 0.5
         test = 0.1 if augmented else 0.9
-        return {"score": score}, {"score": test}, {"sessions": self.state.relative(sessions)}
+        return {"score": score}, {"score": test}, {"sessions": self.state.relative(sessions), "model_config": path.name}
 
 
 class FeedbackProvider:
@@ -92,6 +97,8 @@ class HarnessTest(unittest.TestCase):
             harness = self.make_harness(Path(folder), "po", provider, turns=2)
             harness.run()
             self.assertEqual(len(harness.state.records), 2)
+            for payload in provider.contexts:
+                self.assertEqual(payload["po_parent_configuration"], {"learning_rate": 0.001})
             context = provider.contexts[1]
             self.assertIn("task", context)
             self.assertEqual(context["observations"][0]["error_type"], "validation_error")

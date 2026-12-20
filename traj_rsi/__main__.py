@@ -21,11 +21,12 @@ def agent_report(patterns):
         identifier = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
         exemplars = {}
         for row in pattern["evidence"]:
-            exemplars.setdefault(row["partition_sha256"], row)
+            exemplars.setdefault((row["partition_sha256"], row.get("seed")), row)
         hints.append({
             "diagnostic_id": f"{pattern['rule']}-{identifier}",
             **{key: pattern[key] for key in ("scope", "stage", "llm_model", "module", "observation",
                                              "hypothesis", "suggestion", "observation_count")},
+            "supporting_seeds": len(pattern.get("supporting_seeds", [])),
             "supporting_partitions": len(pattern["supporting_partitions"]),
             "counterexample_count": len(pattern["counterexamples"]),
             "evidence": [{key: row[key] for key in ("run_id", "step_id", "exp_id", "parent_exp_id")}

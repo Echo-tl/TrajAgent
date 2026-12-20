@@ -94,8 +94,12 @@
 
 | 编号 | 参数 | 当前值 | 说明 |
 |---|---|---|---|
-| H1 | `max_effective_changes` 允许取值 | 只能是 `None` 或 `1` | 策略空间只有“不限 / 单参数”两档，未尝试 2、3 等中间值 |
-| H2 | 候选规则及尝试顺序 | `single_change` → `single_change_avoid_noop`（有 `po_no_change` 反馈时）→ `skip_repeated_po` | 规则集合与优先顺序是人工设计的，论文需说明并讨论其局限 |
+| H1 | `max_effective_changes` | `None` 或 1–5 | 限制单次有效改动数量。不限数量时仍检查空改和重复配置 |
+| H2 | 确定性候选规则 | `single_change` | 同一父策略和评估套件已尝试后不再提案。LLM 提案仍可调整其他搜索策略 |
+| H3 | `skip_repeated_po`、`avoid_noop_po` | 固定为 true | 旧策略中的 false 加载时升级。对比完整模型配置，拦截与父配置相同或同一 Case 相同数据上已成功评估的配置。拒绝占用决策轮次，不启动训练 |
+| H4 | `include_previous_overrides` | 仅 DA 可选 | PO 始终展示历史修改。DA 开启去重时也会展示历史动作 |
+| H5 | `include_parent_config` | 固定为 true | PO 始终展示父配置。加载旧策略时自动启用，外层不能修改 |
+| H6 | `skip_repeated_da` | 默认 false | 目前按增强操作和参数判重。固定开启前需核对随机增强种子及数据版本 |
 
 ### I. Step 3 新增参数（再诊断与经验回写）
 

@@ -22,7 +22,7 @@ def catalog():
 
 
 @pytest.fixture
-def selection():
+def selection(legacy_catalog):
     return {
         "status": "runnable",
         "selection": {
@@ -53,6 +53,9 @@ def test_catalog_and_skill_references(catalog):
                     assert package in path.parents and path.is_file(), (document, link)
     skill_links = {urlsplit(link).path for link in re.findall(r"\]\(([^)]+)\)", skill_text)}
     for name, entry in catalog["models"].items():
+        if not entry.get("skill_enabled", True):
+            assert entry["card"] not in skill_links
+            continue
         assert entry["card"] in skill_links, f"SKILL.md is missing route link to {name}: {entry['card']}"
     for block in re.findall(r"```json\n(.*?)\n```", skill_text, re.S):
         validate_selection(catalog, json.loads(block))
@@ -112,13 +115,15 @@ def test_catalog_detects_valid_but_incorrect_defaults(catalog, model, parameter,
     ("dataset", "brightkite"), ("dataset", "gowalla"), ("city", "Porto"), ("model", "GETNext"), ("mode", "pro"),
     ("metric_name", "Acc@5"), ("higher_is_better", False), ("higher_is_better", "true"),
 ])
-def test_executable_selection_rejects_unsupported_or_incorrect_values(catalog, selection, field, value):
+def test_executable_selection_rejects_unsupported_or_incorrect_values(legacy_catalog, selection, field, value):
+    catalog = legacy_catalog
     selection["selection"][field] = value
     with pytest.raises(ValueError):
         validate_selection(catalog, selection)
 
 
-def test_executable_selection_and_parameter_guard(catalog, selection):
+def test_executable_selection_and_parameter_guard(legacy_catalog, selection):
+    catalog = legacy_catalog
     result = validate_selection(catalog, selection, {"dropout_p": 0.2, "rnn_type": "GRU"})
     assert result.selection.model_dump(exclude_unset=True) == selection["selection"]
     _, profile = load_profile("Next_Location_Prediction", "foursquare", "DeepMove")
@@ -133,7 +138,8 @@ def test_executable_selection_and_parameter_guard(catalog, selection):
         validate_selection(catalog, selection, {"dropout_p": 0.2})
 
 
-def test_reference_distinguishes_paper_candidate_and_execution(catalog):
+def test_reference_distinguishes_paper_candidate_and_execution(legacy_catalog):
+    catalog = legacy_catalog
     brightkite = reference("DeepMove", "Next_Location_Prediction", "brightkite", "joint")
     gowalla = reference("DeepMove", "Next_Location_Prediction", "gowalla", "baseline", "candidate")
     graphmm = reference("GraphMM", "Map_Matching", "tencent", "joint")
@@ -194,7 +200,7 @@ def test_cli_dispatches_validated_task_with_run_policy(monkeypatch, selection, f
         selection_file.write_text(json.dumps(selection), encoding="utf-8")
         policy = ROOT / "eval_harness/policies/da-paper10-v1.json"
         args = (["--selection", str(selection_file)] if from_selection else
-                ["--query", selection["selection"]["request"]])
+                ["--model", "DeepMove", "--query", selection["selection"]["request"]])
         assert cli.main(["run", *args, "--data-root", directory, "--policy", str(policy)]) == 0
         assert launched["task"].model_dump() == selection["selection"]
         assert launched["config"].formatted_input == formatted.resolve()

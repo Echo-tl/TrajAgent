@@ -5,33 +5,44 @@ from pathlib import Path
 
 import numpy as np
 
+from harness import splits
 from harness.state import write_json
 from .suite import Suite, digest_json, digest_file
 
 
 def source_dir(root):
-    inputs = root if root.name == "input_format" else root / "dataset/input_format"
-    return (inputs / "porto/MulTTTE").resolve()
+    return splits.resolve_source(root, "MulT-TTE", "porto")
 
 
 def fingerprint(root):
     files = ("train.npy", "val.npy", "network-porto/porto_edges_new_simplify.pkl",
              "network-porto/porto_nodes_new.pkl")
-    return digest_json({name: digest_file(root / name) for name in files})
+    return splits.fingerprint(root, digest_json({name: digest_file(root / name) for name in files}))
 
 
 def partitions(root):
+    saved = splits.manifest(root)
+    if saved:
+        return dict(inner=saved["inner"], evolve=saved["evolve"], final_test=[[-1]])
     ids = sorted(int(row[0]) for row in np.load(root / "val.npy", allow_pickle=True))
     if len(ids) != len(set(ids)) or len(ids) < 10 or min(ids) < 0:
         raise ValueError("Porto validation requires unique nonnegative trajectory IDs.")
     shuffled = np.random.default_rng(42).permutation(ids)
-    inner, d1, d2, s1, s2 = np.split(shuffled, [len(ids)*k//10 for k in (6, 7, 8, 9)])
-    return {"inner": inner.tolist(), "diagnosis": [d1.tolist(), d2.tolist()],
-            "policy_selection": [s1.tolist(), s2.tolist()], "final_test": [[-1]]}
+    inner, outer = np.split(shuffled, [len(ids)*6//10])
+    return {"inner": inner.tolist(), "evolve": [outer.tolist()], "final_test": [[-1]]}
 
 
 def protocol():
-    return json.loads(Path(__file__).with_name("porto_po_protocol.json").read_text())
+    from harness.budgets import budget_for
+    plan = budget_for("MulT-TTE", "porto")
+    spec = json.loads(Path(__file__).with_name("porto_po_protocol.json").read_text())
+    spec["final_budget"] = dict(epochs=plan.final_epochs or plan.formal_epochs, early_stopping_patience=plan.patience)
+    formal = spec["formal"]
+    formal["stage_turns"] = plan.stage_turns
+    for role in ("diagnosis", "policy_selection"):
+        formal[role].update(sample_sequences=plan.formal_samples, epochs=plan.formal_epochs, early_stopping_patience=plan.patience)
+    formal["screen"].update(sample_sequences=plan.screen_samples, epochs=plan.screen_epochs, stage_turns=plan.screen_turns)
+    return spec
 
 
 def train_subset(rows, count):
@@ -68,8 +79,7 @@ def suites(args, task):
     root = source_dir(args.data_root)
     groups = partitions(root)
     train_ids = {int(row[0]) for row in np.load(root / "train.npy", allow_pickle=True)}
-    if any(train_ids.intersection(ids) for ids in [groups["inner"], *groups["diagnosis"],
-                                                   *groups["policy_selection"]]):
+    if any(train_ids.intersection(ids) for ids in [groups["inner"], *groups["evolve"]]):
         raise ValueError("Training and validation trajectories overlap.")
     digest = fingerprint(root)
     result = []
@@ -78,7 +88,7 @@ def suites(args, task):
     for role in ("policy_selection", "final_test"):
         final = role == "final_test"
         budget = spec["final_budget"] if final else spec[tier][role]
-        cohorts = groups[role] if final else groups["diagnosis"] + groups["policy_selection"]
+        cohorts = groups[role] if final else groups["evolve"]
         name = "final_test" if final else "evolve"
         cases = [dict(case_id=f"porto-{name}-{i}-{seed}", seed=seed,
                       partition=dict(user_ids=ids, sha256=digest_json(ids)))
@@ -94,17 +104,19 @@ def suites(args, task):
 
 
 def verify(root, suite):
+    if suite.purpose == "final_test":
+        splits.manifest(root, final=True)
     groups = partitions(root)
     allowed = groups.get(suite.purpose, [])
     if suite.purpose == "diagnosis" and suite.suite_id.startswith("porto-po-v3-"):
-        allowed = groups["diagnosis"] + groups["policy_selection"]
+        allowed = groups["evolve"]
     for case in suite.cases:
         ids = list(case.partition.user_ids)
         if ids not in allowed or digest_json(ids) != case.partition.sha256:
             raise ValueError("Unauthorized Porto evaluation partition.")
 
 
-def score(harness, suite, case, source):
+def score(harness, suite, case, source, *, skip_baseline=False):
     """Only after inner PO has committed to its best experiment."""
     state = harness.state
     root = state.root
@@ -115,6 +127,8 @@ def score(harness, suite, case, source):
     if suite.purpose == "final_test":
         selected = {summary["best_exp_id"]}
     device = "cpu" if state.config.gpu_id is None else f"cuda:{state.config.gpu_id}"
+    if skip_baseline and suite.purpose == "diagnosis":
+        selected.discard(summary["baseline_exp_id"])
     write_json(root / "outer_request.json", dict(experiments=sorted(selected), source=str(source),
                ids=list(case.partition.user_ids), purpose=suite.purpose, seed=case.seed, device=device))
     with harness.runner.gpu_lock():

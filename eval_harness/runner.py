@@ -58,15 +58,21 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
         provider = OpenAICompatibleProvider(llm_model, suite.llm_tool_mode, args.llm_base_url,
                                             {**suite.llm_extra_body, "seed": case.seed})
     harness = HarnessOrchestrator(task, config, profile, model_profile, provider)
+    if args.backend == "real" and suite.purpose == "diagnosis" and (
+            suite.model == "MulT-TTE" or sequence.nested_validation(suite)):
+        harness.state.baseline_pool = getattr(args, "baseline_pool", None)
     print(f"{case.case_id} seed={case.seed} run={harness.state.root}", flush=True)
     start = monotonic()
     error = None
     try:
         harness.run()
-        if suite.model == "MulT-TTE" and args.backend == "real":
-            porto.score(harness, suite, case, source)
-        elif sequence.nested_validation(suite) and args.backend == "real":
-            sequence.score(harness, suite, case, source)
+        if args.backend == "real" and (suite.model == "MulT-TTE" or sequence.nested_validation(suite)):
+            scorer = porto.score if suite.model == "MulT-TTE" else sequence.score
+            pool = getattr(harness.state, "baseline_pool", None)
+            if pool is None:
+                scorer(harness, suite, case, source)
+            else:
+                pool.score(harness, suite, case, source, scorer)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"[:1200]
     return collect_case(harness.state.root, case, suite, monotonic() - start, error)
@@ -75,7 +81,7 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
 def evaluate_suite(args, policy=None):
     suite = Suite.model_validate_json(args.suite.read_text(encoding="utf-8"))
     if (args.backend == "real" and suite.purpose == "final_test"
-            and suite.model in ("MulT-TTE", *sequence.NESTED_MODELS)
+            and (suite.model == "MulT-TTE" or sequence.nested_validation(suite) or suite.model in sequence.NESTED_MODELS)
             and not getattr(args, "sealed_final", False)):
         raise ValueError("Use python -m traj_rsi.final with a completed frozen workflow.")
     llm_model = args.llm_model or suite.llm_model
@@ -123,6 +129,9 @@ def evaluate_suite(args, policy=None):
     if distilled is not None and not args.experience_retrieval:
         raise ValueError("Gated distilled experiences require experience retrieval to be enabled.")
     report_metadata = {
+        "single_outer": (suite.purpose == "diagnosis" and
+                         (suite.model == "MulT-TTE" or sequence.nested_validation(suite))
+                         and len({case.partition.sha256 for case in suite.cases}) == 1),
         "suite_id": suite.suite_id, "suite_purpose": suite.purpose,
         "suite_config_sha256": digest_json(suite.model_dump(mode="json")),
         "higher_is_better": suite.higher_is_better,

@@ -23,7 +23,7 @@ RULES = {
         "Large adjustments may be risky.",
         "Test smaller isolated steps and compare with the same parent."),
     "po_unstable": (
-        "The same PO action on the same parent improved and worsened MAE across partitions.",
+        "The same PO action on the same parent improved and worsened MAE across partitions or seeds.",
         "The gain may depend on the evaluation cohort.",
         "Avoid hard rules based on one cohort. Seek consistent improvements."),
 }
@@ -72,7 +72,8 @@ def findings(group):
     for key, trials in actions.items():
         wins = [r for r in trials if r["gain"] >= 1]
         losses = [r for r in trials if r["gain"] <= -1]
-        if any(a["partition_sha256"] != b["partition_sha256"] for a in wins for b in losses):
+        if any((a["partition_sha256"], a.get("seed")) != (b["partition_sha256"], b.get("seed"))
+               for a in wins for b in losses):
             yield "po_unstable", key, wins + losses, []
 
 
@@ -83,7 +84,7 @@ def study_memory(rows, ledger):
         raise ValueError("Study memory requires diagnosis evidence.")
     temporary, failures = [], []
     for rule in distill(rows):
-        if rule.supporting_partitions != 1 or rule.counterexamples:
+        if rule.supporting_partitions != 1 or rule.validation_status != "provisional" or rule.counterexamples:
             continue
         gain = mean(e.validation_gain for e in rule.supporting_evidence)
         if abs(gain) < 1:

@@ -47,7 +47,7 @@ def test_uncited_patch_carries_no_support_and_ranks_below_cited():
                                llm_callable=lambda m, a: reply({"experience_top_k": 1}))
     assert uncited.diagnostic is None
     cited = propose_with_llm(report, suite, parent, criteria, round_candidates=[uncited],
-                             llm_callable=lambda m, a: reply({"max_effective_changes": 2, "avoid_noop_po": True},
+                             llm_callable=lambda m, a: reply({"max_effective_changes": 2, "experience_top_k": 3},
                                                              "multi_parameter_regression-x"))
     assert cited.diagnostic.diagnostic_id == "multi_parameter_regression-x"
     records = [{"patch_id": uncited.patch_id}, {"patch_id": cited.patch_id}]
@@ -59,7 +59,7 @@ def test_citation_must_touch_related_fields_and_edit_count_is_capped():
     suite, report, parent, criteria = setup()
     replies = [
         reply({"experience_top_k": 1}, "da_operator_regression-y"),
-        reply({"avoid_noop_po": True, "recent_trials_window": 7, "experience_top_k": 4}),
+        reply({"max_effective_changes": 3, "recent_trials_window": 7, "experience_top_k": 4}),
         reply({"da_guidance": "Avoid Ti-crop on short sessions."}, "da_operator_regression-y"),
     ]
     seen = []
@@ -114,7 +114,7 @@ def test_da_operator_regressions_become_per_operator_findings():
     assert len(ids) == 2 and len(set(ids)) == 2
 
 
-def test_workflow_early_stop_after_completed_rounds_counts_as_success(monkeypatch):
+def test_workflow_early_stop_after_completed_rounds_counts_as_success(legacy_catalog, monkeypatch):
     task = TaskSpec(task="Next_Location_Prediction", dataset="foursquare", city="NewYork",
                     model="DeepMove", mode="joint", metric_name="Recall@5", higher_is_better=True)
 
@@ -127,7 +127,7 @@ def test_workflow_early_stop_after_completed_rounds_counts_as_success(monkeypatc
 
     def propose(messages, **kwargs):
         slot = len(json.loads(messages[1]["content"]).get("other_candidates_in_this_round", []))
-        changes = [{"skip_repeated_da": True}, {"avoid_noop_po": True}, {"include_previous_overrides": True},
+        changes = [{"skip_repeated_da": True}, {"max_effective_changes": 3}, {"include_previous_overrides": True},
                    {"po_parent_mode": "best_overall"}, {"recent_trials_window": 1}][slot]
         return reply(changes)
 
@@ -206,3 +206,18 @@ def test_training_timeout_is_counted_once_in_reliability():
         row = collect_case(root, case, SimpleNamespace(metric_name="MAE"), 1, error="timeout")
     assert row["tool_failures"] == {"timeout": 2}
     assert reliability_totals([row]) == {"training_failures": 1}
+
+def test_po_guards_are_fixed_even_for_legacy_policies():
+    from traj_rsi.proposer import EVOLVABLE_FIELDS, MODULE_FIELDS
+    suite, report, parent, criteria = setup()
+    for key in ("skip_repeated_po", "avoid_noop_po", "include_parent_config"):
+        assert getattr(parent, key) is True
+        legacy = OptimizerPolicy.model_validate({**parent.model_dump(), key: False})
+        assert getattr(legacy, key) is True
+        assert key not in EVOLVABLE_FIELDS
+        assert all(key not in fields for fields in MODULE_FIELDS.values())
+        for value in (True, False):
+            def invalid(messages, attempt):
+                assert key not in messages[0]["content"]
+                return reply({key: value, "experience_top_k": 3})
+            assert propose_with_llm(report, suite, parent, criteria, llm_callable=invalid) is None

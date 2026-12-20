@@ -14,6 +14,7 @@ class SequenceBackend:
         self.state, self.runner = state, runner
         self.config, self.task = state.config, state.task
         self.defaults = {k: v["default"] for k, v in model_profile["parameters"].items()}
+        self.validation_only = False
         self.baseline = state.root / "artifacts/splits.json"
 
     def format_data(self):
@@ -27,17 +28,31 @@ class SequenceBackend:
             raise ValueError("These sequence files have no Joint76 user IDs. Use --sample-sequences.")
         files = self.files(self.config.formatted_input)
         nested = getattr(self.config, "sequence_outer_validation", False)
-        if nested:
+        from .splits import manifest
+        saved = manifest(self.config.formatted_input)
+        if saved:
+            inner_ids = saved["inner"]
+        elif nested or (getattr(self.config, "calibration", False) and self.task.model in ("TrajBERT", "TrajGPT")):
             from eval_harness.sequence import partitions
             inner_ids = partitions(self.config.formatted_input)["inner"]
         else:
             inner_ids = list(self.config.fixed_partition.user_ids) if cohort else None
-        if outer or cohort or nested:
+        if saved or outer or cohort or nested or getattr(self.config, "calibration", False):
             del files["test"]
         for path in files.values():
             if not path.is_file():
                 raise ValueError(f"Missing sequence input: {path}")
-        write_json(self.baseline, {"validation_ids": inner_ids,
+        self.validation_only = "test" not in files
+        metadata = {}
+        if saved:
+            from .budgets import budget_for
+            plan = budget_for(self.task.model, self.task.dataset)
+            if plan.split is None or any(files[k].name != v for k, v in plan.split.files.items() if k != "test"):
+                raise ValueError("Backend files differ from the registered split")
+            metadata = dict(split_sha256=saved["split_sha256"],
+                            budget=plan.model_dump())
+        write_json(self.baseline, {"validation_ids": inner_ids, **metadata,
+                                   **({"calibration": True} if getattr(self.config, "calibration", False) else {}),
                                    "files": {k: str(v) for k, v in files.items()},
                                    "dataset": self.task.dataset, "model": self.task.model,
                                    "sample_sequences": self.config.sample_sequences})
@@ -73,6 +88,14 @@ class SequenceBackend:
                             root, dict(os.environ, PYTHONPATH=str(repo), OMP_NUM_THREADS=str(cfg.threads),
                                        MKL_NUM_THREADS=str(cfg.threads), PYTHONUNBUFFERED="1"),
                             paths["log"], train=True)
+        if getattr(cfg, "calibration", False) or self.validation_only:
+            info_path = root / "split_info.json"
+            info = json.loads(info_path.read_text(encoding="utf8"))
+            info["split_sha256"] = json.loads(self.baseline.read_text(encoding="utf8")).get("split_sha256")
+            info.update(model=self.task.model, dataset=self.task.dataset, seed=cfg.seed,
+                        calibration=getattr(cfg, "calibration", False))
+            info.setdefault("epochs_budgeted", cfg.epochs)
+            write_json(info_path, info)
         if cfg.save_weights:
             paths["weights"] = root / "weights.pt"
             if not paths["weights"].is_file():
@@ -83,8 +106,7 @@ class SequenceBackend:
                 raise ValueError("Invalid sequence metrics.")
             return data
         paths["split_info"] = root / "split_info.json"
-        if cfg.fixed_partition and (self.task.model == "MulT-TTE" or cfg.evaluation_purpose == "diagnosis"
-                                    or getattr(cfg, "sequence_outer_validation", False)):
+        if self.validation_only:
             del paths["test"]
             return read("validation"), {}, {k: self.state.relative(p) for k, p in paths.items()}
         return read("validation"), read("test"), {k: self.state.relative(p) for k, p in paths.items()}

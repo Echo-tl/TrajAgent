@@ -34,12 +34,15 @@ def test_porto_protocol(tmp_path):
                            llm_extra_body={}, pilot=False)
     diagnosis, selection, final = prepare_suites(args, task)
     check_suite_roles(diagnosis, selection, final)
-    assert diagnosis == selection and len(selection.cases) == 8
+    assert diagnosis == selection and len(selection.cases) == 3
     porto.verify(root, selection)
     from traj_rsi.evolution import pilot_suite
     assert pilot_suite(diagnosis, 1).budget.sample_sequences == 10000
+    assert pilot_suite(diagnosis, 1).budget.stage_turns == 4
+    assert pilot_suite(diagnosis, 1).budget.epochs == 20
     assert selection.budget.sample_sequences == 20000
-    assert {c.seed for c in selection.cases} == {20, 21}
+    assert {c.seed for c in selection.cases} == {10, 11, 12}
+    assert selection.budget.stage_turns == 4
     assert final.budget.sample_sequences is None and final.budget.epochs == 50
     assert [c.seed for c in final.cases] == [100, 101, 102]
     args.pilot = True
@@ -49,7 +52,7 @@ def test_porto_protocol(tmp_path):
     assert selection.budget.epochs == 20 and selection.budget.timeout_seconds is None
     groups = porto.partitions(root)
     assert len(groups["inner"]) == 60
-    ids = groups["inner"] + sum(groups["diagnosis"] + groups["policy_selection"], [])
+    ids = groups["inner"] + sum(groups["evolve"], [])
     assert sorted(ids) == list(range(100))
     np.save(root / "val.npy", np.arange(100)[::-1].reshape(-1, 1))
     assert groups == porto.partitions(root)
@@ -101,6 +104,13 @@ def test_porto_study_memory_and_diagnostics():
                outcome="improved", gain=10., validation=90., parent_validation=100.,
                baseline_validation=100., still_learning=True, snapshot_id="snap",
                training_started=True, repeats_step_id=None, experiment_log=None, tool="po")
+    same_split = [dict(row, single_outer=True, seed=s, run_id=f"run{s}") for s in (10, 11)]
+    hints = agent_report(identify_patterns(same_split)).findings
+    assert hints and all(h.supporting_partitions == 1 and h.supporting_seeds == 2 for h in hints)
+    rule, = distill(same_split)
+    assert rule.supporting_partitions == 1 and rule.validation_status == "corroborated"
+    assert distill([same_split[0], dict(same_split[1], seed=10)])[0].validation_status == "provisional"
+    assert distill([same_split[0], dict(same_split[1], outcome="regressed", gain=-10)])[0].validation_status == "mixed"
     other = dict(row, run_id="r2", partition_sha256="b")
     rejection = dict(round_index=1, patch_id="p", changes={"skip_repeated_po":True}, status="rejected")
     memory = study_memory([row], [rejection])

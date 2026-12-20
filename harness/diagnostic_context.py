@@ -30,6 +30,7 @@ class DiagnosticHint(CheckedModel):
     suggestion: str
     observation_count: int
     supporting_partitions: int
+    supporting_seeds: int = 0
     counterexample_count: int
     evidence: List[EvidenceRef]
 

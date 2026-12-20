@@ -1,5 +1,6 @@
 import json
 
+from .conditional_policy import resolve, signals, GUIDANCE
 from .backend import read_model_config
 from .schemas import Stage
 
@@ -65,35 +66,29 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
                 payload["da_previous_actions"] = [
                     trial.arguments for trial in working.attempts if trial.stage == Stage.OPTIMIZE_DA
                 ]
-        if policy and state.stage == Stage.OPTIMIZE_PO:
-            if policy.po_parent_mode == "best_overall":
-                ranked = [r for r in state.ranked()
-                          if r.stage in (Stage.BASELINE, Stage.OPTIMIZE_DA, Stage.OPTIMIZE_PO)]
-                parent = ranked[0] if ranked else next(
-                    (r for r in state.records if r.exp_id == working.parent_exp_id), None)
-                if parent is not None:
-                    payload["po_parent_exp_id"] = parent.exp_id
+        if state.stage == Stage.OPTIMIZE_PO:
+            decision = getattr(state, "po_decision", None) or resolve(policy, **signals(working))
+            best = decision["parent_mode"] == "best_overall"
+            parent_id = working.best_exp_id if best else working.parent_exp_id
+            parent = next((r for r in state.records if r.exp_id == parent_id), None)
+            payload["po_parent_exp_id"] = parent_id
+            payload["po_parent_configuration"] = read_model_config(state.root, parent)
+            payload["po_decision"] = {**signals(working), **decision}
+            system += " Follow po_decision and the effective change limit relative to po_parent_configuration. "
+            system += GUIDANCE.get(decision["action"], "")
+            if best:
+                payload["po_previous_overrides"] = [
+                    trial.arguments for trial in working.attempts if trial.stage == Stage.OPTIMIZE_PO
+                ]
             else:
-                parent = next((r for r in state.records if r.exp_id == working.parent_exp_id), None)
-            if policy.include_parent_config:
-                payload["po_parent_configuration"] = read_model_config(state.root, parent)
-            if policy.avoid_noop_po or policy.include_previous_overrides:
-                if policy.po_parent_mode == "best_overall":
-                    payload["po_previous_overrides"] = [
-                        trial.arguments for trial in working.attempts if trial.stage == Stage.OPTIMIZE_PO
-                    ]
-                else:
-                    payload["po_previous_overrides"] = [
-                        trial.arguments for trial in working.attempts if trial.stage == Stage.OPTIMIZE_PO
-                        and trial.parent_exp_id == working.parent_exp_id
-                    ]
-            if policy.avoid_noop_po:
-                system += (
-                    " Submit one override with a legal value from the tool schema that differs from "
-                    "po_parent_configuration. Returning the parent value trains nothing. "
-                    "Choose a fresh value or parameter. If an earlier choice regressed, try a "
-                    "different setting while keeping the same parent as your comparison."
-                )
+                payload["po_previous_overrides"] = [
+                    trial.arguments for trial in working.attempts if trial.stage == Stage.OPTIMIZE_PO
+                    and trial.parent_exp_id == working.parent_exp_id
+                ]
+            system += (
+                " Change at least one legal parameter from its parent value. "
+                "Do not repeat a configuration already evaluated on the same data."
+            )
     if diagnostics:
         system += " Treat trajectory diagnostics as historical observations and unverified hypotheses."
         payload["trajectory_diagnostics"] = diagnostics

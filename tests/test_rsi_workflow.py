@@ -47,7 +47,7 @@ def test_phase_documents():
 
 
 @pytest.mark.parametrize("toggle", [False, True])
-def test_evolve_two_rounds(monkeypatch, toggle):
+def test_evolve_two_rounds(legacy_catalog, monkeypatch, toggle):
     reports = []
     original = MockBackend.preprocess
 
@@ -94,8 +94,8 @@ def test_evolve_two_rounds(monkeypatch, toggle):
         assert "paired" in payload["trajectory_diagnosis"]["summary"]
         feedback.append(len(payload["sim_evolution_ledger"]))
         slot = len(payload.get("other_candidates_in_this_round", []))
-        changes = [{"skip_repeated_da": True} if feedback[-1] == 0 else {"skip_repeated_po": True},
-                   {"avoid_noop_po": True}, {"include_previous_overrides": True},
+        changes = [{"skip_repeated_da": True} if feedback[-1] == 0 else {"experience_top_k": 3},
+                   {"max_effective_changes": 3}, {"include_previous_overrides": True},
                    {"po_parent_mode": "best_overall"}, {"recent_trials_window": 1}][slot]
         if toggle and len(feedback) == 1:
             payload = json.loads(messages[1]["content"])

@@ -9,7 +9,7 @@ from eval_harness.report import compare
 from harness.policy_registry import read_json, registry_transaction
 from harness.schemas import OptimizerPolicy
 
-from .strategy import parent_signature
+from .strategy import paired_parents_match
 
 
 def assess(registry, stable, live):
@@ -30,8 +30,7 @@ def assess(registry, stable, live):
             raise ValueError("A rollback decision requires complete paired monitoring results.")
         stable_cases = {case["case_id"]: case for case in stable["cases"]}
         for case in live["cases"]:
-            signature = parent_signature(case)
-            if signature is None or signature != parent_signature(stable_cases[case["case_id"]]):
+            if not paired_parents_match(stable_cases[case["case_id"]], case, (stable["policy"], live["policy"])):
                 raise ValueError(f"Monitoring parent configuration differs for {case['case_id']}.")
         direction = 1 if monitor["higher_is_better"] else -1
         gain = direction * result["mean_delta"]["validation"]
