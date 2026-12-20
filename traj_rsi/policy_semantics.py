@@ -3,7 +3,7 @@ import json
 from typing import get_args
 
 from harness.conditional_policy import BEST_ACTIONS, GUIDANCE, NEUTRAL
-from harness.schemas import FailureRecovery, SearchStrategy, Trigger
+from harness.schemas import FailureRecovery, SearchStrategy, Trigger, ParameterCategory
 
 PHASE = {
     "initial": "First PO decision, including a one-turn budget.",
@@ -16,6 +16,7 @@ ACTIONS = {
     **GUIDANCE,
 }
 FIELDS = {
+    "parameter_priority": ("soft", "Ordered unique category lists for default, initial, improving, non_improving, regressing and final. Empty child inherits default; empty default leaves selection autonomous. Explicit final takes precedence unless recovering; tool errors use default. Categories absent from the model are ignored. The list is advice, never a parameter whitelist. Use model_parameter_groups in task_context."),
     "search_strategy": ("mixed", "Choose a phase action. Direction and magnitude are advice, parent choice is enforced."),
     "failure_recovery": ("mixed", "Set trigger_after=1..3 consecutive successful trials missing the historical best and action together. Threshold must be lower than stage_turns. Disable with null and llm_decide."),
     "max_effective_changes": ("hard", "Limit effective differences from the selected parent. Use null (uncapped), integer 1..5 or partial map default/initial/improving/non_improving/regressing/final. Null child inherits default. A final cap overrides progress unless recovering. Errors use default."),
@@ -45,6 +46,7 @@ def semantics():
         "failure_recovery.action": get_args(FailureRecovery.model_fields["action"].annotation),
         "actions": {k: dict(advice_only=v, enforced_parent="best_overall" if k in BEST_ACTIONS else "configured")
                     for k, v in ACTIONS.items()},
+        "parameter_categories": get_args(ParameterCategory),
         "trigger_events": get_args(Trigger),
         "events": "initial and improving as above. regressing means worse than actual parent. non_improving trigger means missed best without regression. stagnating means at least two consecutive misses. repeat covers a repeated proposal or duplicate/no-change tool feedback.",
         "precedence": "Tool error, recovery, explicit final action, progress. Recovery actions do not rerun a known configuration. experience_guided never enables retrieval by itself.",

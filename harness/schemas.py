@@ -61,6 +61,26 @@ class ChangeLimits(CheckedModel):
     final: Optional[ChangeCount] = None
 
 
+ParameterCategory = Literal["optimization", "training", "regularization", "capacity", "architecture", "model_specific"]
+
+
+class ParameterPriority(CheckedModel):
+    default: Tuple[ParameterCategory, ...] = ()
+    initial: Tuple[ParameterCategory, ...] = ()
+    improving: Tuple[ParameterCategory, ...] = ()
+    non_improving: Tuple[ParameterCategory, ...] = ()
+    regressing: Tuple[ParameterCategory, ...] = ()
+    final: Tuple[ParameterCategory, ...] = ()
+
+    @model_validator(mode="after")
+    def unique_categories(self):
+        for field in type(self).model_fields:
+            values = getattr(self, field)
+            if len(values) != len(set(values)):
+                raise ValueError(f"Duplicate parameter category in {field}.")
+        return self
+
+
 class SearchStrategy(CheckedModel):
     initial: Literal["llm_decide", "explore", "experience_guided", "conservative"] = "llm_decide"
     improving: Literal["llm_decide", "continue_direction", "local_refine", "explore"] = "llm_decide"
@@ -79,6 +99,7 @@ class OptimizerPolicy(CheckedModel):
     patch_id: Optional[str] = None
     # PO guardrails
     max_effective_changes: Optional[Union[ChangeCount, ChangeLimits]] = None
+    parameter_priority: ParameterPriority = Field(default_factory=ParameterPriority)
     search_strategy: SearchStrategy = Field(default_factory=SearchStrategy)
     failure_recovery: FailureRecovery = Field(default_factory=FailureRecovery)
     retrieval_triggers: Tuple[Trigger, ...] = ("regressing", "repeat", "stagnating")

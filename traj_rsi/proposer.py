@@ -14,13 +14,14 @@ from harness.schemas import OptimizerPolicy, da_operator_names
 
 
 from .policy_guard import violations
+from harness.profile import load_catalog, parameter_groups
 from .policy_semantics import EVOLVABLE_FIELDS, prompt_table
 
 SIM_LEDGER_NAME = "evolution_memory.jsonl"
 PROPOSER_MAX_TOKENS = 4096
 
-CONDITIONAL = {"search_strategy", "failure_recovery", "retrieval_triggers", "experience_selection_mode"}
-NESTED = {"search_strategy", "failure_recovery", "max_effective_changes"}
+CONDITIONAL = {"parameter_priority", "search_strategy", "failure_recovery", "retrieval_triggers", "experience_selection_mode"}
+NESTED = {"parameter_priority", "search_strategy", "failure_recovery", "max_effective_changes"}
 DEFAULT_MAX_POLICY_EDITS = 2
 
 # Policy fields that can plausibly address a finding from each diagnosis module.
@@ -133,16 +134,26 @@ def normalize_edits(parent, changes):
     return edits
 
 
+def model_parameter_groups(model):
+    entry = load_catalog()["models"].get(model, {})
+    return parameter_groups({"parameters": entry.get("parameters", {})})
+
+
 def conditional_error(parent, candidate, suite):
     diff = policy_diff(parent, candidate)
     roots = {path.split(".")[0] for path in diff}
     if suite.mode == "da" and roots & (CONDITIONAL | {"max_effective_changes"}):
         return "Conditional PO rules require a PO stage."
+    if "parameter_priority" in roots:
+        available = model_parameter_groups(suite.model)
+        for key, change in diff.items():
+            if key.startswith("parameter_priority.") and change["after"] and not set(change["after"]) <= set(available):
+                return f"Parameter priority contains unavailable categories. Available: {sorted(available)}."
     turns = suite.budget.stage_turns
     recovery = candidate.failure_recovery
     if "failure_recovery" in roots and recovery.trigger_after and recovery.trigger_after >= turns:
         return "Recovery cannot activate before the turn budget ends."
-    if turns == 1 and any(k.startswith(("search_strategy.", "max_effective_changes."))
+    if turns == 1 and any(k.startswith(("parameter_priority.", "search_strategy.", "max_effective_changes."))
                           and k.split(".")[1] not in ("initial", "default") for k in diff):
         return "Only initial conditions are reachable with one turn."
     if roots & {"retrieval_triggers", "experience_selection_mode"} and not candidate.experience_top_k:
@@ -433,6 +444,7 @@ def propose_with_llm(
             "inner_llm_model": suite.llm_model,
             "stage_turns": suite.budget.stage_turns,
             "gated_po_count": gated_po_count,
+            "model_parameter_groups": model_parameter_groups(suite.model),
             "cases": len(suite.cases),
         },
         "selector_criteria": criteria.model_dump(mode="json"),

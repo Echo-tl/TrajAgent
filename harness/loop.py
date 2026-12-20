@@ -129,6 +129,9 @@ class UnifiedAgentLoop:
                     "description": "IDs of injected experiences actually relied on for this decision. Omit when unused.",
                 }
         payload = json.loads(messages[-1]["content"])
+        if context:
+            context.update(parameter_groups=getattr(self.state, "parameter_groups", {}),
+                           prioritized_categories=payload.get("parameter_priority", []))
         self.state.trace("policy_context", turn=turn, records=len(self.state.records),
                          recent=len(payload["recent"]), injected=len(injected), available=len(retrieved),
                          overrides=len(payload.get("po_previous_overrides", [])),
@@ -162,10 +165,19 @@ class UnifiedAgentLoop:
         learned = self.experiences.observe(self.state.task, trial, self.state.config.model_dump(mode="json"),
                                            before.problem_type) if trial else None
         changes = None
-        if injected and trial and trial.stage == Stage.OPTIMIZE_PO and trial.status == "success":
+        if trial and trial.stage == Stage.OPTIMIZE_PO and trial.status == "success":
             records = {r.exp_id: r for r in self.state.records}
             changes = config_diff(read_model_config(self.state.root, records.get(trial.parent_exp_id)),
                                   read_model_config(self.state.root, records.get(exp_id)))
+        if context and changes is not None:
+            changed = {c["parameter"] for c in changes}
+            categories = [name for name, params in context["parameter_groups"].items()
+                          if changed.intersection(params)]
+            ranked = context["prioritized_categories"]
+            self.state.trace("parameter_priority_feedback", turn=turn, exp_id=exp_id,
+                             prioritized_categories=ranked, changed_categories=categories,
+                             top_category_used=bool(ranked and ranked[0] in categories),
+                             validation=trial.validation_score)
         links = [experience_feedback(entry, trial, entry.experience_id in reported, changes)
                  for entry in injected]
         self.state.trace("experience_feedback", turn=turn, snapshot_id=before.snapshot_id, exp_id=exp_id,

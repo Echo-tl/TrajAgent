@@ -65,6 +65,15 @@ def load_profile(task, dataset, model, catalog=None, *, mode=None):
     return profile, selected
 
 
+def parameter_groups(profile):
+    """List only parameters available to this model's PO tool."""
+    groups = {}
+    for name, spec in profile["parameters"].items():
+        if spec.get("tunable", True) and spec.get("category"):
+            groups.setdefault(spec["category"], []).append(name)
+    return groups
+
+
 def parameter_schema(profile, *, include_fixed=False):
     fields = {}
     types = {"int": int, "float": float, "str": str}

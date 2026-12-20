@@ -42,14 +42,14 @@
       "metric": {"name": "Recall@5", "higher_is_better": true, "legacy_key": "Recall@5"},
       "parameter_source": "harness",
       "parameters": {
-        "learning_rate": {"type": "float", "gt": 0, "le": 1, "default": 0.001, "description": "优化器步长；过大易震荡不收敛，过小收敛慢。"},
-        "batch_size": {"type": "int", "ge": 1, "le": 256, "default": 32, "description": "每步训练样本数；大 batch 更稳更快，小 batch 泛化往往更好。"},
-        "dropout_p": {"type": "float", "ge": 0, "lt": 1, "default": 0.5, "description": "Dropout 比例，用于抑制稀疏签到数据上的过拟合。"},
-        "hidden_size": {"type": "int", "ge": 1, "le": 1024, "default": 500, "description": "循环网络隐层维度，控制序列转移建模容量。"},
-        "loc_emb_size": {"type": "int", "ge": 1, "le": 1024, "default": 500, "description": "POI 位置嵌入维度，决定离散地点表征能力。"},
-        "tim_emb_size": {"type": "int", "ge": 1, "le": 128, "default": 10, "description": "时间槽嵌入维度，用于刻画多尺度周期出行规律。"},
-        "rnn_type": {"type": "str", "choices": ["LSTM", "GRU"], "default": "LSTM", "description": "循环编码器单元类型。"},
-        "attn_type": {"type": "str", "choices": ["dot", "general"], "default": "dot", "description": "历史注意力打分机制类型。"}
+        "learning_rate": {"category": "optimization", "type": "float", "gt": 0, "le": 1, "default": 0.001, "description": "优化器步长；过大易震荡不收敛，过小收敛慢。"},
+        "batch_size": {"category": "training", "type": "int", "ge": 1, "le": 256, "default": 32, "description": "每步训练样本数；大 batch 更稳更快，小 batch 泛化往往更好。"},
+        "dropout_p": {"category": "regularization", "type": "float", "ge": 0, "lt": 1, "default": 0.5, "description": "Dropout 比例，用于抑制稀疏签到数据上的过拟合。"},
+        "hidden_size": {"category": "capacity", "type": "int", "ge": 1, "le": 1024, "default": 500, "description": "循环网络隐层维度，控制序列转移建模容量。"},
+        "loc_emb_size": {"category": "capacity", "type": "int", "ge": 1, "le": 1024, "default": 500, "description": "POI 位置嵌入维度，决定离散地点表征能力。"},
+        "tim_emb_size": {"category": "capacity", "type": "int", "ge": 1, "le": 128, "default": 10, "description": "时间槽嵌入维度，用于刻画多尺度周期出行规律。"},
+        "rnn_type": {"category": "architecture", "type": "str", "choices": ["LSTM", "GRU"], "default": "LSTM", "description": "循环编码器单元类型。"},
+        "attn_type": {"category": "architecture", "type": "str", "choices": ["dot", "general"], "default": "dot", "description": "历史注意力打分机制类型。"}
       }
     },
     "GETNext": {
@@ -130,7 +130,7 @@
       "parameter_source": "UniEnv/model_lib/MulT-TTE/utils/model_config.json",
       "parameter_section": "MulT_TTE",
       "parameters": {
-        "input_dim": {
+        "input_dim": {"category": "model_specific", 
           "type": "int",
           "default": 120,
           "choices": [
@@ -138,7 +138,7 @@
           ],
           "description": "Combined feature width"
         },
-        "seq_input_dim": {
+        "seq_input_dim": {"category": "model_specific", 
           "type": "int",
           "default": 120,
           "choices": [
@@ -146,7 +146,7 @@
           ],
           "description": "GRU input width"
         },
-        "seq_hidden_dim": {
+        "seq_hidden_dim": {"category": "capacity", 
           "type": "int",
           "default": 128,
           "choices": [
@@ -154,7 +154,7 @@
           ],
           "description": "GRU hidden size"
         },
-        "seq_layer": {
+        "seq_layer": {"category": "architecture", 
           "type": "int",
           "default": 2,
           "choices": [
@@ -162,7 +162,7 @@
           ],
           "description": "GRU layers"
         },
-        "bert_hiden_size": {
+        "bert_hiden_size": {"category": "capacity", 
           "type": "int",
           "default": 64,
           "choices": [
@@ -170,7 +170,7 @@
           ],
           "description": "BERT hidden size"
         },
-        "decoder_layer": {
+        "decoder_layer": {"category": "architecture", 
           "type": "int",
           "default": 3,
           "choices": [
@@ -178,7 +178,7 @@
           ],
           "description": "Decoder layers"
         },
-        "decode_head": {
+        "decode_head": {"category": "architecture", 
           "type": "int",
           "default": 1,
           "choices": [
@@ -186,7 +186,7 @@
           ],
           "description": "Decoder heads"
         },
-        "bert_hidden_layers": {
+        "bert_hidden_layers": {"category": "architecture", 
           "type": "int",
           "default": 4,
           "choices": [
@@ -194,7 +194,7 @@
           ],
           "description": "BERT layers"
         },
-        "bert_attention_heads": {
+        "bert_attention_heads": {"category": "architecture", 
           "type": "int",
           "default": 8,
           "choices": [
@@ -202,40 +202,40 @@
           ],
           "description": "BERT attention heads"
         },
-        "batch_size": {
+        "batch_size": {"category": "training", 
           "type": "int",
           "default": 48,
           "gt": 0,
           "description": "batch size"
         },
-        "patience": {
+        "patience": {"category": "training", 
           "type": "int",
           "default": 10,
           "gt": 0,
           "tunable": false,
           "description": "上游早停默认值，实际由 training_budgets.json 控制。"
         },
-        "lr": {
+        "lr": {"category": "optimization", 
           "type": "float",
           "default": 0.001,
           "gt": 0,
           "description": "lr"
         },
-        "beta": {
+        "beta": {"category": "optimization", 
           "type": "float",
           "default": 0.7,
           "gt": 0,
           "description": "beta",
           "lt": 1
         },
-        "mask_rate": {
+        "mask_rate": {"category": "regularization", 
           "type": "float",
           "default": 0.4,
           "gt": 0,
           "description": "mask rate",
           "lt": 1
         },
-        "loss_val": {
+        "loss_val": {"category": "model_specific", 
           "type": "float",
           "default": 300.0,
           "gt": 0,
@@ -291,13 +291,13 @@
       "metric": {"name": "MAE", "higher_is_better": false, "legacy_key": "MAE"},
       "parameter_source": "UniEnv/etc/model_config/TrajBERT.json",
       "parameters": {
-        "hidden_size": {"type": "int", "ge": 32, "le": 512, "default": 128, "description": "BERT 隐层与位置嵌入维度；过大易在稀疏轨迹上过拟合。"},
-        "num_attention_heads": {"type": "int", "ge": 1, "le": 16, "default": 4, "description": "多头自注意力头数（需整除 hidden_size）。"},
-        "num_hidden_layers": {"type": "int", "ge": 1, "le": 8, "default": 2, "description": "Transformer 编码器层数，平衡表达力与泛化性。"},
-        "learning_rate": {"type": "float", "ge": 1e-5, "le": 1e-3, "default": 0.0001, "description": "Adam 学习率；过大易震荡，过小在固定预算内欠拟合。"},
-        "batch_size": {"type": "int", "choices": [64, 128, 256], "default": 256, "description": "训练批大小；较小批每轮更新步数更多，但梯度噪声更大。"},
-        "dropout": {"type": "float", "ge": 0, "le": 0.3, "default": 0.1, "description": "BERT 隐层与注意力的 Dropout 比例，抑制稀疏轨迹上的过拟合。"},
-        "weight_decay": {"type": "float", "ge": 0, "le": 0.001, "default": 1e-05, "description": "Adam L2 权重衰减。"}
+        "hidden_size": {"category": "capacity", "type": "int", "ge": 32, "le": 512, "default": 128, "description": "BERT 隐层与位置嵌入维度；过大易在稀疏轨迹上过拟合。"},
+        "num_attention_heads": {"category": "architecture", "type": "int", "ge": 1, "le": 16, "default": 4, "description": "多头自注意力头数（需整除 hidden_size）。"},
+        "num_hidden_layers": {"category": "architecture", "type": "int", "ge": 1, "le": 8, "default": 2, "description": "Transformer 编码器层数，平衡表达力与泛化性。"},
+        "learning_rate": {"category": "optimization", "type": "float", "ge": 1e-5, "le": 1e-3, "default": 0.0001, "description": "Adam 学习率；过大易震荡，过小在固定预算内欠拟合。"},
+        "batch_size": {"category": "training", "type": "int", "choices": [64, 128, 256], "default": 256, "description": "训练批大小；较小批每轮更新步数更多，但梯度噪声更大。"},
+        "dropout": {"category": "regularization", "type": "float", "ge": 0, "le": 0.3, "default": 0.1, "description": "BERT 隐层与注意力的 Dropout 比例，抑制稀疏轨迹上的过拟合。"},
+        "weight_decay": {"category": "optimization", "type": "float", "ge": 0, "le": 0.001, "default": 1e-05, "description": "Adam L2 权重衰减。"}
       },
       "divisibility": [
         {"dividend": "hidden_size", "divisor": "num_attention_heads"}
@@ -447,12 +447,12 @@
       "metric": {"name": "MAE", "higher_is_better": false, "legacy_key": "MAE"},
       "parameter_source": "UniEnv/etc/model_config/DSTPP.json",
       "parameters": {
-        "batch_size": {"type": "int", "choices": [32, 64, 128, 256], "default": 64, "description": "每步训练批次大小。"},
-        "d_inner": {"type": "int", "choices": [32, 64, 128, 256], "default": 64, "description": "Transformer 前馈内部层维度，控制时空扩散表达能力。"},
-        "n_layers": {"type": "int", "choices": [2, 3, 4, 5], "default": 4, "description": "Transformer 编解码块层数，增加可捕捉长程时空依赖但易过拟合。"},
-        "learning_rate": {"type": "float", "ge": 1e-4, "le": 5e-3, "default": 0.001, "description": "AdamW 学习率；扩散训练对步长敏感，过大损失易发散，过小在固定预算内欠拟合。"},
-        "dropout": {"type": "float", "ge": 0, "le": 0.3, "default": 0.1, "description": "Transformer 编码器 Dropout 比例，小数据集上抑制过拟合。"},
-        "weight_decay": {"type": "float", "ge": 0, "le": 0.1, "default": 0.01, "description": "AdamW 解耦权重衰减。"}
+        "batch_size": {"category": "training", "type": "int", "choices": [32, 64, 128, 256], "default": 64, "description": "每步训练批次大小。"},
+        "d_inner": {"category": "capacity", "type": "int", "choices": [32, 64, 128, 256], "default": 64, "description": "Transformer 前馈内部层维度，控制时空扩散表达能力。"},
+        "n_layers": {"category": "architecture", "type": "int", "choices": [2, 3, 4, 5], "default": 4, "description": "Transformer 编解码块层数，增加可捕捉长程时空依赖但易过拟合。"},
+        "learning_rate": {"category": "optimization", "type": "float", "ge": 1e-4, "le": 5e-3, "default": 0.001, "description": "AdamW 学习率；扩散训练对步长敏感，过大损失易发散，过小在固定预算内欠拟合。"},
+        "dropout": {"category": "regularization", "type": "float", "ge": 0, "le": 0.3, "default": 0.1, "description": "Transformer 编码器 Dropout 比例，小数据集上抑制过拟合。"},
+        "weight_decay": {"category": "optimization", "type": "float", "ge": 0, "le": 0.1, "default": 0.01, "description": "AdamW 解耦权重衰减。"}
       }
     },
     "CACSR": {
@@ -638,13 +638,13 @@
       "metric": {"name": "Acc@5", "higher_is_better": true, "legacy_key": null},
       "parameter_source": "https://github.com/ktxlh/TrajGPT/blob/HEAD/modules/model.py",
       "parameters": {
-        "num_heads": {"type": "int", "ge": 1, "le": 8, "default": 2, "description": "注意力头数，需整除 4 倍 d_embed。"},
-        "num_layers": {"type": "int", "ge": 1, "le": 8, "default": 4, "description": "因果编码器层数。"},
-        "num_gaussians": {"type": "int", "ge": 1, "le": 10, "default": 3, "description": "到达时间与停留时长 GMM 的分量数。"},
-        "d_feedforward": {"type": "int", "ge": 16, "le": 256, "default": 32, "description": "解码器前馈层宽度。"},
-        "d_embed": {"type": "int", "ge": 8, "le": 128, "default": 32, "description": "单字段嵌入维度，模型维度为其 4 倍。"},
-        "train_batch_size": {"type": "int", "ge": 16, "le": 256, "default": 64, "description": "训练批大小。"},
-        "patience": {"type": "int", "ge": 5, "le": 100, "default": 50, "tunable": false, "description": "上游早停默认值，实际由 training_budgets.json 控制。"}
+        "num_heads": {"category": "architecture", "type": "int", "ge": 1, "le": 8, "default": 2, "description": "注意力头数，需整除 4 倍 d_embed。"},
+        "num_layers": {"category": "architecture", "type": "int", "ge": 1, "le": 8, "default": 4, "description": "因果编码器层数。"},
+        "num_gaussians": {"category": "model_specific", "type": "int", "ge": 1, "le": 10, "default": 3, "description": "到达时间与停留时长 GMM 的分量数。"},
+        "d_feedforward": {"category": "capacity", "type": "int", "ge": 16, "le": 256, "default": 32, "description": "解码器前馈层宽度。"},
+        "d_embed": {"category": "capacity", "type": "int", "ge": 8, "le": 128, "default": 32, "description": "单字段嵌入维度，模型维度为其 4 倍。"},
+        "train_batch_size": {"category": "training", "type": "int", "ge": 16, "le": 256, "default": 64, "description": "训练批大小。"},
+        "patience": {"category": "training", "type": "int", "ge": 5, "le": 100, "default": 50, "tunable": false, "description": "上游早停默认值，实际由 training_budgets.json 控制。"}
       }
     },
     "MMTEC": {

@@ -5,7 +5,7 @@ from pydantic import create_model
 from .conditional_policy import resolve
 from .backend import TrainingBackend, config_diff, read_model_config
 from .env_runner import ExecutionError
-from .profile import parameter_schema
+from .profile import parameter_schema, parameter_groups
 from .schemas import CheckedModel, EmptyArgs, ExperimentRecord, Stage, ToolResult
 from .state import write_json
 from .tool_base import Tool
@@ -13,6 +13,7 @@ from .tool_base import Tool
 
 def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
     state = registry.state
+    state.parameter_groups = parameter_groups(model_profile)
     policy = state.config.policy
     skip_da_repeats = policy.skip_repeated_da if policy else False
     allowed_da = tuple(policy.allowed_da_operators) if (policy and policy.allowed_da_operators) else None

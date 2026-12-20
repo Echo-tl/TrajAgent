@@ -10,6 +10,14 @@
     "regressing": 1,
     "final": 1
   },
+  "parameter_priority": {
+    "default": [],
+    "initial": [],
+    "improving": [],
+    "non_improving": [],
+    "regressing": [],
+    "final": []
+  },
   "search_strategy": {
     "initial": "explore",
     "improving": "local_refine",

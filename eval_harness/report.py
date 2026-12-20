@@ -66,6 +66,7 @@ def collect_case(root, case, suite, seconds, error=None):
         "retrieval_hits": sum(bool(event.get("items")) for event in events if event["event"] == "experience_retrieval"),
         "experience_steps": experience_steps(events),
         "policy_contexts": [e for e in events if e["event"] == "policy_context"],
+        "parameter_priority_feedback": [e for e in events if e["event"] == "parameter_priority_feedback"],
         "da_trials": [
             {"exp_id": entry["exp_id"], "status": entry["status"], "augmentation": entry.get("augmentation"),
              "validation": (entry.get("validation") or {}).get(suite.metric_name)}

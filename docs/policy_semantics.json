@@ -1,5 +1,17 @@
 {
   "fields": {
+    "parameter_priority": {
+      "default": {
+        "default": [],
+        "initial": [],
+        "improving": [],
+        "non_improving": [],
+        "regressing": [],
+        "final": []
+      },
+      "enforcement": "soft",
+      "meaning": "Ordered unique category lists for default, initial, improving, non_improving, regressing and final. Empty child inherits default; empty default leaves selection autonomous. Explicit final takes precedence unless recovering; tool errors use default. Categories absent from the model are ignored. The list is advice, never a parameter whitelist. Use model_parameter_groups in task_context."
+    },
     "search_strategy": {
       "default": {
         "initial": "llm_decide",
@@ -182,6 +194,14 @@
       "enforced_parent": "best_overall"
     }
   },
+  "parameter_categories": [
+    "optimization",
+    "training",
+    "regularization",
+    "capacity",
+    "architecture",
+    "model_specific"
+  ],
   "trigger_events": [
     "initial",
     "improving",

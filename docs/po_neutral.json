@@ -3,6 +3,14 @@
   "parent_policy_version": null,
   "patch_id": null,
   "max_effective_changes": null,
+  "parameter_priority": {
+    "default": [],
+    "initial": [],
+    "improving": [],
+    "non_improving": [],
+    "regressing": [],
+    "final": []
+  },
   "search_strategy": {
     "initial": "llm_decide",
     "improving": "llm_decide",

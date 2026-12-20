@@ -76,6 +76,13 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
             payload["po_decision"] = {**signals(working), **decision}
             system += " Follow po_decision and the effective change limit relative to po_parent_configuration. "
             system += GUIDANCE.get(decision["action"], "")
+            groups = getattr(state, "parameter_groups", {})
+            ordered = [name for name in decision["parameter_priority"] if groups.get(name)]
+            if ordered:
+                payload["parameter_priority"] = ordered
+                payload["parameter_groups"] = groups
+                system += (" Prefer parameter categories in the listed order, using the current validation evidence "
+                           "and the allowed change limit. Other tunable parameters remain available if justified.")
             if best:
                 payload["po_previous_overrides"] = [
                     trial.arguments for trial in working.attempts if trial.stage == Stage.OPTIMIZE_PO

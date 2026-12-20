@@ -40,3 +40,12 @@ local_refine、continue_direction、exploit_best、verify_best、revert_best、r
 2. 在 trace.jsonl 的 policy_context 中查 signals、resolved、parent_id、selected_ids 和 ranking_ids。ranking_ids 是审计用的候选顺序，只有 selected_ids 对应实际注入的蒸馏经验。
 3. 查看 po_proposal_check 的有效修改与上限，在 ledger.jsonl 中确认实际父配置、训练参数及收益。
 4. 查看 decision.json 中的 policy_activation。正式配对在候选所经历的状态上对比原策略和新策略。新规则若没有改变动作、上限或注入经验，不能凭得分波动发布。触发次数不表示性能提升，仍须通过原有验证收益和可靠性检查。
+
+
+## 参数搜索优先级
+
+parameter_priority 是可演化的 PO 软性策略。初始六个列表均为空，内层 Agent 自主选择参数。每个状态可配置有序类别列表，空列表继承 default，default 为空时没有偏好。末轮优先使用 final，恢复时优先使用当前收益状态，工具错误时使用 default。类别范围包括 optimization、training、regularization、capacity、architecture、model_specific。实际类别和参数名来自模型目录，仅包括可调参数，外层提案会检查模型是否支持对应类别。
+
+例如修改 improving 为 ["optimization", "regularization"]，在刷新历史最优之后优先研究优化器和正则化参数。程序将排序与可用参数映射传给内层 LLM，仍允许有依据地选择其他类别。已有参数合法性、修改数量和预算约束继续执行。
+
+policy_context 记录实际优先级和模型类别映射。parameter_priority_feedback 记录成功训练的有效参数类别、首选类别是否使用及验证值。policy_activation 记录优先级提示实际变化次数和已评估动作采用首选类别的次数，最终发布仍由配对收益与可靠性门控决定。

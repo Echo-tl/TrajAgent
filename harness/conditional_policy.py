@@ -69,6 +69,13 @@ def resolve(policy, progress, final, streak):
         keys.extend([progress, "default"])
         limit_key = next((k for k in keys if getattr(limits, k, None) is not None), "default")
         limit = getattr(limits, limit_key)
+    priority = policy.parameter_priority
+    priority_keys = []
+    if final and source != "failure_recovery" and progress != "tool_error":
+        priority_keys.append("final")
+    priority_keys.extend([progress, "default"])
+    priority_key = next((key for key in priority_keys if getattr(priority, key, ())), "default")
     return dict(action=action, source=source, limit=limit, limit_key=limit_key,
+                parameter_priority=list(getattr(priority, priority_key)), priority_key=priority_key,
                 parent_mode="best_overall" if action in BEST_ACTIONS else policy.po_parent_mode)
 

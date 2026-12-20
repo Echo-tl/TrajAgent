@@ -94,7 +94,8 @@ def test_four_turn_run(tmp_path, monkeypatch):
                             validation_status="corroborated", confidence="moderate", quality="helpful"))
     path = tmp_path / "memory.json"
     path.write_text(json.dumps(dict(schema_version=1, status="gated_online", entries=entries)))
-    p = policy(search_strategy={"improving":"local_refine"}, max_effective_changes={"regressing":1},
+    p = policy(parameter_priority={"initial":["optimization"], "improving":["training"]},
+               search_strategy={"improving":"local_refine"}, max_effective_changes={"regressing":1},
                failure_recovery={"trigger_after":1,"action":"revert_best"},
                experience_top_k=5, retrieval_triggers=["initial"], experience_selection_mode="reliability_first")
     config = RunConfig(python=Path(sys.executable), formatted_input=tmp_path / "mock.csv", runs_dir=tmp_path,
@@ -103,6 +104,8 @@ def test_four_turn_run(tmp_path, monkeypatch):
     provider = Provider()
     root = HarnessOrchestrator(task, config, {**profile, "backend":"fixture"}, model, provider).run()
     first, second, third, last = provider.prompts
+    assert first["parameter_priority"] == ["optimization"]
+    assert second["parameter_priority"] == ["training"]
     items = first["retrieved_experience"]["items"]
     assert len(items) == 5 and items[0]["experience_id"] == "rule-4"
     assert second["po_parent_exp_id"] == third["po_parent_exp_id"] == "exp-002"
@@ -112,6 +115,9 @@ def test_four_turn_run(tmp_path, monkeypatch):
     assert ledger[2]["overrides"] == {"learning_rate":.0005, "batch_size":64}
     assert len(ledger) == 4
     events = [json.loads(s) for s in (root / "trace.jsonl").read_text(encoding="utf8").splitlines()]
+    feedback = [e for e in events if e["event"] == "parameter_priority_feedback"]
+    assert feedback[0]["top_category_used"]
+    assert feedback[0]["changed_categories"] == ["optimization"]
     contexts = [e for e in events if e["event"] == "policy_context"]
     assert contexts[0]["ranking_ids"]["similarity_first"][0] == "rule-0"
     stats = policy_activation(policy(), p, [{"case_id":"a", "policy_contexts":contexts}])
@@ -143,3 +149,41 @@ def test_no_memory_candidate_is_retried():
                              AcceptanceCriteria(min_mean_net_validation_gain=.01),
                              gated_po_count=0, llm_callable=propose)
     assert patch.changes.search_strategy.initial == "explore"
+
+
+def test_parameter_priority_state_and_outer_validation():
+    from traj_rsi.proposer import conditional_error, normalize_edits, model_parameter_groups
+    suite = Suite.model_validate_json(DEFAULT_SUITE.read_text(encoding="utf8"))
+    p = policy(parameter_priority={"default": ["training"], "improving": ["optimization"],
+                                   "final": ["regularization"], "regressing": ["capacity"]},
+               failure_recovery={"trigger_after": 2, "action": "revert_best"})
+    assert resolve(p, "initial", False, 0)["parameter_priority"] == ["training"]
+    assert resolve(p, "improving", False, 0)["parameter_priority"] == ["optimization"]
+    assert resolve(p, "improving", True, 0)["parameter_priority"] == ["regularization"]
+    assert resolve(p, "regressing", True, 2)["parameter_priority"] == ["capacity"]
+    assert resolve(p, "tool_error", True, 0)["parameter_priority"] == ["training"]
+    merged = normalize_edits(p, {"parameter_priority.initial": ["architecture"]})
+    candidate = policy(**merged)
+    assert candidate.parameter_priority.default == ("training",)
+    assert candidate.parameter_priority.initial == ("architecture",)
+    assert model_parameter_groups("TrajBERT")["optimization"] == ["learning_rate", "weight_decay"]
+    assert "train_batch_size" in model_parameter_groups("TrajGPT")["training"]
+    assert "unavailable" in conditional_error(policy(), policy(parameter_priority={"initial": ["model_specific"]}), suite)
+    with pytest.raises(ValidationError):
+        policy(parameter_priority={"initial": ["training", "training"]})
+
+
+def test_priority_exposure_requires_available_category_and_changed_order():
+    from traj_rsi.evolution import policy_activation
+    parent = policy()
+    candidate = policy(parameter_priority={"initial": ["optimization", "training"]})
+    ctx = dict(stage_name="optimize_po", signals=dict(progress="initial", final=False, streak=0),
+               resolved=resolve(candidate, "initial", False, 0),
+               parameter_groups={"optimization": ["learning_rate"], "training": ["batch_size"]},
+               prioritized_categories=["optimization", "training"])
+    result = policy_activation(parent, candidate, [{"case_id": "a", "policy_contexts": [ctx]}])
+    assert result["parameter_priority.initial"]["events"] == 1
+    ctx["parameter_groups"] = {}
+    ctx["prioritized_categories"] = []
+    result = policy_activation(parent, candidate, [{"case_id": "a", "policy_contexts": [ctx]}])
+    assert result["parameter_priority.initial"]["events"] == 0

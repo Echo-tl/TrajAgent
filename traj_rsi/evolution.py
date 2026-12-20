@@ -34,6 +34,12 @@ def conditional_hit(field, parent, candidate, ctx):
         return False
     actual = ctx["resolved"]
     prior = resolve(parent, **ctx["signals"])
+    if field.startswith("parameter_priority."):
+        groups = ctx.get("parameter_groups", {})
+        old = [key for key in prior["parameter_priority"] if groups.get(key)]
+        new = ctx.get("prioritized_categories", [])
+        return (field.split(".")[1] in (prior["priority_key"], actual["priority_key"])
+                and old != new)
     if field.startswith("search_strategy."):
         return field in (prior["source"], actual["source"]) and prior["action"] != actual["action"]
     if field.startswith("failure_recovery."):
@@ -57,6 +63,7 @@ def policy_activation(parent, candidate, cases):
     for field, diff in policy_diff(parent, candidate).items():
         old, new = diff["before"], diff["after"]
         hits = []
+        adherence = []
         kind = "context_changed"
         for case in cases:
             contexts = case.get("policy_contexts", [])
@@ -75,6 +82,12 @@ def policy_activation(parent, candidate, cases):
                 trials = case.get("po_trials", [])
                 trial_ids = {t["exp_id"] for t in trials if t.get("exp_id")}
                 count = sum(t.get("parent_exp_id") in trial_ids for t in trials)
+            elif field.startswith("parameter_priority."):
+                kind = "priority_prompt_changed"
+                active_turns = {c.get("turn") for c in po if conditional_hit(field, parent, candidate, c)}
+                count = len(active_turns)
+                adherence.extend(row for row in case.get("parameter_priority_feedback", [])
+                                 if row.get("turn") in active_turns and row.get("prioritized_categories"))
             elif "." in field or field in ("retrieval_triggers", "experience_selection_mode"):
                 kind = "injection_changed" if field in ("retrieval_triggers", "experience_selection_mode") else "decision_changed"
                 count = sum(conditional_hit(field, parent, candidate, c) for c in po)
@@ -87,6 +100,9 @@ def policy_activation(parent, candidate, cases):
                 hits.append((case["case_id"], count))
         result[field] = dict(evidence=kind, events=sum(n for _, n in hits),
                              cases=[case_id for case_id, _ in hits])
+        if field.startswith("parameter_priority."):
+            result[field].update(evaluated_actions=len(adherence),
+                                 top_category_used=sum(bool(row["top_category_used"]) for row in adherence))
     return result
 
 
@@ -94,7 +110,7 @@ def audit_activation(decision, parent, candidate, cases):
     decision["policy_activation"] = policy_activation(parent, candidate, cases)
     # Avoid publishing an untested conditional mechanism on a lucky validation fluctuation.
     for field, stats in decision["policy_activation"].items():
-        if (field.startswith(("search_strategy.", "failure_recovery.", "max_effective_changes."))
+        if (field.startswith(("parameter_priority.", "search_strategy.", "failure_recovery.", "max_effective_changes."))
                 or field in ("retrieval_triggers", "experience_selection_mode")) and not stats["events"]:
             decision["acceptance_status"] = "rejected"
             decision["reasons"] = [r for r in decision["reasons"] if not r.startswith("All predeclared")]
