@@ -12,6 +12,11 @@ from harness.schemas import ExperimentRecord
 from harness.state import write_json
 
 
+# Decisions the policy itself got wrong. They end the turn with the incumbent unchanged.
+# Training failures and timeouts are not listed, so those states stay excluded.
+INVALID_ACTIONS = {"validation_error", "no_tool_call", "po_no_change", "po_change_limit", "po_duplicate"}
+
+
 def active(parent, candidate, ctx):
     signals = ctx["signals"]
     if resolve(parent, **signals) != resolve(candidate, **signals):
@@ -36,6 +41,13 @@ class ReferencePrefix:
         self.records = {r["exp_id"]: r for r in read_jsonl(root / "ledger.jsonl")}
         self.snapshot = next(e["snapshot"] for e in events
                              if e["event"] == "working_memory" and e["turn"] == turn)
+        # The trace stores the parent chosen by the policy. Replay rebuilds the raw state,
+        # whose parent is the fixed one, so compare against that.
+        context = next(e for e in events if e["event"] == "policy_context" and e["turn"] == turn
+                       and e["stage_name"] == "optimize_po")
+        fixed = context["fixed_parent_id"]
+        self.snapshot = {**self.snapshot, "parent_exp_id": fixed,
+                         "parent_augmentation": self.records[fixed]["augmentation"] if fixed else None}
 
     def restore(self, loop):
         state = loop.state
@@ -73,14 +85,21 @@ class ReferencePrefix:
         return observations
 
 
-def outcome(root, turn, metric, incumbent):
+def outcome(root, turn, metric, incumbent, incumbent_score):
     events = read_jsonl(root / "trace.jsonl")
     step = next((e for e in events if e["event"] == "step_result" and e["turn"] == turn), None)
-    if not step or not step["observation"]["ok"] or not (root / "outer_metrics.json").exists():
+    if not step:
         return None
-    eid = step["exp_id"]
+    observation, eid = step["observation"], step["exp_id"]
+    if not observation["ok"]:
+        if eid or observation["error_type"] not in INVALID_ACTIONS:
+            return None
+        return dict(run_id=root.name, tool=observation["tool"], config=None, score=incumbent_score,
+                    invalid=observation["error_type"])
+    if not (root / "outer_metrics.json").exists():
+        return None
     scores = read_json(root / "outer_metrics.json")
-    return dict(run_id=root.name, tool=step["observation"]["tool"],
+    return dict(run_id=root.name, tool=observation["tool"], invalid=None,
                 config=read_json(root / "artifacts/experiments" / eid / "model.json") if eid else None,
                 score=scores[eid or incumbent][metric])
 
@@ -102,8 +121,10 @@ def audit(options, suite, reference, parent, candidate, root):
             turn = ctx["turn"]
             prefix = ReferencePrefix(origin, turn)
             incumbent = prefix.snapshot["best_exp_id"]
+            incumbent_score = read_json(origin / "outer_metrics.json")[incumbent][suite.metric_name]
             item = dict(case_id=case.case_id, seed=case.seed, turn=turn, signals=ctx["signals"],
-                        R1=outcome(origin, turn, suite.metric_name, incumbent), errors={})
+                        incumbent_score=incumbent_score,
+                        R1=outcome(origin, turn, suite.metric_name, incumbent, incumbent_score), errors={})
             rows.append(item)
             for role, policy in (("R2", parent), ("C", candidate)):
                 args = Namespace(**vars(options), fork=prefix)
@@ -111,7 +132,7 @@ def audit(options, suite, reference, parent, candidate, root):
                                   f"{root.name}-{turn}-{role}", suite.llm_model, policy)
                 logical += branch["train_attempts"]
                 physical += branch["physical_train_calls"]
-                item[role] = outcome(Path(branch["run_dir"]), turn, suite.metric_name, incumbent)
+                item[role] = outcome(Path(branch["run_dir"]), turn, suite.metric_name, incumbent, incumbent_score)
                 if branch["status"] == "failed":
                     item[role] = None
                 if item[role] is None:
@@ -121,20 +142,24 @@ def audit(options, suite, reference, parent, candidate, root):
                 continue
             left, repeat, proposed = (item[k] for k in ("R1", "R2", "C"))
             item["status"] = "done"
-            item["incumbent_score"] = read_json(origin / "outer_metrics.json")[incumbent][suite.metric_name]
             for role in ("R1", "R2", "C"):
-                item[role]["gain"] = direction * (item[role]["score"] - item["incumbent_score"])
+                item[role]["gain"] = direction * (item[role]["score"] - incumbent_score)
             item["rr_gap"] = abs(left["score"] - repeat["score"])
             item["gain_vs_r_mean"] = direction * (proposed["score"] - mean([left["score"], repeat["score"]]))
             for role in ("R1", "R2"):
                 same = proposed["config"] == item[role]["config"]
                 item["same_as_" + role] = same
                 item["gain_vs_" + role] = 0 if same else direction * (proposed["score"] - item[role]["score"])
+            # A candidate that repeats R1 or R2 gains at most half the R/R gap, so it never counts here.
+            item["exceeds_rr_gap"] = item["gain_vs_r_mean"] > item["rr_gap"]
     valid = [r for r in rows if r["status"] == "done"]
     summary = dict(states=len(rows), completed=len(valid), excluded=len(rows) - len(valid),
                    logical_trials=logical, physical_train_calls=physical,
                    mean_rr_gap=mean(r["rr_gap"] for r in valid) if valid else None,
-                   mean_gain=mean(r["gain_vs_r_mean"] for r in valid) if valid else None)
+                   mean_gain=mean(r["gain_vs_r_mean"] for r in valid) if valid else None,
+                   same_as_reference=sum(r["same_as_R1"] or r["same_as_R2"] for r in valid),
+                   exceeds_rr_gap=sum(r["exceeds_rr_gap"] for r in valid),
+                   invalid_actions={k: sum(bool(r[k]["invalid"]) for r in valid) for k in ("R1", "R2", "C")})
     result = dict(metric=suite.metric_name, higher_is_better=suite.higher_is_better,
                   summary=summary, states=rows)
     write_json(root / "fork_audit.json", result)

@@ -76,6 +76,26 @@ def test_pool_shares_po_and_baseline_and_never_used_for_test(tmp_path, monkeypat
     assert state["gain_vs_R1"] == 0
     assert np.isclose(state["rr_gap"], 0.05)
     assert np.isclose(state["gain_vs_r_mean"], 0.025)
+    assert not state["exceeds_rr_gap"]
+    assert audit_result["summary"]["same_as_reference"] == 1
+    assert audit_result["summary"]["exceeds_rr_gap"] == 0
+    # C proposes the default value: an invalid action keeps the incumbent and still counts.
+    proposals = iter([0.0005, 0.0001])
+    monkeypatch.setattr(runner, "OpenAICompatibleProvider", lambda *a: OfflineProvider(
+        {}, {"default_proposals": [{"learning_rate": next(proposals)}]}))
+    invalid = audit(args, suite, {"cases": [first]}, parent, initial, tmp_path / "invalid")
+    assert invalid["summary"]["completed"] == 1 and invalid["summary"]["excluded"] == 0, invalid
+    assert invalid["summary"]["invalid_actions"] == {"R1": 0, "R2": 0, "C": 1}
+    assert invalid["states"][0]["C"]["invalid"] == "po_no_change"
+    assert np.isclose(invalid["states"][0]["gain_vs_r_mean"], -0.1)
+    # A reference that builds on the best trial can be replayed at every turn.
+    monkeypatch.setattr(runner, "OpenAICompatibleProvider", lambda *a: OfflineProvider(
+        {}, {"default_proposals": [{"learning_rate": v} for v in (0.0003, 0.0005, 0.0007)]}))
+    best = OptimizerPolicy(policy_version="best", po_parent_mode="best_overall")
+    guided = best.model_copy(update={"policy_version": "guided", "system_guidance": "Explore."})
+    origin = runner.run_case(args, suite, suite.cases[0], src, tmp_path / "out", "best", "offline", best)
+    replay = audit(args, suite, {"cases": [origin]}, best, guided, tmp_path / "best")
+    assert replay["summary"]["states"] == replay["summary"]["completed"] == 4, replay
     monkeypatch.setattr(runner, "OpenAICompatibleProvider", lambda *a: OfflineProvider(
         {}, {"default_proposals": [{"learning_rate": 0.0005}]}))
     assert not run(suite, suite.cases[1])["baseline_reused"]
