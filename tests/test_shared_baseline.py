@@ -5,14 +5,15 @@ import numpy as np
 from eval_harness import runner, sequence
 from harness.llm_provider import OfflineProvider
 from harness.profile import load_catalog
-from harness.schemas import TaskSpec
+from harness.schemas import TaskSpec, OptimizerPolicy
+from traj_rsi.fork_audit import audit
 from harness.sequence_backend import SequenceBackend
 from harness.shared_baseline import BaselinePool
 from harness.state import write_json
 from traj_rsi.workflow import prepare_suites
 
 
-def test_pool_is_limited_to_baseline_and_never_used_for_test(tmp_path, monkeypatch):
+def test_pool_shares_po_and_baseline_and_never_used_for_test(tmp_path, monkeypatch):
     model = "TrajBERT"
     task = TaskSpec(model=model, dataset="porto", city="Porto", mode="po", metric_name="MAE",
                     higher_is_better=False, task=load_catalog()["models"][model]["task"])
@@ -27,7 +28,7 @@ def test_pool_is_limited_to_baseline_and_never_used_for_test(tmp_path, monkeypat
     def train(self, exp_id, sessions, overrides):
         calls.append((self.config.seed, exp_id))
         directory = self.state.root / "artifacts/experiments" / exp_id
-        metrics = {"MAE": 0.1 if overrides else 0.2}
+        metrics = {"MAE": {0.0003: 0.15, 0.0005: 0.1}.get(overrides.get("learning_rate"), 0.2)}
         write_json(directory / "model.json", self.model_configuration(overrides))
         write_json(directory / "validation.json", metrics)
         write_json(directory / "split_info.json", {})
@@ -51,7 +52,32 @@ def test_pool_is_limited_to_baseline_and_never_used_for_test(tmp_path, monkeypat
     assert second["baseline_reused"] and not first["baseline_reused"]
     assert first["baseline_weights_sha256"] == second["baseline_weights_sha256"]
     assert first["baseline_validation"] == second["baseline_validation"] == 0.2
-    assert calls == [(10, "exp-001"), (10, "exp-002"), (10, "exp-002")]
+    assert calls == [(10, "exp-001"), (10, "exp-002")]
+    assert second["physical_train_calls"] == 0 and second["po_cache_hits"] == 1
+    assert second["train_attempts"] == 1
+    parent = OptimizerPolicy(policy_version="r")
+    candidate = parent.model_copy(update={"policy_version": "c", "system_guidance": "Explore."})
+    result = audit(args, suite, {"cases": [first]}, parent, candidate, tmp_path / "audit")
+    assert result["summary"]["completed"] == 2, result
+    assert result["summary"]["physical_train_calls"] == 0
+    assert result["summary"]["logical_trials"] == 2
+    assert all(item["rr_gap"] == item["gain_vs_r_mean"] == 0 for item in result["states"])
+    assert result["states"][1]["C"]["tool"] == "finish_stage"
+    # R2 explores a new value. C matches R1, so only R2 needs a physical training.
+    initial = OptimizerPolicy(policy_version="initial-only", search_strategy={"initial": "conservative"})
+    proposals = iter([0.0003, 0.0005])
+    monkeypatch.setattr(runner, "OpenAICompatibleProvider", lambda *a: OfflineProvider(
+        {}, {"default_proposals": [{"learning_rate": next(proposals)}]}))
+    audit_result = audit(args, suite, {"cases": [first]}, parent, initial, tmp_path / "initial")
+    assert audit_result["summary"]["states"] == 1
+    assert audit_result["summary"]["physical_train_calls"] == 1
+    state = audit_result["states"][0]
+    assert state["same_as_R1"] and not state["same_as_R2"]
+    assert state["gain_vs_R1"] == 0
+    assert np.isclose(state["rr_gap"], 0.05)
+    assert np.isclose(state["gain_vs_r_mean"], 0.025)
+    monkeypatch.setattr(runner, "OpenAICompatibleProvider", lambda *a: OfflineProvider(
+        {}, {"default_proposals": [{"learning_rate": 0.0005}]}))
     assert not run(suite, suite.cases[1])["baseline_reused"]
     assert not run(final, final.cases[0])["baseline_reused"]
     args.baseline_pool = BaselinePool()

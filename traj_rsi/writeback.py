@@ -62,14 +62,46 @@ def gate(entries, *, llm_model, allowed_quality=("helpful",), min_mean_abs_gain=
 
 
 def merge(*groups):
-    """Keep the first occurrence of each experience ID, in input order."""
-    seen, merged = set(), []
+    """Combine equivalent measured actions before gating, retaining independent trials."""
+    from eval_harness.suite import digest_json
+    merged = {}
     for group in groups:
         for entry in group:
-            if entry.experience_id not in seen:
-                seen.add(entry.experience_id)
-                merged.append(entry)
-    return merged
+            conditions = dict(entry.conditions)
+            versions = set(conditions.pop("policy_versions", []))
+            versions.add(conditions.pop("policy_version", None))
+            single = conditions.pop("single_outer", False)
+            action = dict(entry.action)
+            if action.get("changes"):
+                action["changes"] = sorted(action["changes"], key=digest_json)
+            key = digest_json([entry.scope.model_dump(), entry.stage.value, conditions, action])
+            if not conditions.get("parent_config_sha256"):
+                key = entry.experience_id
+            if key not in merged:
+                merged[key] = entry
+                continue
+            old = merged[key]
+            versions.update(old.conditions.get("policy_versions", []))
+            versions.add(old.conditions.get("policy_version"))
+            single = single or old.conditions.get("single_outer", False)
+            trials = {(e.run_id, e.step_id): e for rule in (old, entry)
+                      for e in rule.supporting_evidence + rule.counterexamples}
+            direction = old.supporting_evidence[0].outcome
+            support = [e for e in trials.values() if e.outcome == direction]
+            counter = [e for e in trials.values() if e.outcome != direction]
+            partitions = {e.partition_sha256 for e in support if e.partition_sha256}
+            seeds = {e.seed for e in support if e.seed is not None}
+            repeated = len(partitions) >= 2 or (single and len(partitions) == 1 and len(seeds) >= 2)
+            status = "mixed" if counter else "corroborated" if repeated else "provisional"
+            labels = {old.quality, entry.quality}
+            merged[key] = old.model_copy(update=dict(
+                conditions=dict(conditions, policy_versions=sorted(versions - {None}), single_outer=single),
+                supporting_evidence=support, counterexamples=counter, supporting_partitions=len(partitions),
+                contrasts=list({(e.run_id, e.step_id): e for e in old.contrasts + entry.contrasts}.values()),
+                validation_status=status, confidence="moderate" if status == "corroborated" else "low",
+                quality=next(q for q in ("harmful", "neutral", "helpful", "unverified") if q in labels),
+                quality_evidence=list({digest_json(q): q for q in old.quality_evidence + entry.quality_evidence}.values())))
+    return list(merged.values())
 
 
 def read_gated(path):
@@ -105,7 +137,8 @@ def main(argv=None):
             entries.extend(catalog["entries"])
         config = {"llm_model": args.llm_model, "allowed_quality": args.quality,
                   "min_mean_abs_gain": args.min_mean_abs_gain}
-        accepted, rejected = gate(entries, llm_model=args.llm_model,
+        accepted, rejected = gate(merge(DistilledExperience.model_validate(e).require_diagnosis() for e in entries),
+                                  llm_model=args.llm_model,
                                   allowed_quality=tuple(args.quality), min_mean_abs_gain=args.min_mean_abs_gain)
         write_gated(args.output, accepted, rejected, config, args.input)
     except (OSError, ValueError) as error:

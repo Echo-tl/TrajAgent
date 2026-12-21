@@ -110,6 +110,9 @@ def verify(root, suite):
     allowed = groups.get(suite.purpose, [])
     if suite.purpose == "diagnosis" and suite.suite_id.startswith("porto-po-v3-"):
         allowed = groups["evolve"]
+    if "-split-" in suite.suite_id:
+        from .sequence import outer_groups
+        allowed = outer_groups(groups["evolve"], suite.purpose)
     for case in suite.cases:
         ids = list(case.partition.user_ids)
         if ids not in allowed or digest_json(ids) != case.partition.sha256:
@@ -122,13 +125,17 @@ def score(harness, suite, case, source, *, skip_baseline=False):
     root = state.root
     summary = json.loads((root / "summary.json").read_text(encoding="utf8"))
     selected = {summary["best_exp_id"], summary["baseline_exp_id"]}
-    if suite.purpose == "diagnosis":
+    if suite.purpose in ("diagnosis", "policy_selection"):
         selected.update(r.exp_id for r in state.records if r.status == "success")
     if suite.purpose == "final_test":
         selected = {summary["best_exp_id"]}
     device = "cpu" if state.config.gpu_id is None else f"cuda:{state.config.gpu_id}"
-    if skip_baseline and suite.purpose == "diagnosis":
+    if skip_baseline and suite.purpose in ("diagnosis", "policy_selection"):
         selected.discard(summary["baseline_exp_id"])
+        selected.difference_update(getattr(state, "cached_outer", {}))
+        if not selected:
+            write_json(root / "outer_metrics.json", {})
+            return
     write_json(root / "outer_request.json", dict(experiments=sorted(selected), source=str(source),
                ids=list(case.partition.user_ids), purpose=suite.purpose, seed=case.seed, device=device))
     with harness.runner.gpu_lock():

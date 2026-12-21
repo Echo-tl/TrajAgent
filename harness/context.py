@@ -1,8 +1,73 @@
 import json
 
 from .conditional_policy import resolve, signals, GUIDANCE
-from .backend import read_model_config
+from .backend import config_diff, read_model_config
 from .schemas import Stage
+
+
+PO_CONSTRAINTS = {
+    "TrajCL": "embedding_dim must be divisible by trans_attention_head.",
+    "TrajBERT": "hidden_size must be divisible by num_attention_heads.",
+    "TrajGPT": "num_heads must divide 2, 3 and 4 times d_embed.",
+    "GETNext": "The sum of poi-, user-, time- and cat-embed-dim must be even.",
+}
+
+
+def training_summary(root, record, metric):
+    """Whitelist counts and inner-validation history. Never expose raw split artifacts."""
+    relative = record.artifacts.get("split_info")
+    if not relative:
+        return {}
+    path = (root / relative).resolve()
+    if not path.is_relative_to(root.resolve()) or not path.is_file():
+        return {}
+    info = json.loads(path.read_text(encoding="utf8"))
+    fields = ("train", "validation", "gallery", "num_cells", "num_users", "num_pois",
+              "num_edges", "steps_per_epoch", "epochs_run", "best_epoch", "early_stopped")
+    summary = {k: info[k] for k in fields if isinstance(info.get(k), (int, float))}
+    history = info.get("history")
+    if isinstance(history, list):
+        summary["last_validation_scores"] = [row[metric] for row in history[-3:]
+                                             if isinstance(row, dict) and isinstance(row.get(metric), (int, float))]
+    return summary
+
+
+def search_evidence(state, working, parent):
+    """Reconstruct effective changes using only the current prefix and inner validation."""
+    metric = state.task.metric_name
+    sign = 1 if state.task.higher_is_better else -1
+    space = getattr(state, "po_space", {})
+    configs, scores, trials, touched = {}, {}, [], set()
+    best = None
+    training = {}
+    for record in state.records:
+        if record.status != "success":
+            continue
+        score = record.validation.get(metric)
+        if score is None:
+            continue
+        eid, pid = record.exp_id, record.parent_exp_id
+        configs[eid] = read_model_config(state.root, record)
+        scores[eid] = score
+        summary = training_summary(state.root, record, metric)
+        if summary:
+            training[eid] = summary
+        if record.stage == Stage.OPTIMIZE_PO:
+            diff = config_diff(configs.get(pid), configs[eid])
+            changes = None if diff is None else {
+                c["parameter"]: [c["before"], c["after"]] for c in diff if c["parameter"] in space}
+            touched.update(changes or {})
+            trials.append(dict(id=eid, parent=pid, changes=changes, validation=score,
+                               gain_vs_parent=sign * (score - scores[pid]) if pid in scores else None,
+                               gain_vs_previous_best=sign * (score - best) if best is not None else None))
+        if best is None or sign * (score - best) > 0:
+            best = score
+    return dict(metric=metric, objective="maximize" if sign > 0 else "minimize",
+                turns_including_current=working.turns_remaining, turns_after_current=max(0, working.turns_remaining - 1),
+                epoch_cap=state.config.epochs, patience=getattr(state.config, "early_stopping_patience", None),
+                parent_validation=scores.get(parent.exp_id) if parent else None,
+                best_validation=best, training_by_id=training, trials=trials, untried_parameters=sorted(set(space) - touched),
+                tunable_parameters=space, constraint=PO_CONSTRAINTS.get(state.task.model))
 
 
 def build_context(state, stage_instruction, observations, working=None, retrieval=None, diagnostics=None):
@@ -77,10 +142,19 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
             system += " Follow po_decision and the effective change limit relative to po_parent_configuration. "
             system += GUIDANCE.get(decision["action"], "")
             groups = getattr(state, "parameter_groups", {})
+            payload["po_search"] = search_evidence(state, working, parent)
+            payload["parameter_groups"] = groups
+            system += (
+                " Use po_search for the remaining budget and inner validation evidence. Each change shows "
+                "[before, after] relative to that trial's actual parent. Positive gains always mean better. "
+                "training_by_id reports available sample counts, stopping information and up to three latest "
+                "inner validation scores in epoch order. Treat short runs as uncertain. "
+                "A joint change does not isolate any one parameter's effect. Compare prior trials before "
+                "choosing an untried configuration. Respect the tool schema and cross-parameter constraint."
+            )
             ordered = [name for name in decision["parameter_priority"] if groups.get(name)]
             if ordered:
                 payload["parameter_priority"] = ordered
-                payload["parameter_groups"] = groups
                 system += (" Prefer parameter categories in the listed order, using the current validation evidence "
                            "and the allowed change limit. Other tunable parameters remain available if justified.")
             if best:

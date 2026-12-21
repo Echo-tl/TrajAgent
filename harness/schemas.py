@@ -58,6 +58,7 @@ class ChangeLimits(CheckedModel):
     improving: Optional[ChangeCount] = None
     non_improving: Optional[ChangeCount] = None
     regressing: Optional[ChangeCount] = None
+    tool_error: Optional[ChangeCount] = None
     final: Optional[ChangeCount] = None
 
 
@@ -70,6 +71,7 @@ class ParameterPriority(CheckedModel):
     improving: Tuple[ParameterCategory, ...] = ()
     non_improving: Tuple[ParameterCategory, ...] = ()
     regressing: Tuple[ParameterCategory, ...] = ()
+    tool_error: Tuple[ParameterCategory, ...] = ()
     final: Tuple[ParameterCategory, ...] = ()
 
     @model_validator(mode="after")
@@ -85,7 +87,17 @@ class SearchStrategy(CheckedModel):
     initial: Literal["llm_decide", "explore", "experience_guided", "conservative"] = "llm_decide"
     improving: Literal["llm_decide", "continue_direction", "local_refine", "explore"] = "llm_decide"
     non_improving: Literal["llm_decide", "adjust_direction", "switch_parameter", "local_refine"] = "llm_decide"
+    regressing: Literal["llm_decide", "adjust_direction", "switch_parameter", "revert_best", "reduce_step", "explore"] = "llm_decide"
+    tool_error: Literal["llm_decide", "conservative", "switch_parameter", "revert_best"] = "llm_decide"
     final: Literal["llm_decide", "exploit_best", "verify_best", "explore"] = "llm_decide"
+
+
+class ParentOverrides(CheckedModel):
+    improving: Optional[Literal["best_overall", "fixed_baseline"]] = None
+    non_improving: Optional[Literal["best_overall", "fixed_baseline"]] = None
+    regressing: Optional[Literal["best_overall", "fixed_baseline"]] = None
+    tool_error: Optional[Literal["best_overall", "fixed_baseline"]] = None
+    final: Optional[Literal["best_overall", "fixed_baseline"]] = None
 
 
 class FailureRecovery(CheckedModel):
@@ -100,9 +112,10 @@ class OptimizerPolicy(CheckedModel):
     # PO guardrails
     max_effective_changes: Optional[Union[ChangeCount, ChangeLimits]] = None
     parameter_priority: ParameterPriority = Field(default_factory=ParameterPriority)
+    parent_overrides: ParentOverrides = Field(default_factory=ParentOverrides)
     search_strategy: SearchStrategy = Field(default_factory=SearchStrategy)
     failure_recovery: FailureRecovery = Field(default_factory=FailureRecovery)
-    retrieval_triggers: Tuple[Trigger, ...] = ("regressing", "repeat", "stagnating")
+    retrieval_triggers: Tuple[Trigger, ...] = ("initial", "regressing", "repeat", "stagnating")
     experience_selection_mode: Literal["legacy", "similarity_first", "reliability_first"] = "legacy"
 
     @model_validator(mode="after")

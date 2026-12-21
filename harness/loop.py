@@ -23,6 +23,7 @@ class UnifiedAgentLoop:
         self.runner = runner
         self.provider = provider
         self.experiences = None
+        self.fork = None
         path = self.state.config.diagnosis_report
         self.diagnostics = DiagnosticReport.model_validate_json(path.read_text(encoding="utf-8")) if path else None
 
@@ -40,7 +41,11 @@ class UnifiedAgentLoop:
         instruction += "\nModel notes follow. Active policy and tool schemas take precedence.\n" + "\n".join(knowledge.values())
         self.state.trace("decision_policy", provider=type(self.provider).__name__,
                          model=getattr(self.provider, "model", None))
-        for turn in range(1, self.state.config.stage_turns + 1):
+        turns = range(1, self.state.config.stage_turns + 1)
+        if self.fork:
+            observations = self.fork.restore(self)
+            turns = [self.fork.turn]
+        for turn in turns:
             remaining = self.runner.remaining()
             if remaining <= 0:
                 raise ExecutionError("timeout", "The run exceeded its time budget.")
@@ -76,6 +81,7 @@ class UnifiedAgentLoop:
             inputs = signals(before)
             decision = resolve(policy, **inputs)
             self.state.po_decision = decision
+            fixed_id = before.parent_exp_id
             parent_id = before.best_exp_id if decision["parent_mode"] == "best_overall" else before.parent_exp_id
             parent = next((r for r in self.state.records if r.exp_id == parent_id), None)
             parent_config = read_model_config(self.state.root, parent)
@@ -83,7 +89,8 @@ class UnifiedAgentLoop:
                 before = before.model_copy(update={"parent_exp_id": parent_id, "parent_augmentation": parent.augmentation})
             if policy:
                 triggers, mode = policy.retrieval_triggers, policy.experience_selection_mode
-            context = dict(signals=inputs, resolved=decision, parent_id=parent_id)
+            context = dict(signals=inputs, resolved=decision, parent_id=parent_id,
+                           fixed_parent_id=fixed_id, best_parent_id=before.best_exp_id)
         active = enabled and top_k > 0
         retrieved = self.experiences.retrieve(before, triggers=triggers, mode=mode, parent_config=parent_config,
                                               audit=audit if context else None) if active else []

@@ -119,7 +119,18 @@ def test_sequence_evolve_without_test_archive(sequence_dir, model, dataset, city
         for split in ("train", "val"):
             (root / f"data_{split}.pkl").write_bytes(pickle.dumps([[[1, 2, 3], [4, 5, 6]]] * 8))
     evolve, selection, final = prepare_suites(args, task)
-    assert evolve == selection and len(evolve.cases) == (3 if sequence.nested_validation(evolve) else 8)
+    if sequence.nested_validation(evolve):
+        assert selection == evolve and len(selection.cases) == 3
+        args.separate_evolve = True
+        diagnostic, development, _ = prepare_suites(args, task)
+        args.separate_evolve = False
+    else:
+        diagnostic, development = evolve, selection
+        assert len(evolve.cases) == 4
+    assert development.purpose == "policy_selection"
+    sequence.verify(root, development)
+    with pytest.raises(ValueError, match="Unauthorized"):
+        sequence.verify(root, development.model_copy(update={"cases": diagnostic.cases}))
     sequence.verify(root, evolve)
     screen = pilot_suite(evolve, 2)
     sequence.verify(root, screen)
@@ -128,12 +139,19 @@ def test_sequence_evolve_without_test_archive(sequence_dir, model, dataset, city
         assert [c.seed for c in screen.cases] == [20, 21]
         assert len({c.partition.sha256 for c in evolve.cases + screen.cases}) == 1
     if model in ("TrajBERT", "TrajGPT"):
-        assert evolve.budget.stage_turns == final.budget.stage_turns == 4
-        assert screen.budget.stage_turns == (2 if model == "TrajGPT" and dataset == "porto" else 4)
+        assert evolve.budget.stage_turns == final.budget.stage_turns == 6
+        assert screen.budget.stage_turns == 4
         assert screen.budget.epochs == min(evolve.budget.epochs, 30 if model == "TrajBERT" else 20)
         assert screen.budget.early_stopping_patience == evolve.budget.early_stopping_patience
         args.search_turns = 3
-        assert prepare_suites(args, task)[0].budget.stage_turns == 3
+        short = prepare_suites(args, task)
+        assert all(s.budget.stage_turns == 3 for s in short)
+        assert pilot_suite(short[0], 1).budget.stage_turns == 3
+        args.screen_turns = 2
+        assert pilot_suite(prepare_suites(args, task)[0], 1).budget.stage_turns == 2
+        args.screen_turns = 4
+        with pytest.raises(ValueError, match="screen-turns"):
+            prepare_suites(args, task)
     with pytest.raises(ValueError, match="Unauthorized"):
         sequence.verify(root, evolve.model_copy(update={"cases": final.cases}))
     profile, model_profile = load_profile(task.task, dataset, model, mode="po")
@@ -149,7 +167,9 @@ def test_sequence_evolve_without_test_archive(sequence_dir, model, dataset, city
         parts = sequence.partitions(root)
         assert manifest["validation_ids"] == parts["inner"]
         outer = {i for group in parts["evolve"] for i in group}
-        assert outer == {i for case in evolve.cases for i in case.partition.user_ids}
+        assert outer == {i for case in evolve.cases + selection.cases for i in case.partition.user_ids}
+        assert all(set(c.partition.user_ids) == outer for c in evolve.cases + screen.cases)
+        assert set(diagnostic.cases[0].partition.user_ids).isdisjoint(development.cases[0].partition.user_ids)
         assert set(parts["inner"]).isdisjoint(outer)
         assert set(parts["inner"]) | outer == set(sequence.validation_indices(root))
         assert len(parts["inner"]) == len(sequence.validation_indices(root)) * 6 // 10

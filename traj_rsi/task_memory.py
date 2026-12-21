@@ -13,7 +13,8 @@ def compatibility(identity):
                                           "higher_is_better", "data_sha256", "purpose")},
                 **{k: s["budget"][k] for k in ("epochs", "early_stopping_patience") if k in s["budget"]},
                 "partitions": sorted({c["partition"]["sha256"] for c in s["cases"]})}
-    return [suite_key(s) for s in identity["suites"]]
+    return [suite_key(s) for s in identity["suites"]] + (
+        [suite_key(identity["diagnosis"])] if "diagnosis" in identity else [])
 
 
 def copy_state(source, target, gated):
@@ -22,6 +23,9 @@ def copy_state(source, target, gated):
     target.mkdir(parents=True, exist_ok=True)
     for name in ("registry.json", "trajectories.sqlite3", "evolution_memory.jsonl"):
         shutil.copyfile(source / name, target / name)
+    archive = gated.with_suffix(".evidence.json")
+    if archive.exists():
+        shutil.copyfile(archive, target / "gated.evidence.json")
     shutil.copyfile(gated, target / "gated.json")
     return len(entries)
 

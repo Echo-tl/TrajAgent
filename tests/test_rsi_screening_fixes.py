@@ -144,7 +144,7 @@ def test_workflow_early_stop_after_completed_rounds_counts_as_success(legacy_cat
     monkeypatch.setattr("traj_rsi.proposer.call_proposer_llm", propose)
     monkeypatch.setattr(workflow, "cycle", stopped_cycle)
     with TemporaryDirectory() as directory:
-        assert cli.main(["evolve", "--query", "joint NYC", "--llm-model", "offline", "--pilot",
+        assert cli.main(["evolve", "--shared-evolve", "--query", "joint NYC", "--llm-model", "offline", "--pilot",
                          "--data-root", directory, "--output-dir", directory, "--rounds", "3",
                          "--memory-root", directory]) == 0
         manifest = json.loads(next(Path(directory).rglob("workflow.json")).read_text())
@@ -186,6 +186,13 @@ def test_pilot_front_excludes_failed_and_dominated_candidates(monkeypatch):
     assert winner.patch_id == "balanced"
     assert audit["pareto_front"] == ["balanced", "specialist"]
     assert audit["pilot_train_calls"] == 16
+    class Reference(str):
+        policy_version = "ref"
+    gains["ref"] = [.1, .1]
+    control = {"candidates": [{"patch_id": p.patch_id} for p in patches]}
+    assert evolution.measured_screen(None, Path("unused"), suite, patches, None, control, 1, Reference("ref")) is None
+    assert control["screen_result"] == "no_pilot_improvement"
+    assert control["pilot_train_calls"] == 20
     assert audit["candidates"][-1]["status"] == "screened_out"
 
 
@@ -221,3 +228,43 @@ def test_po_guards_are_fixed_even_for_legacy_policies():
                 assert key not in messages[0]["content"]
                 return reply({key: value, "experience_top_k": 3})
             assert propose_with_llm(report, suite, parent, criteria, llm_callable=invalid) is None
+
+
+def test_targeted_contract():
+    suite, report, parent, criteria = setup()
+    for action in ("KEEP_POLICY", "COLLECT_EVIDENCE"):
+        assert propose_with_llm(report, suite, parent, criteria, targeted=True,
+            llm_callable=lambda *_: json.dumps(dict(decision=action, rationale="weak evidence"))) == action
+    raw = dict(decision="PROPOSE", target_behavior="avoid compound regression",
+               changes={"max_effective_changes": 1}, rationale="regression", expected_effect="less loss")
+    assert propose_with_llm(report, suite, parent, criteria, targeted=True,
+        llm_callable=lambda *_: json.dumps(raw), max_retries=0) is None
+    raw["diagnostic_id"] = report.findings[0].diagnostic_id
+    assert propose_with_llm(report, suite, parent, criteria, targeted=True,
+        llm_callable=lambda *_: json.dumps(raw)).diagnostic == report.findings[0]
+
+
+def test_supplement_then_abstain(legacy_catalog, monkeypatch, tmp_path):
+    task = TaskSpec(task="Next_Location_Prediction", dataset="foursquare", city="NewYork",
+                    model="DeepMove", mode="joint", metric_name="Recall@5", higher_is_better=True)
+    purposes = []
+    def evaluate(args, policy):
+        args.backend = "mock"
+        purposes.append(json.loads(args.suite.read_text())["purpose"])
+        return evaluate_suite(args, policy)
+    actions = iter(["COLLECT_EVIDENCE", "KEEP_POLICY"])
+    monkeypatch.setattr(cli.OpenAICompatibleProvider, "complete", lambda *a, **kw:
+                        ToolCall("submit_selection", {"status": "runnable", "selection": task.model_dump()}))
+    monkeypatch.setattr(workflow, "evaluate_suite", evaluate)
+    monkeypatch.setattr("traj_rsi.evolution.evaluate_suite", evaluate)
+    monkeypatch.setattr("traj_rsi.trajectory_memory.call_proposer_llm", lambda *a, **kw: "{}")
+    monkeypatch.setattr("traj_rsi.proposer.call_proposer_llm", lambda *a, **kw:
+                        json.dumps(dict(decision=next(actions), rationale="weak evidence")))
+    assert cli.main(["evolve", "--query", "joint NYC", "--llm-model", "offline", "--pilot",
+                     "--data-root", str(tmp_path), "--output-dir", str(tmp_path), "--rounds", "2",
+                     "--memory-root", str(tmp_path / "memory")]) == 0
+    assert next((tmp_path / "memory").rglob("gated.evidence.json")).is_file()
+    manifest = json.loads(next(tmp_path.rglob("workflow.json")).read_text(encoding="utf8"))
+    assert purposes == ["diagnosis", "diagnosis"]
+    assert manifest["completed"] and manifest["stop_reason"] == "keep_policy"
+    assert manifest["initial_policy"] == manifest["active_policy"]

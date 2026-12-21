@@ -49,9 +49,15 @@ def memory_trigger(triggers, state, error, repeated):
 def resolve(policy, progress, final, streak):
     policy = policy or NEUTRAL
     recovery = policy.failure_recovery
-    stage = "non_improving" if progress == "regressing" else progress
+    stage = progress
+    if progress == "regressing" and policy.search_strategy.regressing == "llm_decide":
+        stage = "non_improving"
     action, source = "llm_decide", None
-    if progress != "tool_error":
+    if progress == "tool_error":
+        action = policy.search_strategy.tool_error
+        if action != "llm_decide":
+            source = "search_strategy.tool_error"
+    else:
         if recovery.trigger_after and streak >= recovery.trigger_after:
             action, source = recovery.action, "failure_recovery"
         elif final and policy.search_strategy.final != "llm_decide":
@@ -75,7 +81,11 @@ def resolve(policy, progress, final, streak):
         priority_keys.append("final")
     priority_keys.extend([progress, "default"])
     priority_key = next((key for key in priority_keys if getattr(priority, key, ())), "default")
+    parent_key = next((key for key in priority_keys if getattr(policy.parent_overrides, key, None)), None)
+    mode = getattr(policy.parent_overrides, parent_key) if parent_key else policy.po_parent_mode
+    if action in BEST_ACTIONS:
+        mode, parent_key = "best_overall", None
     return dict(action=action, source=source, limit=limit, limit_key=limit_key,
                 parameter_priority=list(getattr(priority, priority_key)), priority_key=priority_key,
-                parent_mode="best_overall" if action in BEST_ACTIONS else policy.po_parent_mode)
+                parent_mode=mode, parent_key=parent_key)
 

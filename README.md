@@ -78,22 +78,46 @@ python cli.py evolve --llm-model self-hosted/deepseek-v4.1-flash-1017 \
   --data-root /path/to/trajagent-data --gpu-id 0 --rounds 2 --pilot
 ```
 
-The pilot keeps both Joint76 cohorts per role and seed 10. Each case uses one epoch,
-one DA decision and one PO decision. Two rounds allow up to 6 diagnostic and 24 primary
-paired training calls. The default noise-aware gate reserves up to 60 more for A/A calibration
-and 48 for optional confirmation (138 total). Use `--gate fixed` for the original 30-call pilot. Omitting `--pilot` runs the full Joint76 budget. Each round proposes five patches with distinct sets of changed policy fields.
-The deterministic ranking favors support across partitions, explicit citation of a finding,
-fewer counterexamples, fewer changed fields and then earlier proposal order. Only the
-top patch is trained against the parent. Each slot permits two retries. An incomplete
-pool stops the study before paired training. See `round-NN-candidates.json` for the
-attempts, ranking and selected patch. The workflow refreshes diagnostics and gates distilled
-rules after evaluation. Rejections preserve the active policy. Two consecutive
-rejections stop the search. No final-test case runs through this command.
+Nested studies use 60% of validation for inner search and the full remaining 40%
+for diagnosis, screening and paired policy selection. See `evolve_suite.json` for
+the shared outer IDs. The final test stays sealed. Joint76 retains its predefined cohorts.
+Use `--separate-evolve` to split the outer cohort in half for a separate selection set.
+Only use `--shared-evolve` to replay legacy candidate-only screening and budgets.
+
+Each round requests up to three evidence-backed proposals. A PROPOSE response cites a
+diagnostic finding or failed step and identifies a target behavior. KEEP_POLICY and
+COLLECT_EVIDENCE close the pool. If empty, the former stops the study and the latter
+reruns the current policy on diagnosis data, consuming one round. Otherwise the current
+policy and all valid proposals run the same diagnosis pilot. Nested pilots use seeds
+20 and 21. Only a candidate with positive mean baseline-adjusted gain over the current
+policy advances to paired evaluation. Inspect `round-NN-candidates.json` for attempts,
+reference scores and `net_vs_reference`. Shared outer studies reuse accepted evaluation
+trajectories for diagnosis and experience updates. Separate selection studies rerun
+diagnosis after acceptance to keep the selection cohort out of memory.
+
+Formal sequence and MulT-TTE PO studies use up to six decisions per case and four
+per screening case. Set `--search-turns 8 --screen-turns 4` to change these limits.
+Both arms share the limits. Invalid calls and duplicate configurations consume turns
+without starting training. Pilot runs, standalone training and legacy replay
+keep their original budgets. Training epochs and patience are separate settings.
+
+The inner prompt includes `po_search` with tunable ranges, model constraints, remaining
+turns, signed validation gains against the actual parent and previous best, and available
+training history. Positive gain means improvement for either metric direction.
+The outer proposer can set `search_strategy.regressing`, `search_strategy.tool_error`,
+error-specific priorities and change caps, and phase-specific `parent_overrides`.
+An action requiring the best configuration takes precedence over the parent override.
+
+Default PO retrieval includes the initial turn. Offline evidence files retain conflicting
+and provisional observations across policy versions. Only gated rules enter prompts.
+A study can finish with no policy change and still update diagnosis memory.
+Use `--no-long-term-memory` for an independent run or `--memory-root` for a separate
+checkpoint lineage. Shared-data checkpoints are incompatible with separated cohorts.
 
 The protocol directory under `--output-dir` (default `eval_runs/workflows`) separates
 tasks, suites, model settings, endpoint, training source and device. Subsequent
 studies with the same protocol reuse its registry and gated experience catalog.
-Choose a fresh output directory for an independent replication. Keep a single writer
+Keep a single writer
 per protocol directory. Inspect `workflows/<id>/workflow.json` for the study path,
 completion status and per-case checkpoint paths for the retained arm. Use
 `--no-save-weights` when disk space is limited. Each checkpoint needs the matching

@@ -58,9 +58,10 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
         provider = OpenAICompatibleProvider(llm_model, suite.llm_tool_mode, args.llm_base_url,
                                             {**suite.llm_extra_body, "seed": case.seed})
     harness = HarnessOrchestrator(task, config, profile, model_profile, provider)
-    if args.backend == "real" and suite.purpose == "diagnosis" and (
+    if args.backend == "real" and suite.purpose in ("diagnosis", "policy_selection") and (
             suite.model == "MulT-TTE" or sequence.nested_validation(suite)):
         harness.state.baseline_pool = getattr(args, "baseline_pool", None)
+    harness.loop.fork = getattr(args, "fork", None)
     print(f"{case.case_id} seed={case.seed} run={harness.state.root}", flush=True)
     start = monotonic()
     error = None
@@ -86,7 +87,7 @@ def evaluate_suite(args, policy=None):
         raise ValueError("Use python -m traj_rsi.final with a completed frozen workflow.")
     llm_model = args.llm_model or suite.llm_model
     source = Path("mock")
-    adapter = {"travel_time": porto, "generation": sequence, "recovery": sequence, "trajgpt": sequence}.get(
+    adapter = {"travel_time": porto, "generation": sequence, "recovery": sequence, "trajgpt": sequence, "getnext": sequence, "trajcl": sequence}.get(
         load_profile(suite.task, suite.dataset, suite.model, mode=suite.mode)[0]["backend"])
     source_digest = adapter.fingerprint if adapter else digest_file
     code = harness_source()
@@ -129,7 +130,7 @@ def evaluate_suite(args, policy=None):
     if distilled is not None and not args.experience_retrieval:
         raise ValueError("Gated distilled experiences require experience retrieval to be enabled.")
     report_metadata = {
-        "single_outer": (suite.purpose == "diagnosis" and
+        "single_outer": (suite.purpose in ("diagnosis", "policy_selection") and
                          (suite.model == "MulT-TTE" or sequence.nested_validation(suite))
                          and len({case.partition.sha256 for case in suite.cases}) == 1),
         "suite_id": suite.suite_id, "suite_purpose": suite.purpose,

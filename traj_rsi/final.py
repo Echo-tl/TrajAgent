@@ -31,7 +31,7 @@ def summarize_sequence(scores, suite):
     seeds = sorted(case.seed for case in suite.cases)
     def stats(values):
         return {"mean": mean(values), "std": stdev(values)}
-    names = ("MAE", "RMSE") if suite.model in ("TrajBERT", "DSTPP") else ("Acc@5",)
+    names = ("MAE", "RMSE") if suite.model in ("TrajBERT", "DSTPP") else (suite.metric_name,)
     metrics = {arm: {name: stats([values[seed][name] for seed in seeds]) for name in names}
                for arm, values in scores.items()}
     direction = 1 if suite.higher_is_better else -1
@@ -83,17 +83,24 @@ def evaluate(args):
         formal = protocol.get("porto_protocol") == porto_protocol() and "-formal-" in suite.suite_id
         seeds = set(porto_protocol()["seeds"]["final_test"])
         test = root / "test.npy"
+        test_files = [test]
     elif sequence.nested_validation(suite):
         adapter = sequence
         root = sequence.source_dir(args.data_root, suite)
         formal = True
         seeds = {100, 101, 102}
-        name = sequence.held_out_file(suite.model, suite.dataset)
-        test = root / name
+        test_files = sequence.held_out_files(root, suite.model, suite.dataset)
     else:
         raise ValueError("Final evaluation requires MulT-TTE or a nested sequence workflow.")
-    evolve = read_json(folder / "evolve_suite.json")
+    isolated = "diagnosis" in protocol
+    evolve = read_json(folder / ("selection_suite.json" if isolated else "evolve_suite.json"))
     outer, = adapter.partitions(root)["evolve"]
+    if isolated:
+        diagnosis = read_json(folder / "diagnosis_suite.json")
+        formal = (formal and diagnosis == protocol["diagnosis"] and evolve["purpose"] == "policy_selection"
+                  and diagnosis["purpose"] == "diagnosis" and len(diagnosis["cases"]) == 3
+                  and all(c["partition"]["user_ids"] == outer[:len(outer)//2] for c in diagnosis["cases"]))
+        outer = outer[len(outer)//2:]
     formal = (formal and evolve == protocol["suites"][0] and len(evolve["cases"]) == 3
               and {case["seed"] for case in evolve["cases"]} == {10, 11, 12}
               and all(case["partition"]["sha256"] == digest_json(outer)
@@ -118,7 +125,12 @@ def evaluate(args):
         arms = {"A": ("initial", "initial"), "B": ("frozen", "initial"),
                 "C": ("initial", "frozen"), "D": ("frozen", "frozen")}
     output = folder / "final"
-    test_hash = digest_file(test)
+    def held_out_hash():
+        if len(test_files) == 1:
+            return digest_file(test_files[0])
+        return digest_json({path.name: digest_file(path) for path in test_files})
+
+    test_hash = held_out_hash()
     if travel:
         ids = [int(row[0]) for row in np.load(test, allow_pickle=True)]
         held = set(ids)
@@ -146,7 +158,7 @@ def evaluate(args):
         cases = report["cases"]
         if (len(cases) != len(suite.cases) or any(c["status"] != "done" for c in cases)
                 or {c["seed"] for c in cases} != seeds
-                or digest_file(test) != test_hash):
+                or held_out_hash() != test_hash):
             raise ValueError(f"Invalid final evaluation: {directory}")
         scores[arm] = {c["seed"]: c["test_metrics"] for c in cases}
     if ablation:

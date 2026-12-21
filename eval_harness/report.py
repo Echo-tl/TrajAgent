@@ -55,7 +55,9 @@ def collect_case(root, case, suite, seconds, error=None):
         "baseline_reused": any(e["event"] == "baseline_reused" for e in events),
         "baseline_weights_sha256": next((e["weights_sha256"] for e in events
                                          if e["event"] in ("baseline_created", "baseline_reused")), None),
-        "train_attempts": sum(e["event"] == "training_start" for e in events),
+        "train_attempts": sum(e["event"] in ("training_start", "po_reused") for e in events),
+        "physical_train_calls": sum(e["event"] == "training_start" for e in events),
+        "po_cache_hits": sum(e["event"] == "po_reused" for e in events),
         "successful_trainings": sum(entry["status"] == "success" for entry in ledger),
         "tool_calls": sum(e["event"] == "tool_start" for e in events),
         "tool_failures": dict(Counter(e.get("error_type") or "unknown" for e in failed_tools)),
@@ -114,7 +116,7 @@ def collect_case(root, case, suite, seconds, error=None):
                 row.update(validation=selected[suite.metric_name], validation_metrics=selected,
                            baseline_validation=outer[baseline["exp_id"]][suite.metric_name])
             return row
-        if suite.purpose == "diagnosis" and not summary["test"]:
+        if suite.purpose in ("diagnosis", "policy_selection") and not summary["test"]:
             row.update(data=summary["data"], selected_exp_id=summary["best_exp_id"],
                        validation=summary["best_validation"], baseline_validation=summary["baseline_validation"])
             return row

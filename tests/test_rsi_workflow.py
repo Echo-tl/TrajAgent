@@ -112,7 +112,7 @@ def test_evolve_two_rounds(legacy_catalog, monkeypatch, toggle):
     monkeypatch.setattr("traj_rsi.proposer.call_proposer_llm", propose)
     with TemporaryDirectory() as directory:
         monkeypatch.setattr(workflow, "DEFAULT_MEMORY_ROOT", Path(directory) / "shared")
-        assert cli.main(["evolve", "--query", "joint NYC", "--llm-model", "offline", "--pilot",
+        assert cli.main(["evolve", "--shared-evolve", "--query", "joint NYC", "--llm-model", "offline", "--pilot",
                          "--data-root", directory, "--output-dir", directory, "--rounds", "2"]) == 0
         manifest = json.loads(next(Path(directory).rglob("workflow.json")).read_text())
         assert manifest["completed"] and not manifest["final_test_run"]
@@ -247,6 +247,11 @@ def test_joint_evolve_partitions():
     from traj_rsi.evolution import pilot_suite
 
     args = SimpleNamespace(pilot=False, llm_model="offline", llm_tool_mode="auto", llm_extra_body={})
+    evolve, selection, final = workflow.prepare_suites(args, task())
+    assert selection.purpose == "policy_selection"
+    assert {u for c in evolve.cases for u in c.partition.user_ids}.isdisjoint(
+        u for c in selection.cases for u in c.partition.user_ids)
+    args.shared_evolve = True
     evolve, selection, final = workflow.prepare_suites(args, task())
     assert evolve == selection and len(evolve.cases) == 8
     assert evolve.budget.epochs == 5 and {c.seed for c in evolve.cases} == {10, 11}

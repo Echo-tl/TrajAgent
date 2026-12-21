@@ -107,16 +107,19 @@ def check_suite_roles(diagnosis, selection, final, monitoring=None):
                 for field in ("data_sha256", "task", "dataset", "model", "city", "metric_name", "higher_is_better")]
     if any(len(values) != 1 for values in datasets):
         raise ValueError("All suites must describe the same underlying task and data.")
+    if any(s.screen_turns != selection.screen_turns for s in suites[:3]):
+        raise ValueError("Screening budgets must match across roles.")
     settings = ("mode", "llm_model", "budget", "llm_tool_mode", "llm_extra_body")
     if selection.model == "MulT-TTE":
         from eval_harness.porto import protocol, tier_for
         spec = protocol()
         tier = tier_for(selection)
         for suite in suites[:3]:
-            role = "policy_selection" if shared and suite is not final else suite.purpose
+            role = "policy_selection" if (shared or "-split-" in suite.suite_id) and suite is not final else suite.purpose
             expected = spec["final_budget"] if suite is final else spec[tier][role]
             adaptive = suite is not final and suite.budget.early_stopping_patience is not None
-            if (tier_for(suite) != tier or suite.budget.stage_turns != spec[tier].get("stage_turns", 2)
+            turns = selection.budget.stage_turns if tier == "formal" else spec[tier].get("stage_turns", 2)
+            if (tier_for(suite) != tier or suite.budget.stage_turns != turns
                     or (not adaptive and suite.budget.epochs != expected["epochs"])
                     or suite.budget.sample_sequences != expected.get("sample_sequences")
                     or {c.seed for c in suite.cases} != set(spec["seeds"][role])):
@@ -298,7 +301,7 @@ def select(patch: PolicyPatch, reference, candidate, *, shared_evolve=False):
             positive = sum(gain > 0 for gain in net_gains)
             result["positive_case_fraction"] = positive / len(net_gains)
             result["positive_case_metric"] = "net_validation_gain"
-            minimum = 2 / 3 if shared_evolve and len(net_gains) == 3 else 0.5
+            minimum = 2 / 3 if (shared_evolve or reference.get("single_outer")) and len(net_gains) == 3 else 0.5
             result["minimum_positive_fraction"] = minimum
             if result["positive_case_fraction"] < minimum:
                 reasons.append(f"Only {positive}/{len(net_gains)} cases improved. Minimum positive-case fraction is {minimum:g}.")

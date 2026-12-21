@@ -14,8 +14,9 @@ from traj_rsi.evolution import save_suite_paths
 
 
 @pytest.mark.parametrize("model", ["TrajBERT", "TrajGPT"])
+@pytest.mark.parametrize("isolated", [False, True])
 @pytest.mark.parametrize("ablation", [False, True])
-def test_frozen_sequence_final(model, tmp_path, monkeypatch, ablation):
+def test_frozen_sequence_final(model, tmp_path, monkeypatch, ablation, isolated):
     bert = model == "TrajBERT"
     dataset = "porto" if bert else "geolife"
     task = TaskSpec(task="Trajectory_Recovery" if bert else "Trajectory_Generation",
@@ -39,6 +40,10 @@ def test_frozen_sequence_final(model, tmp_path, monkeypatch, ablation):
     args = SimpleNamespace(data_root=data_root, pilot=False, llm_model="offline",
                            llm_tool_mode="auto", llm_extra_body={})
     suites = sequence.suites(args, task)
+    if isolated:
+        from traj_rsi.workflow import split_suites
+        args.separate_evolve = True
+        suites = split_suites(args, suites[0], suites[-1])
     workflow = tmp_path / "workflow"
     workflow.mkdir()
     save_suite_paths(workflow, suites)
@@ -46,6 +51,8 @@ def test_frozen_sequence_final(model, tmp_path, monkeypatch, ablation):
                 for arm in ("initial", "frozen")}
     protocol = dict(suites=[suite.model_dump(mode="json") for suite in suites[1:]],
                     source=harness_source(), endpoint_hash=digest_json("example"), device=None)
+    if isolated:
+        protocol["diagnosis"] = suites[0].model_dump(mode="json")
     snapshots = dict(initial_policy=policies["initial"], frozen_policy=policies["frozen"],
                      initial_memory=None, frozen_memory={"entries": []}, protocol=protocol,
                      final_suite=suites[-1].model_dump(mode="json"))

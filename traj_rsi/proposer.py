@@ -18,10 +18,10 @@ from harness.profile import load_catalog, parameter_groups
 from .policy_semantics import EVOLVABLE_FIELDS, prompt_table
 
 SIM_LEDGER_NAME = "evolution_memory.jsonl"
-PROPOSER_MAX_TOKENS = 4096
+PROPOSER_MAX_TOKENS = 8192
 
-CONDITIONAL = {"parameter_priority", "search_strategy", "failure_recovery", "retrieval_triggers", "experience_selection_mode"}
-NESTED = {"parameter_priority", "search_strategy", "failure_recovery", "max_effective_changes"}
+CONDITIONAL = {"parent_overrides", "parameter_priority", "search_strategy", "failure_recovery", "retrieval_triggers", "experience_selection_mode"}
+NESTED = {"parent_overrides", "parameter_priority", "search_strategy", "failure_recovery", "max_effective_changes"}
 DEFAULT_MAX_POLICY_EDITS = 2
 
 # Policy fields that can plausibly address a finding from each diagnosis module.
@@ -149,11 +149,11 @@ def conditional_error(parent, candidate, suite):
         for key, change in diff.items():
             if key.startswith("parameter_priority.") and change["after"] and not set(change["after"]) <= set(available):
                 return f"Parameter priority contains unavailable categories. Available: {sorted(available)}."
-    turns = suite.budget.stage_turns
+    turns = suite.screen_turns or suite.budget.stage_turns
     recovery = candidate.failure_recovery
     if "failure_recovery" in roots and recovery.trigger_after and recovery.trigger_after >= turns:
-        return "Recovery cannot activate before the turn budget ends."
-    if turns == 1 and any(k.startswith(("parameter_priority.", "search_strategy.", "max_effective_changes."))
+        return "Recovery cannot activate before the screening or search budget ends."
+    if turns == 1 and any(k.startswith(("parent_overrides.", "parameter_priority.", "search_strategy.", "max_effective_changes."))
                           and k.split(".")[1] not in ("initial", "default") for k in diff):
         return "Only initial conditions are reachable with one turn."
     if roots & {"retrieval_triggers", "experience_selection_mode"} and not candidate.experience_top_k:
@@ -406,6 +406,7 @@ def propose_with_llm(
     llm_log=None,
     llm_context=None,
     gated_po_count=None,
+    targeted=False,
 ):
     """Generate a validated PolicyPatch using an LLM Proposer grounded in diagnostics, traces, and SIM ledger."""
     from .strategy import PolicyPatch
@@ -443,6 +444,7 @@ def propose_with_llm(
             "mode": suite.mode,
             "inner_llm_model": suite.llm_model,
             "stage_turns": suite.budget.stage_turns,
+            "screen_turns": suite.screen_turns,
             "gated_po_count": gated_po_count,
             "model_parameter_groups": model_parameter_groups(suite.model),
             "cases": len(suite.cases),
@@ -524,6 +526,15 @@ def propose_with_llm(
         )},
         {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
     ]
+    if targeted:
+        messages[0]["content"] += """
+For this study add decision=PROPOSE and target_behavior (observable failure, trigger and predicted
+change). Cite a listed diagnostic_id or failure_index (zero-based index in failed_or_regressed_trace_snippets).
+Prefer changes observable during screen_turns. A proposal must respect the fixed budget shared by all arms.
+If evidence is insufficient return {"decision":"COLLECT_EVIDENCE","rationale":"what to verify"}.
+If no further justified edit exists for this slot return {"decision":"KEEP_POLICY","rationale":"why"}.
+With earlier valid slots, abstention closes the pool for screening. Otherwise it applies to the round.
+These two decisions replace the edit contract. Do not fill slots with speculative edits."""
     model = proposer_model or suite.llm_model
 
     for attempt in range(max_retries + 1):
@@ -556,6 +567,18 @@ def propose_with_llm(
                     changes = normalize_edits(parent, changes)
             except ValueError as exc:
                 error_msg = str(exc)
+            if targeted:
+                choice = parsed.get("decision")
+                idx = parsed.get("failure_index")
+                if choice in ("KEEP_POLICY", "COLLECT_EVIDENCE") and rationale and changes in (None, {}):
+                    review["status"] = choice
+                    return choice
+                if (choice != "PROPOSE" or not isinstance(parsed.get("target_behavior"), str)
+                        or not parsed["target_behavior"].strip()
+                        or not (cited_finding or type(idx) is int and 0 <= idx < len(snippets))):
+                    error_msg = "Supply a supported PROPOSE with target_behavior or choose KEEP_POLICY/COLLECT_EVIDENCE."
+                elif rationale:
+                    rationale += " Target: " + str(parsed["target_behavior"])
             if error_msg:
                 pass
             elif not isinstance(changes, dict) or not changes:

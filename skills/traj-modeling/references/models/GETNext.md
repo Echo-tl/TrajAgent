@@ -7,10 +7,10 @@
 - **任务大类**：轨迹预测（`Trajectory_Prediction`）
 - **子任务**：下一地点预测（`Next_Location_Prediction`）
 - **数据类别**：签到轨迹（`checkin`）｜推荐数据集：`Foursquare`、`Brightkite`
-- **Baseline 角色**：POI 下一跳预测的备选模型（SIGIR 2022，OpenAlex 引用 451）。首选为 [ROTAN](ROTAN.md)。官方仓库：[songyangco/GETNext](https://github.com/songyangco/GETNext)，论文 [arXiv:2303.04741](https://arxiv.org/abs/2303.04741)。
-- **论文模式与接入候选**：TrajAgent 表 2 在 Foursquare、Brightkite 报告 `baseline` / `da` / `po` / `joint`。
-- **评测指标**：`Acc@5`（越高越好）
-- **当前接入状态**：参考选型，尚未注册到当前 Harness（原仓库脚本：`UniEnv/base_model/GETNext.sh`、`UniEnv/param_optimize/base_model/GETNext.sh`）
+- **Baseline 角色**：当前开放候选中的 POI 下一跳预测**首选**模型（SIGIR 2022，OpenAlex 引用 451；历史参考首选 [ROTAN](ROTAN.md) 暂未启用）。官方仓库：[songyangco/GETNext](https://github.com/songyangco/GETNext)，论文 [arXiv:2303.04741](https://arxiv.org/abs/2303.04741)。
+- **论文模式与接入候选**：TrajAgent 表 2 在 Foursquare、Brightkite 报告 `baseline` / `da` / `po` / `joint`；当前 Harness 在 `foursquare/NewYork` 已接入 `baseline` 与 `po`（`brightkite` 与签到 `da`/`joint` 为参考待扩展）。
+- **评测指标**：`Acc@5`（越高越好，单目标预测等价于 `Recall@5`，并附报 `Acc@1`、`Acc@10`、`MRR`）
+- **当前接入状态**：`[已可执行]`（`foursquare/NewYork`，后端 `getnext`，上游源码默认路径 `../GETNext-upstream` 或环境变量 `GETNEXT_SOURCE`，隔离数据 `_splits_v2/input_format/foursquare/GETNext`，对齐 TrajAgent `threshold=500 / user_freq>=10 / loc_freq>=10` 仅训练集拟合，冻结分区 `_splits_v2/foursquare_GETNext.json`，60% Inner 280 用户 + 40% 单组 Outer 187 用户）
 
 ---
 
@@ -48,20 +48,20 @@ GETNext（Graph Enhanced Transformer for Next POI Recommendation）是一种融�
 
 > 对齐 `UniEnv/etc/model_config/GETNext.json` 与 `param_optimize/utils/params.py`。
 
-| 参数名 | 类型 | 默认值 | 合法范围 | 参数含义与调参指导 |
+| 参数名 | 类型 | 默认值 | 合法范围 | 作用、可能收益与风险 |
 |---|---|---|---|---|
-| `poi-embed-dim` | `int` | `128` | `[16, 512]` | POI 嵌入维度（含 GCN 输出维度），决定地点转移图特征表达力。 |
-| `user-embed-dim` | `int` | `128` | `[16, 512]` | 用户嵌入维度，刻画个体长期偏好。 |
-| `time-embed-dim` | `int` | `32` | `[8, 128]` | 时间编码嵌入维度，捕捉访问时间周期。 |
-| `cat-embed-dim` | `int` | `32` | `[8, 128]` | POI 类别嵌入维度，增强稀疏地点的语义泛化。 |
-| `batch` | `int` | `20` | `[4, 256]` | 训练批次大小，控制每次梯度更新样本量与显存占用。 |
-| `lr` | `float` | `0.001` | `(0, 0.1]` | 初始学习率，影响 Transformer 收敛稳定性。 |
-| `transformer-dropout` | `float` | `0.3` | `[0, 1)` | Transformer 编码器 Dropout 比例，抑制过拟合。 |
-| `weight_decay` | `float` | `0.0005` | `[0, 0.1]` | L2 权重衰减系数，约束参数范数防止过拟合。 |
+| `poi-embed-dim` | `int` | `128` | `[16, 512]` | 全局转移图 GCN 输出的 POI 嵌入维度。加宽可能更容易区分相似对象，但存储开销更高，稀疏样本也更难充分训练。缩窄可减少参数，但可能混淆相近对象。 |
+| `user-embed-dim` | `int` | `128` | `[16, 512]` | 用户长期通用偏好嵌入维度。增加维度可能区分更细的个人偏好，也更容易记住少量历史记录。减少维度可缓解稀疏用户的过拟合，但可能弱化个体差异。 |
+| `time-embed-dim` | `int` | `32` | `[8, 128]` | 时间上下文嵌入维度。较宽表示可容纳多种周期模式，也可能拟合偶然的时间波动。较窄表示可降低开销，但可能丢失细粒度时间差异。 |
+| `cat-embed-dim` | `int` | `32` | `[8, 128]` | POI 类别语义嵌入维度。加宽可能更容易区分相似对象，但存储开销更高，稀疏样本也更难充分训练。缩窄可减少参数，但可能混淆相近对象。 |
+| `batch` | `int` | `20` | `[4, 256]` | 训练批大小。较大批次可降低梯度噪声，但占用更多显存且每轮更新较少。较小批次可增加更新次数，但波动可能更大。 |
+| `lr` | `float` | `0.001` | `(0, 0.1]` | 学习率。步长较大时可能更快降低损失，也可能越过较优解而震荡。较小步长有利于细调，但有限轮数内可能收敛不足。 |
+| `transformer-dropout` | `float` | `0.3` | `[0, 1)` | Transformer 编码器 Dropout 率。提高丢弃率可能缓解过拟合，也可能削弱有效信号。降低丢弃率保留更多特征，但可能增加对训练样本的依赖。 |
+| `weight_decay` | `float` | `0.0005` | `[0, 0.1]` | 权重衰减系数。加大衰减可限制权重增长，也可能压低有效特征的贡献。减小衰减放宽拟合空间，但可能加重过拟合。 |
 
 官方 `param_parser.py` 中还有以下参数，当前不在 PO 白名单内，复现论文时保持默认即可。
 
-| 参数名 | 默认值 | 含义 |
+| 参数名 | 默认值 | 作用、可能收益与风险 |
 |---|---|---|
 | `transformer-nhid` | `1024` | Transformer 前馈层宽度 |
 | `transformer-nlayers` / `transformer-nhead` | `2` / `2` | Transformer 层数与头数 |

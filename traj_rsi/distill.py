@@ -74,7 +74,8 @@ def distill(rows, quality_by_experience=None):
         conditions = {key: row.get(key) for key in (
             "llm_model", "protocol_sha256", "epochs", "parent_config_sha256", "parent_augmentation",
         )}
-        conditions["policy_version"] = row.get("policy_version") or row.get("version")
+        if action.get("changes"):
+            action = {**action, "changes": sorted(action["changes"], key=digest_json)}
         identifier = digest_json([row["scope"], row["stage"], conditions, action])[:24]
         groups[identifier].append((row, conditions, action))
         siblings[(row["run_id"], row["stage"], row["parent_exp_id"])].append((row, identifier))
@@ -83,6 +84,9 @@ def distill(rows, quality_by_experience=None):
     quality_by_experience = quality_by_experience or {}
     for identifier, items in sorted(groups.items()):
         sample, conditions, action = items[0]
+        conditions["policy_versions"] = sorted({r.get("policy_version") or r.get("version")
+                                                for r, _, _ in items} - {None})
+        conditions["single_outer"] = bool(sample.get("single_outer"))
         outcomes = defaultdict(list)
         for row, _, _ in items:
             outcomes[row["outcome"]].append(row)

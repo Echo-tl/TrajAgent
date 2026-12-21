@@ -154,3 +154,17 @@ class ExperienceDistillationTest(unittest.TestCase):
             self.assertEqual(experience_feedback(po, trial, False, [other])["feedback"], "observation_only")
             self.assertEqual(experience_feedback(po, trial, True, [other, edit])["match_type"], "partial")
             self.assertEqual(experience_feedback(po, trial, True)["match_type"], "unknown")
+
+
+def test_merge_across_policies_keeps_counterexamples():
+    from traj_rsi.writeback import merge
+    a = dict(observation("r1", "p"), policy_version="v1", single_outer=True)
+    b = dict(a, run_id="r2", policy_version="v2", seed=8)
+    c = dict(b, run_id="r3", outcome="regressed", gain=-.2)
+    first, = merge(distill([a]), distill([b]), distill([b]))
+    assert first.validation_status == "corroborated" and len(first.supporting_evidence) == 2
+    assert first.conditions["policy_versions"] == ["v1", "v2"]
+    mixed, = merge([first], distill([c]))
+    assert mixed.validation_status == "mixed" and mixed.counterexamples[0].run_id == "r3"
+    assert len(distill([a, dict(b, epochs=2)])) == 2
+    assert len(distill([a, dict(b, parent_config_sha256="other")])) == 2

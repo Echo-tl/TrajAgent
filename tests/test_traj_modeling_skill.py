@@ -61,6 +61,14 @@ def test_catalog_and_skill_references(catalog):
         validate_selection(catalog, json.loads(block))
 
 
+def test_card_and_tool_parameter_descriptions_match(catalog):
+    for model, entry in catalog["models"].items():
+        lines = (SKILL / entry["card"]).read_text(encoding="utf8").splitlines()
+        for name, spec in entry["parameters"].items():
+            rows = [line for line in lines if line.startswith(f"| `{name}` |")]
+            assert len(rows) == 1 and spec["description"] in rows[0], (model, name)
+
+
 def test_try_parameters_tool_schema_includes_catalog_descriptions(catalog):
     _, model_profile = load_profile("Next_Location_Prediction", "foursquare", "DeepMove")
     state = SimpleNamespace(
@@ -159,7 +167,8 @@ def test_reference_parameter_constraints_apply_to_effective_values(catalog):
     assert validate_selection(catalog, bert, {"hidden_size": 126, "num_attention_heads": 3})
     with pytest.raises(ValueError, match="hidden_size must be divisible"):
         validate_selection(catalog, bert, {"num_attention_heads": 3})
-    trajcl = reference("TrajCL", "Trajectory_Retrieval", "porto", "po", "candidate")
+    trajcl = {"status": "runnable", "selection": dict(model="TrajCL", task="Trajectory_Retrieval",
+              dataset="porto", city="Porto", mode="po", metric_name="Hit@5", higher_is_better=True)}
     assert validate_selection(catalog, trajcl, {"embedding_dim": 64, "trans_attention_head": 4})
     with pytest.raises(ValueError, match="trans_attention_head"):
         validate_selection(catalog, trajcl, {"trans_attention_head": 3})

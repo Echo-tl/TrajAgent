@@ -22,7 +22,7 @@ class SequenceBackend:
         if outer and (self.task.dataset != "porto" or self.config.evaluation_purpose not in
                       ("diagnosis", "policy_selection", "final_test")):
             raise ValueError("Expected Porto evolution protocol.")
-        cohort = self.config.fixed_partition and self.config.evaluation_purpose == "diagnosis" and not outer
+        cohort = self.config.fixed_partition and self.config.evaluation_purpose in ("diagnosis", "policy_selection") and not outer
         sealed = self.config.fixed_partition and self.config.evaluation_purpose == "final_test"
         if self.config.sample_users or (self.config.fixed_partition and not (outer or cohort or sealed)):
             raise ValueError("These sequence files have no Joint76 user IDs. Use --sample-sequences.")
@@ -32,22 +32,25 @@ class SequenceBackend:
         saved = manifest(self.config.formatted_input)
         if saved:
             inner_ids = saved["inner"]
-        elif nested or (getattr(self.config, "calibration", False) and self.task.model in ("TrajBERT", "TrajGPT")):
+        elif nested or (getattr(self.config, "calibration", False) and self.task.model in ("TrajBERT", "TrajGPT", "GETNext", "TrajCL")):
             from eval_harness.sequence import partitions
             inner_ids = partitions(self.config.formatted_input)["inner"]
         else:
             inner_ids = list(self.config.fixed_partition.user_ids) if cohort else None
         if saved or outer or cohort or nested or getattr(self.config, "calibration", False):
-            del files["test"]
+            for key in [k for k in files if k == "test" or k.startswith("test_")]:
+                del files[key]
         for path in files.values():
             if not path.is_file():
                 raise ValueError(f"Missing sequence input: {path}")
-        self.validation_only = "test" not in files
+        self.validation_only = not any(k == "test" or k.startswith("test_") for k in files)
         metadata = {}
         if saved:
             from .budgets import budget_for
             plan = budget_for(self.task.model, self.task.dataset)
-            if plan.split is None or any(files[k].name != v for k, v in plan.split.files.items() if k != "test"):
+            if plan.split is None or any(
+                files[k].name != v for k, v in plan.split.files.items() if k != "test" and not k.startswith("test_")
+            ):
                 raise ValueError("Backend files differ from the registered split")
             metadata = dict(split_sha256=saved["split_sha256"],
                             budget=plan.model_dump())
@@ -152,4 +155,46 @@ class TrajGPTBackend(SequenceBackend):
         if any(
                 width * config["d_embed"] % config["num_heads"] for width in (2, 3, 4)):
             raise ValueError("TrajGPT attention heads must divide 2, 3 and 4 times d_embed.")
+        return config
+
+
+class GETNextBackend(SequenceBackend):
+    supported_datasets = ("foursquare",)
+    split = "prepared check-in sessions in separate train/val/test CSV files with user-group validation splits"
+
+    def files(self, root):
+        return {split: root / f"{split}.csv" for split in ("train", "val", "test")}
+
+    def model_configuration(self, overrides):
+        config = super().model_configuration(overrides)
+        embed_size = (
+            config["poi-embed-dim"]
+            + config["user-embed-dim"]
+            + config["time-embed-dim"]
+            + config["cat-embed-dim"]
+        )
+        if embed_size % 2 != 0:
+            raise ValueError("GETNext combined embedding dimension must be even (divisible by 2 attention heads).")
+        return config
+
+
+class TrajCLBackend(SequenceBackend):
+    supported_datasets = ("porto", "chengdu")
+    split = "prepared GPS training trajectories with fixed retrieval query/gallery splits"
+
+    def files(self, root):
+        return {
+            "train": root / "train.csv",
+            "val_queries": root / "val_queries.jsonl",
+            "val_gallery": root / "val_gallery.jsonl",
+            "val_pairs": root / "val_pairs.csv",
+            "test_queries": root / "test_queries.jsonl",
+            "test_gallery": root / "test_gallery.jsonl",
+            "test_pairs": root / "test_pairs.csv",
+        }
+
+    def model_configuration(self, overrides):
+        config = super().model_configuration(overrides)
+        if config["embedding_dim"] % config["trans_attention_head"] != 0:
+            raise ValueError("embedding_dim must be divisible by trans_attention_head.")
         return config

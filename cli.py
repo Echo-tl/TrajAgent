@@ -67,10 +67,18 @@ def main(argv=None):
     memory = evolve.add_mutually_exclusive_group()
     memory.add_argument("--no-long-term-memory", action="store_true", help="Run without reading or publishing shared memory")
     memory.add_argument("--import-memory", type=Path, help="Seed empty memory from a legacy experiment hash directory or its real/ folder")
+    partition = evolve.add_mutually_exclusive_group()
+    partition.add_argument("--separate-evolve", action="store_true",
+                           help="Split nested outer validation between diagnosis and policy selection.")
+    partition.add_argument("--shared-evolve", action="store_true",
+                           help="Replay legacy shared data, candidate-only screening and original turn defaults.")
+    evolve.add_argument("--fork-audit", action="store_true", help="Audit active PO decisions with an independent R repeat and candidate fork.")
     evolve.add_argument("--rounds", type=int, choices=range(1, 21), default=2)
     evolve.add_argument("--pilot", action="store_true", help="One epoch for user, recovery and event tasks. MulT-TTE Porto uses 1024 training rows for two epochs.")
     evolve.add_argument("--search-turns", type=int, choices=range(1, 21),
-                        help="PO turns per case for formal TrajBERT/TrajGPT runs (default 4).")
+                        help="Formal PO turns per case for sequence models and MulT-TTE (default 6).")
+    evolve.add_argument("--screen-turns", type=int, choices=range(1, 21),
+                        help="PO turns per screening arm (default min(4, search turns)).")
     evolve.add_argument("--comparison-max-epochs", type=int,
                         help="Override the per-training epoch cap for diagnosis and paired evaluation.")
     evolve.add_argument("--comparison-patience", type=int,
@@ -136,7 +144,7 @@ def main(argv=None):
         total = args.total_time if args.total_time is not None else budget.get("total_seconds", 7200)
         if calibration:
             timeout, total = args.timeout, args.total_time
-        sequence = profile["backend"] in ("recovery", "generation", "trajgpt", "travel_time")
+        sequence = profile["backend"] in ("recovery", "generation", "trajgpt", "travel_time", "getnext", "trajcl")
         if sequence and task.city not in catalog["datasets"][task.dataset]["cities"]:
             raise ValueError("City does not match the selected dataset.")
         if not sequence and args.sample_sequences is not None:

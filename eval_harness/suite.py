@@ -43,10 +43,13 @@ class Suite(CheckedModel):
     llm_tool_mode: Literal["auto", "native", "text"]
     llm_extra_body: Dict[str, Any]
     budget: Budget
+    screen_turns: Optional[int] = Field(default=None, ge=1, le=20, exclude_if=lambda v: v is None)
     cases: List[EvaluationCase] = Field(min_length=1)
 
     @model_validator(mode="after")
     def check_cases(self):
+        if self.screen_turns is not None and self.screen_turns > self.budget.stage_turns:
+            raise ValueError("Screening cannot exceed the formal search budget.")
         case_ids = [case.case_id for case in self.cases]
         partitions = {case.partition.sha256: case.partition.user_ids for case in self.cases}
         users = [user for cohort in partitions.values() for user in cohort]

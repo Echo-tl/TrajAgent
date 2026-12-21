@@ -14,6 +14,10 @@ from .tool_base import Tool
 def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
     state = registry.state
     state.parameter_groups = parameter_groups(model_profile)
+    state.po_space = {
+        name: {k: spec[k] for k in ("type", "default", "choices", "gt", "ge", "lt", "le") if k in spec}
+        for name, spec in model_profile["parameters"].items() if spec.get("tunable", True)
+    }
     policy = state.config.policy
     skip_da_repeats = policy.skip_repeated_da if policy else False
     allowed_da = tuple(policy.allowed_da_operators) if (policy and policy.allowed_da_operators) else None
@@ -52,6 +56,8 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
             pool = getattr(state, "baseline_pool", None)
             if pool is not None and state.stage == Stage.BASELINE and not (action or parent or overrides):
                 validation, test, trained_artifacts = pool.train(state, backend, exp_id, sessions)
+            elif pool is not None and state.stage == Stage.OPTIMIZE_PO and augmentation is None:
+                validation, test, trained_artifacts = pool.train_po(state, backend, exp_id, sessions, overrides)
             else:
                 state.trace("training_start", exp_id=exp_id)
                 validation, test, trained_artifacts = backend.train(exp_id, sessions, overrides)

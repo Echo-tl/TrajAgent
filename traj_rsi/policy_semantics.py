@@ -9,6 +9,8 @@ PHASE = {
     "initial": "First PO decision, including a one-turn budget.",
     "improving": "Last successful trial beat the previous validation best.",
     "non_improving": "Missed the best, including a regression when no recovery overrides it.",
+    "regressing": "Worse than the actual parent. llm_decide inherits non_improving.",
+    "tool_error": "Last tool call failed. Overrides recovery and final rules.",
     "final": "Last turn after entry. llm_decide falls through to the progress rule.",
 }
 ACTIONS = {
@@ -16,10 +18,11 @@ ACTIONS = {
     **GUIDANCE,
 }
 FIELDS = {
-    "parameter_priority": ("soft", "Ordered unique category lists for default, initial, improving, non_improving, regressing and final. Empty child inherits default; empty default leaves selection autonomous. Explicit final takes precedence unless recovering; tool errors use default. Categories absent from the model are ignored. The list is advice, never a parameter whitelist. Use model_parameter_groups in task_context."),
+    "parameter_priority": ("soft", "Ordered unique category lists for default, initial, improving, non_improving, regressing, tool_error and final. Empty child inherits default; empty default leaves selection autonomous. Explicit final takes precedence unless recovering; tool errors use tool_error then default. Categories absent from the model are ignored. The list is advice, never a parameter whitelist. Use model_parameter_groups in task_context."),
     "search_strategy": ("mixed", "Choose a phase action. Direction and magnitude are advice, parent choice is enforced."),
     "failure_recovery": ("mixed", "Set trigger_after=1..3 consecutive successful trials missing the historical best and action together. Threshold must be lower than stage_turns. Disable with null and llm_decide."),
-    "max_effective_changes": ("hard", "Limit effective differences from the selected parent. Use null (uncapped), integer 1..5 or partial map default/initial/improving/non_improving/regressing/final. Null child inherits default. A final cap overrides progress unless recovering. Errors use default."),
+    "max_effective_changes": ("hard", "Limit effective differences from the selected parent. Use null (uncapped), integer 1..5 or partial map default/initial/improving/non_improving/regressing/tool_error/final. Null child inherits default. A final cap overrides progress unless recovering. Errors use tool_error then default."),
+    "parent_overrides": ("hard", "Per-phase parent mode best_overall or fixed_baseline for improving, regressing, non_improving, tool_error and final. Null inherits po_parent_mode. Final takes precedence over progress except during errors or recovery. Actions enforcing best_overall win."),
     "po_parent_mode": ("hard", "fixed_baseline resets to the best baseline/DA parent. best_overall accumulates changes on the validation winner. Certain actions override this setting."),
     "retrieval_triggers": ("hard", "Unique list of PO events for gated memory. Requires enabled retrieval, positive experience_top_k and matching gated examples. Independent of action guidance."),
     "experience_selection_mode": ("hard", "legacy preserves catalog order. similarity_first prefers the fraction of matching before-values in the selected parent. reliability_first prefers no counterexamples, then more supporting partitions, distinct seeds and evidence. Requires two or more eligible memories. Only gated examples are ranked."),

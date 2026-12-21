@@ -147,5 +147,77 @@
         "unit": "sequence"
       }
     }
+  },
+  "GETNext": {
+    "foursquare": {
+      "status": "pending",
+      "calibration_epochs": 50,
+      "screen_epochs": 10,
+      "formal_epochs": 20,
+      "patience": 6,
+      "stage_turns": 4,
+      "screen_turns": 2,
+      "split": {
+        "source": "_splits_v2/input_format/foursquare/GETNext",
+        "manifest": "foursquare_GETNext.json",
+        "sha256": "09909da26b70698ff94e4de9f8d80b260b8690745fa288c032ddb0ccd2736e8a",
+        "files": {
+          "train": "train.csv",
+          "val": "val.csv",
+          "test": "test.csv"
+        },
+        "unit": "user_id"
+      }
+    }
+  },
+  "TrajCL": {
+    "porto": {
+      "status": "pending",
+      "calibration_epochs": 30,
+      "screen_epochs": 8,
+      "formal_epochs": 20,
+      "patience": 5,
+      "stage_turns": 4,
+      "screen_turns": 2,
+      "split": {
+        "source": "porto/TrajCL",
+        "manifest": "porto_TrajCL.json",
+        "sha256": "a82d75c33dca207ffa883dd20dddfc13e427176735ff1c3cd7620227204008ad",
+        "files": {
+          "train": "train.csv",
+          "val_queries": "val_queries.jsonl",
+          "val_gallery": "val_gallery.jsonl",
+          "val_pairs": "val_pairs.csv",
+          "test_queries": "test_queries.jsonl",
+          "test_gallery": "test_gallery.jsonl",
+          "test_pairs": "test_pairs.csv"
+        },
+        "unit": "query_id"
+      }
+    },
+    "chengdu": {
+      "status": "pending",
+      "calibration_epochs": 30,
+      "screen_epochs": 8,
+      "formal_epochs": 20,
+      "patience": 5,
+      "stage_turns": 4,
+      "screen_turns": 2,
+      "split": {
+        "source": "chengdu/TrajCL",
+        "manifest": "chengdu_TrajCL.json",
+        "sha256": "23807277804144b482ca0eb719dc929db75c2b37ce27e95b8d84f60521098e2b",
+        "files": {
+          "train": "train.csv",
+          "val_queries": "val_queries.jsonl",
+          "val_gallery": "val_gallery.jsonl",
+          "val_pairs": "val_pairs.csv",
+          "test_queries": "test_queries.jsonl",
+          "test_gallery": "test_gallery.jsonl",
+          "test_pairs": "test_pairs.csv"
+        },
+        "unit": "query_id"
+      }
+    }
   }
 }

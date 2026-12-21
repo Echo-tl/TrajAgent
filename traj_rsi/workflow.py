@@ -26,9 +26,9 @@ from harness.budgets import budget_for
 def comparison_budget(args, suite):
     cap = getattr(args, "comparison_max_epochs", None)
     patience = getattr(args, "comparison_patience", None)
-    if suite.model not in ("TrajBERT", "TrajGPT", "MulT-TTE"):
+    if suite.model not in ("TrajBERT", "TrajGPT", "MulT-TTE", "GETNext", "TrajCL"):
         if cap is not None or patience is not None:
-            raise ValueError("Adaptive comparison training is supported for TrajBERT, TrajGPT and MulT-TTE.")
+            raise ValueError("Adaptive comparison training is supported for TrajBERT, TrajGPT, MulT-TTE, GETNext and TrajCL.")
         return suite
     if cap is None and patience is None:
         return suite
@@ -42,6 +42,44 @@ def comparison_budget(args, suite):
     return suite.model_copy(update={"budget": budget})
 
 
+def split_suites(args, evolve, final):
+    from eval_harness.sequence import nested_validation, outer_groups
+    legacy = getattr(args, "shared_evolve", False)
+    if not args.pilot and evolve.mode == "po":
+        turns = getattr(args, "search_turns", None) or (evolve.budget.stage_turns if legacy else 6)
+        screen = getattr(args, "screen_turns", None)
+        if screen is None and not legacy:
+            screen = min(4, turns)
+        if screen is not None and not 1 <= screen <= turns:
+            raise ValueError("--screen-turns must be between 1 and --search-turns.")
+
+        def set_turns(suite):
+            budget = type(suite.budget).model_validate({**suite.budget.model_dump(), "stage_turns": turns})
+            return suite.model_copy(update={"budget": budget, "screen_turns": screen})
+
+        evolve, final = set_turns(evolve), set_turns(final)
+    nested = nested_validation(evolve) or evolve.model == "MulT-TTE"
+    if legacy or (nested and not getattr(args, "separate_evolve", False)):
+        return evolve, evolve, final
+
+    def build(role):
+        if not nested:
+            hashes = list(dict.fromkeys(c.partition.sha256 for c in evolve.cases))
+            chosen = hashes[:2] if role == "diagnosis" else hashes[2:]
+            return evolve.model_copy(update={"cases": [c for c in evolve.cases if c.partition.sha256 in chosen],
+                                             "purpose": role, "suite_id": "split-" + evolve.suite_id.replace("diagnosis", role)})
+        cases = []
+        for case in evolve.cases:
+            ids, = outer_groups([list(case.partition.user_ids)], role)
+            partition = type(case.partition)(user_ids=ids, sha256=digest_json(ids))
+            cases.append(case.model_copy(update={"partition": partition}))
+        name = evolve.suite_id.replace("-evolve", "-split-" + role) if evolve.model == "MulT-TTE" else (
+            "split-" + evolve.suite_id.replace("diagnosis", role))
+        return evolve.model_copy(update={"cases": cases, "purpose": role, "suite_id": name})
+
+    return build("diagnosis"), build("policy_selection"), final
+
+
 def prepare_suites(args, task):
     entry = load_catalog()["models"][task.model]
     route = entry["harness"]
@@ -51,22 +89,24 @@ def prepare_suites(args, task):
     if (not route or task.dataset not in route["datasets"] or task.mode not in ("po", "joint")
             or task.mode not in route["modes"]):
         raise ValueError("Evolution requires a runnable PO or joint Harness route.")
-    if getattr(args, "search_turns", None) is not None and (
-            args.pilot or task.model not in ("TrajBERT", "TrajGPT")):
-        raise ValueError("--search-turns requires a formal TrajBERT or TrajGPT run.")
-    if route["backend"] in ("generation", "recovery", "trajgpt"):
+    turns = getattr(args, "search_turns", None)
+    screen = getattr(args, "screen_turns", None)
+    if (turns is not None or screen is not None) and (args.pilot or task.mode != "po"
+            or route["backend"] not in ("generation", "recovery", "trajgpt", "getnext", "trajcl", "travel_time")):
+        raise ValueError("Search budget overrides require a formal sequence or MulT-TTE PO study.")
+    if route["backend"] in ("generation", "recovery", "trajgpt", "getnext", "trajcl"):
         from eval_harness.sequence import suites as sequence_suites
         evolve, _, final = sequence_suites(args, task)
         evolve = comparison_budget(args, evolve)
         final = final.model_copy(update={"budget": evolve.budget})
-        prepared = (evolve, evolve, final)
+        prepared = split_suites(args, evolve, final)
         check_suite_roles(*prepared)
         return prepared
     if route["backend"] == "travel_time":
         from eval_harness.porto import suites as porto_suites
         evolve, _, final = porto_suites(args, task)
         evolve = comparison_budget(args, evolve)
-        prepared = (evolve, evolve, final)
+        prepared = split_suites(args, evolve, final)
         check_suite_roles(*prepared)
         return prepared
     suites = []
@@ -82,6 +122,9 @@ def prepare_suites(args, task):
             raw["cases"] = [c for c in raw["cases"] if c["seed"] == 10]
         suites.append(Suite.model_validate(raw))
     diagnosis, selection, final = suites
+    if not getattr(args, "shared_evolve", False):
+        check_suite_roles(diagnosis, selection, final)
+        return diagnosis, selection, final
     # Keep the diagnosis evidence format for both uses of the shared evolve set.
     cases = [case for suite in (diagnosis, selection) for case in suite.cases if case.seed in (10, 11)]
     evolve = Suite.model_validate({
@@ -134,10 +177,16 @@ def run_workflow(args):
     identity = {"candidates_per_round": CANDIDATES_PER_ROUND, "suites": [s.model_dump(mode="json") for s in suites[1:]],
                 "source": harness_source(), "gate": gate.model_dump(),
                 "device": args.gpu_id, "endpoint_hash": digest_json(provider.base_url)}
+    isolated = suites[0] != suites[1]
+    targeted = not getattr(args, "shared_evolve", False)
+    identity["targeted"] = targeted
+    if isolated:
+        identity["diagnosis"] = suites[0].model_dump(mode="json")
     if porto or sequence.nested_validation(suites[0]):
-        identity["outer_evaluation"] = dict(partitions=1, screen_seeds=[20, 21],
+        identity["outer_evaluation"] = dict(partitions=2 if isolated else 1, screen_seeds=[20, 21],
                                              search_seeds=[c.seed for c in suites[0].cases],
-                                             baseline_sharing="within_screen_or_pair")
+                                             baseline_sharing="within_screen_or_pair", po_sharing=True,
+                                             fork_audit=getattr(args, "fork_audit", False))
     if porto:
         from eval_harness.porto import protocol
         identity["porto_protocol"] = protocol()
@@ -164,10 +213,12 @@ def run_workflow(args):
     shared = None
     if not getattr(args, "no_long_term_memory", False):
         default_root = DEFAULT_MEMORY_ROOT / "validation-single-outer" if nested or porto else DEFAULT_MEMORY_ROOT
+        if isolated:
+            default_root = DEFAULT_MEMORY_ROOT / "validation-separated"
         root = getattr(args, "memory_root", None) or default_root
         legacy = getattr(args, "import_memory", None)
         shared = TaskMemory(root.resolve(), identity, legacy)
-        if not nested and not shared.source and not getattr(args, "memory_root", None):
+        if not isolated and not nested and not shared.source and not getattr(args, "memory_root", None):
             for old in (PROJECT_ROOT / "long_term_memory", args.output_dir.resolve() / "long_term_memory"):
                 if old != root and old.is_dir():
                     shared.source = TaskMemory(old, identity).source
@@ -200,6 +251,9 @@ def run_workflow(args):
     config = parse_args([*paths, "--diagnosis-report", str(diagnosis), "--backend", "real",
                          "--output-dir", str(output), "--rounds", str(args.rounds),
                          "--experience-retrieval", "--auto-writeback", "--candidates-per-round", str(CANDIDATES_PER_ROUND)])
+    config.fork_audit = getattr(args, "fork_audit", False)
+    config.targeted = targeted
+    config.evidence_archive = registry / "gated.evidence.json"
     config.initial_evaluation = directory / "report.json"
     config.resolved_criteria = resolved
     config.data_root, config.gpu_id = args.data_root, args.gpu_id
@@ -234,9 +288,21 @@ def run_workflow(args):
         last = Path(rounds[-1]["experience_writeback"]["path"])
         read_gated(last)
         write_json(memory, read_json(last))
+    if not rounds and summary["stop_reason"] in ("keep_policy", "no_pilot_improvement", "evidence_collected"):
+        success = True
+        if summary.get("experience_writeback"):
+            last = Path(summary["experience_writeback"]["path"])
+            read_gated(last)
+            write_json(memory, read_json(last))
+            if shared:
+                # A diagnosis-only checkpoint may precede the first formal decision.
+                if not (registry / "registry.json").exists():
+                    write_json(registry / "registry.json", {"current": parent.model_dump(mode="json"), "decisions": []})
+                (registry / "evolution_memory.jsonl").touch()
+                shared.publish(registry, last, 0)
     if success:
         write_json(output / "frozen_policy.json", active_policy(registry).model_dump(mode="json"))
-        write_json(output / "frozen_memory.json", read_json(memory))
+        write_json(output / "frozen_memory.json", read_json(memory) if memory.exists() else None)
         files = ("initial_policy", "initial_memory", "frozen_policy", "frozen_memory", "protocol", "final_suite")
         freeze = {name: digest_json(read_json(output / (name + ".json"))) for name in files}
     weights = {}

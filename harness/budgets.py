@@ -10,7 +10,7 @@ class SplitSpec(BaseModel):
     manifest: str
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     files: dict[str, str]
-    unit: Literal["archive_row", "sequence", "journey_id"]
+    unit: Literal["archive_row", "sequence", "journey_id", "user_id", "query_id"]
 
     @model_validator(mode="after")
     def validate_files(self):
@@ -19,7 +19,12 @@ class SplitSpec(BaseModel):
             path = PureWindowsPath(value)
             if path.anchor or not path.parts or ".." in path.parts:
                 raise ValueError("Expected a relative path under the dataset root")
-        expected = {"train", "test"} if self.unit == "archive_row" else {"train", "val", "test"}
+        if self.unit == "archive_row":
+            expected = {"train", "test"}
+        elif self.unit == "query_id":
+            expected = {"train", "val_queries", "val_gallery", "val_pairs", "test_queries", "test_gallery", "test_pairs"}
+        else:
+            expected = {"train", "val", "test"}
         if set(self.files) != expected:
             raise ValueError("Invalid split file roles")
         return self

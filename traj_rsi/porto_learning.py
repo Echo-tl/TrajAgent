@@ -90,7 +90,7 @@ def study_memory(rows, ledger):
         if abs(gain) < 1:
             continue
         item = dict(id=rule.experience_id, action=rule.action, gain_seconds=gain,
-                    parent=rule.conditions["parent_config_sha256"], policy=rule.conditions["policy_version"],
+                    parent=rule.conditions["parent_config_sha256"], policies=rule.conditions["policy_versions"],
                     partition=rule.supporting_evidence[0].partition_sha256)
         (temporary if gain > 0 else failures).append(item)
     rejected = [dict(round=e["round_index"], patch_id=e["patch_id"], changes=e["changes"])

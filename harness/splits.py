@@ -34,6 +34,8 @@ def resolve_source(root, model, dataset):
         if not spec:
             raise ValueError(f"No registered split for {model}/{dataset}")
         return (inputs / spec.source).resolve()
+    if model == "GETNext":
+        return inputs / (f"{dataset}/NYC" if dataset == "foursquare" else f"{dataset}/global")
     folder = "MulTTTE" if model == "MulT-TTE" else model
     return inputs / ("Earthquake" if model == "DSTPP" else f"{dataset}/{folder}")
 
@@ -71,7 +73,7 @@ def manifest(source, *, final=False):
     if set(data["sha256"]) != set(spec.files):
         raise ValueError("Manifest hash roles differ from the registered source")
     for key, expected in data["sha256"].items():
-        if key == "test" and not final:
+        if (key == "test" or key.startswith("test_")) and not final:
             continue
         filename = spec.files[key]
         if digest(source / filename) != expected:
@@ -81,6 +83,16 @@ def manifest(source, *, final=False):
         val_ids = np.load(source / spec.files["val"], allow_pickle=True)[:, 0].astype(int)
         if len(ids) != len(val_ids) or set(ids) != set(val_ids):
             raise ValueError("Journey IDs differ from the validation archive")
+    elif spec.unit == "user_id":
+        from .getnext_data import read_validation_users
+        val_users = read_validation_users(source / spec.files["val"])
+        if len(ids) != len(val_users) or set(ids) != set(val_users):
+            raise ValueError("User IDs differ from the validation check-in file")
+    elif spec.unit == "query_id":
+        from .trajcl_data import read_validation_query_ids
+        val_queries = read_validation_query_ids(source / spec.files["val_queries"])
+        if len(ids) != len(val_queries) or set(ids) != set(val_queries):
+            raise ValueError("Query IDs differ from the validation query file")
     else:
         from eval_harness.sequence import validation_indices
         allowed = validation_indices(source)

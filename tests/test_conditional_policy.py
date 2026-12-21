@@ -105,6 +105,16 @@ def test_four_turn_run(tmp_path, monkeypatch):
     root = HarnessOrchestrator(task, config, {**profile, "backend":"fixture"}, model, provider).run()
     first, second, third, last = provider.prompts
     assert first["parameter_priority"] == ["optimization"]
+    assert first["po_search"]["trials"] == []
+    assert first["po_search"]["turns_after_current"] == 3
+    assert last["po_search"]["turns_after_current"] == 0
+    assert "learning_rate" in first["po_search"]["untried_parameters"]
+    assert "learning_rate" not in second["po_search"]["untried_parameters"]
+    assert second["po_search"]["parent_validation"] == .7
+    trial = third["po_search"]["trials"][-1]
+    assert trial["parent"] == "exp-002" and set(trial["changes"]) == {"batch_size"}
+    assert trial["gain_vs_parent"] == pytest.approx(-.2)
+    assert trial["gain_vs_previous_best"] == pytest.approx(-.2)
     assert second["parameter_priority"] == ["training"]
     items = first["retrieved_experience"]["items"]
     assert len(items) == 5 and items[0]["experience_id"] == "rule-4"
@@ -121,8 +131,9 @@ def test_four_turn_run(tmp_path, monkeypatch):
     contexts = [e for e in events if e["event"] == "policy_context"]
     assert contexts[0]["ranking_ids"]["similarity_first"][0] == "rule-0"
     stats = policy_activation(policy(), p, [{"case_id":"a", "policy_contexts":contexts}])
-    # Entry gained retrieved evidence and regression lost it.
-    assert stats["retrieval_triggers"]["events"] == 2
+    # Both retrieve on entry. Only regression changes.
+    assert "initial" in policy().retrieval_triggers
+    assert stats["retrieval_triggers"]["events"] == 1
     for field in ("experience_selection_mode", "failure_recovery.action",
                   "search_strategy.improving", "max_effective_changes.regressing"):
         assert stats[field]["events"] == 1, field
@@ -187,3 +198,49 @@ def test_priority_exposure_requires_available_category_and_changed_order():
     ctx["prioritized_categories"] = []
     result = policy_activation(parent, candidate, [{"case_id": "a", "policy_contexts": [ctx]}])
     assert result["parameter_priority.initial"]["events"] == 0
+
+
+def test_regression_error_and_parent_overrides():
+    from traj_rsi.evolution import conditional_hit, audit_activation
+    parent = policy(search_strategy={"non_improving": "adjust_direction"})
+    assert resolve(parent, "regressing", False, 1)["action"] == "adjust_direction"
+    candidate = policy(search_strategy={"regressing": "switch_parameter", "tool_error": "conservative"},
+                       parent_overrides={"regressing": "best_overall", "final": "fixed_baseline"},
+                       max_effective_changes={"tool_error": 1}, parameter_priority={"tool_error": ["training"]})
+    signals = dict(progress="regressing", final=False, streak=1)
+    decision = resolve(candidate, **signals)
+    assert (decision["action"], decision["parent_mode"]) == ("switch_parameter", "best_overall")
+    assert resolve(candidate, "regressing", True, 1)["parent_mode"] == "fixed_baseline"
+    error = resolve(candidate, "tool_error", True, 1)
+    assert error["action"] == "conservative" and error["limit"] == 1
+    assert error["parameter_priority"] == ["training"]
+    ctx = dict(signals=signals, resolved=decision, fixed_parent_id="a", best_parent_id="b")
+    assert conditional_hit("parent_overrides.regressing", parent, candidate, ctx)
+    ctx["best_parent_id"] = "a"
+    assert not conditional_hit("parent_overrides.regressing", parent, candidate, ctx)
+    result = dict(acceptance_status="accepted", reasons=[])
+    audit_activation(result, policy(), policy(parent_overrides={"regressing":"best_overall"}), [])
+    assert result["acceptance_status"] == "rejected"
+
+
+def test_inner_search_lower_is_better(tmp_path):
+    from types import SimpleNamespace
+    from harness.context import search_evidence
+    from harness.schemas import Stage
+    def record(eid, value, parent=None):
+        (tmp_path / eid).write_text(json.dumps({"width": int(eid)}))
+        return SimpleNamespace(exp_id=eid, parent_exp_id=parent, status="success",
+                               stage=Stage.OPTIMIZE_PO if parent else Stage.BASELINE,
+                               validation={"MAE":value}, test={"MAE":999}, artifacts={"model_config":eid})
+    records = [record("1", 10), record("2", 6, "1"), record("3", 8, "1")]
+    state = SimpleNamespace(task=SimpleNamespace(metric_name="MAE", higher_is_better=False, model="TrajCL"),
+                            root=tmp_path, records=records, po_space={"width":{}}, config=SimpleNamespace(epochs=10))
+    records[1].artifacts["split_info"] = "info.json"
+    (tmp_path / "info.json").write_text(json.dumps(dict(train=42, test=999, seed=999, best_epoch=3,
+        history=[{"MAE":v, "test":999} for v in (12, 9, 6, 7)])))
+    summary = search_evidence(state, SimpleNamespace(turns_remaining=2), records[1])
+    assert summary["training_by_id"]["2"] == dict(train=42, best_epoch=3, last_validation_scores=[9, 6, 7])
+    assert summary["trials"][-1]["gain_vs_parent"] == 2
+    assert summary["trials"][-1]["gain_vs_previous_best"] == -2
+    assert "999" not in json.dumps(summary)
+    assert "trans_attention_head" in summary["constraint"]

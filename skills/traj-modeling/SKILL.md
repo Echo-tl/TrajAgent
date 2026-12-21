@@ -6,7 +6,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 
 # TrajRSI 轨迹建模选型与优化 Skill
 
-当前 Skill 开放 4 个可执行模型，共 7 个模型与数据集组合。先检查[目录](specs/catalog.json)的 `skill_enabled`（缺省为 true），再核对 `harness`。禁用条目不推荐、不执行，也不返回为参考候选。用户明确指定时返回 `needs_input` 并说明暂时停用，禁止自动替换。
+当前 Skill 开放 6 个可执行模型，共 10 个模型与数据集组合。先检查[目录](specs/catalog.json)的 `skill_enabled`（缺省为 true），再核对 `harness`。禁用条目不推荐、不执行，也不返回为参考候选。用户明确指定时返回 `needs_input` 并说明暂时停用，禁止自动替换。
 
 文档链接均位于 Skill 包内。命令、配置和源码路径从包含 `cli.py` 和 `harness/` 的 TrajRSI 项目根目录解析。单独安装 Skill 时可查阅卡片和生成选型，执行与校验需要项目环境。
 
@@ -25,7 +25,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 
 | 任务大类                                    | 子任务（`task`）                          | 数据类别         | 推荐数据集                                            | 候选模型（点击读卡片）                                  | 可用优化模式                              | 主指标（方向）          | 接入状态      |
 | --------------------------------------- | ------------------------------------ | ------------ | ------------------------------------------------ | -------------------------------------------- | ----------------------------------- | ---------------- | --------- |
-| **1. 轨迹预测** `Trajectory_Prediction`     | 下一地点预测 `Next_Location_Prediction`    | `checkin`    | `foursquare`、`brightkite`                        | 首选 [GETNext](references/models/GETNext.md)   | `baseline` / `da` / `po` / `joint`  | `Acc@5`（↑）       | `[参考待接入]` |
+| **1. 轨迹预测** `Trajectory_Prediction`     | 下一地点预测 `Next_Location_Prediction`    | `checkin`    | `foursquare`（已可执行）、`brightkite`（参考）           | 首选 [GETNext](references/models/GETNext.md)   | `baseline` / `po`（`da` / `joint` 论文参考） | `Acc@5`（↑）       | `[已可执行]`  |
 |                                         | 出行时间估计 `Travel_Time_Estimation`      | `gps` + 路网   | `porto`、`chengdu`                                | 首选 [MulT-TTE](references/models/MulT-TTE.md) | `baseline` / `po`                   | `MAE`（↓）         | `[已可执行]`  |
 | **2. 轨迹恢复** `Trajectory_Recovery`       | 稀疏轨迹恢复 `Trajectory_Recovery`         | `gps`        | `porto`、`chengdu`（论文原用 T-Drive、Geolife、CDR，见模型卡） | 首选 [TrajBERT](references/models/TrajBERT.md) | `baseline` / `po`（论文表 7 另含 `joint`） | `MAE`（↓）         | `[已可执行]`  |
 | **3. 轨迹分类** `Trajectory_Classification` | 轨迹用户关联 `Trajectory_User_Linkage`     | `checkin`    | `foursquare`、`brightkite`                        | 首选 [S2TUL](references/models/S2TUL.md)       | `baseline` / `da` / `po` / `joint`  | `Acc@5`（↑）       | `[参考待接入]` |
@@ -34,7 +34,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 |                                         | 可控轨迹生成 `Trajectory_Generation`       | `gps`        | `geolife`、`porto`                                | [TrajGPT](references/models/TrajGPT.md)      | `baseline` / `po`                   | `Acc@5`（↑，区域预测）  | `[已可执行]`  |
 | **5. 轨迹表示** `Trajectory_Representation` | 签到轨迹表征 `Trajectory_Representation`   | `checkin`    | `foursquare`、`gowalla`                           | [CACSR](references/models/CACSR.md)          | `baseline` / `da` / `po` / `joint`  | `Acc@5`（↑）       | `[参考待接入]` |
 |                                         | GPS 轨迹表征 `Trajectory_Representation` | `gps` + 路段序列 | `porto`、`chengdu`                                | [MMTEC](references/models/MMTEC.md)          | `baseline` / `po`                   | `Acc@1`（↑，目的地预测） | `[参考待接入]` |
-| **6. 轨迹检索** `Trajectory_Retrieval`      | 轨迹相似度检索 `Trajectory_Retrieval`       | `gps`        | `porto`、`chengdu`                                | 首选 [TrajCL](references/models/TrajCL.md)     | `baseline` / `po`（内置对比增强）           | `Hit@5`（↑）       | `[参考待接入]` |
+| **6. 轨迹检索** `Trajectory_Retrieval`      | 轨迹相似度检索 `Trajectory_Retrieval`       | `gps`        | `porto`、`chengdu`                                | 首选 [TrajCL](references/models/TrajCL.md)     | `baseline` / `po`（内置对比增强）           | `Hit@5`（↑）       | `[已可执行]`  |
 |                                         | 长轨迹相似度检索 `Trajectory_Retrieval`      | `gps`        | `porto`、`chengdu`                                | 备选 [TrajGAT](references/models/TrajGAT.md)   | `baseline` / `po`                   | `HR@10`（↑）       | `[参考待接入]` |
 
 ### 本轮实验清单与分区规则
@@ -77,6 +77,8 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 
 | 可执行组合 | Evolve 分区单位 | Held-out | 平均净增益下限 δ | 单案原始退步上限 3δ |
 |---|---|---|---|---|
+| GETNext · Foursquare（NYC）· po | 对齐 TrajAgent 规则（前 500 活跃用户 + `loc_freq>=10`），验证集 467 用户按 60%/40% 分为内层 280 用户与 1 组外层 187 用户（3 种子 6 次 3 对） | 封存 test.csv | Acc@5 增加 0.01 | 0.03 |
+| TrajCL · Porto/Chengdu · po | 按查询轨迹 ID 将验证集 2,000 查询按 60%/40% 分为内层 1,200 条与 1 组外层 800 条（固定 2,000 候选库，3 种子 6 次 3 对） | 封存 test_{queries,gallery,pairs} | Hit@5 增加 0.01 | 0.03 |
 | MulT-TTE · Porto · po | 验证轨迹的 40% 分成 4 组，其余 60% 留给内层 | 原始 test.npy | MAE 减少 1 秒 | 3 秒 |
 | TrajBERT · Porto/Chengdu · po | 训练归档中固定留出的 10% 轨迹分成 4 组 | 原始测试归档 | 初始平均基线 MAE 的 1% | 初始平均基线 MAE 的 3% |
 | TrajGPT · GeoLife（默认）/Porto · po | 按完整停留点序列分组，将验证序列分为 4 组 | 封存 test.csv | Acc@5 增加 0.01 | 0.03 |
@@ -195,6 +197,8 @@ MulT-TTE 支持 Porto 和成都单次运行，仅 Porto 已接入外层演化。
 | MulT-TTE | porto | 60 | 5 | 20 | 50 | 10 | 2/2 | 暂定，Medium 的 30 轮未推广 |
 | MulT-TTE | chengdu | 60 | — | 50 | — | 10 | —/2 | 已隔离原始 ID，待校准 |
 | DSTPP | earthquake | 100 | 1 | 5 | 5 | 无 | 2/2 | 待校准 |
+| GETNext | foursquare | 50 | 10 | 20 | 20 | 6 | 2/4 | 待校准 |
+| TrajCL | porto、chengdu | 30 | 8 | 20 | 20 | 5 | 2/4 | 待校准 |
 
 1. 单次运行显式指定模型，默认使用正式预算。`--epochs` 和 `--stage-turns` 可覆盖本次设置。历史固定套件与 `--pilot` 独立，不能用来证明收敛。
 2. 校准示例为 `python cli.py run --model TrajBERT --dataset porto --mode baseline --budget calibration --data-root DATA --seed 10`。固定数据版本、分区和样本数，分别使用种子 10、11、12。新版 MulT-TTE Porto 默认对齐正式规模 20,000 条。不启用参数搜索或常规早停，默认不限时，只读取训练和验证数据。

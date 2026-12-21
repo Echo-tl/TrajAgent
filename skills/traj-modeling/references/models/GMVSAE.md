@@ -26,13 +26,13 @@ GM-VSAE（Gaussian Mixture Variational Sequence AutoEncoder）是面向**在线�
 
 默认值来自作者的 [run_loop.py 参数定义](https://github.com/liuyiding1993/ICDE2020_GMVSAE/blob/master/run_loop.py#L28-L64)。[潜变量实现](https://github.com/liuyiding1993/ICDE2020_GMVSAE/blob/master/model.py#L46-L59)与 GRU 共用 `rnn_dim`。表中范围为本目录的候选搜索范围。
 
-| 参数名 | 类型 | 默认值 | 搜索范围 | 源码映射和约束 |
+| 参数名 | 类型 | 默认值 | 搜索范围 | 作用、可能收益与风险 |
 |---|---|---|---|---|
-| `learning_rate` | `float` | `0.001` | `(0, 0.05]` | 训练优化器步长，训练示例可显式覆盖。 |
-| `batch_size` | `int` | `128` | `[16, 512]` | 每批训练轨迹数量。 |
-| `hidden_size` | `int` | `256` | `[32, 512]` | 对应 `rnn_dim`，同时控制编码、解码与高斯潜变量宽度。 |
-| `latent_size` | `int` | `256` | 跟随 `hidden_size` | 派生值。修改隐层时自动跟随，显式提交时必须相等。 |
-| `num_clusters` | `int` | `10` | `[2, 30]` | 对应 `cluster_num`，决定正常路线的高斯混合分量数。 |
+| `learning_rate` | `float` | `0.001` | `(0, 0.05]` | 学习率。步长较大时可能更快降低损失，也可能越过较优解而震荡。较小步长有利于细调，但有限轮数内可能收敛不足。 |
+| `batch_size` | `int` | `128` | `[16, 512]` | 训练批大小。较大批次可降低梯度噪声，但占用更多显存且每轮更新较少。较小批次可增加更新次数，但波动可能更大。 |
+| `hidden_size` | `int` | `256` | `[32, 512]` | 对应 rnn_dim，同步控制编码、解码与高斯潜变量宽度。加宽可容纳更多特征，但增加计算量和过拟合风险。缩窄可节省资源，但可能限制复杂模式的表达。 |
+| `latent_size` | `int` | `256` | 跟随 `hidden_size` | 由 hidden_size 派生，显式提交时必须与其相等，不能独立调整。 |
+| `num_clusters` | `int` | `10` | `[2, 30]` | 对应 cluster_num，控制正常路线的高斯混合分量数。增加分量可表示更多分布模式，但样本不足时估计可能不稳。减少分量可简化拟合，但可能合并不同模式。 |
 
 ---
 

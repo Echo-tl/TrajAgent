@@ -20,7 +20,9 @@ def source_dir(root, task):
 
 
 def fingerprint(root):
-    if root.name == "TrajGPT":
+    if root.name == "TrajCL" or (root / "val_queries.jsonl").is_file():
+        files = [root / "train.csv", root / "val_queries.jsonl", root / "val_gallery.jsonl", root / "val_pairs.csv"]
+    elif root.name == "TrajGPT" or ((root / "train.csv").is_file() and (root / "val.csv").is_file()):
         files = [root / "train.csv", root / "val.csv"]
     elif root.name == "Earthquake":
         files = [root / "data_train.pkl", root / "data_val.pkl"]
@@ -29,7 +31,7 @@ def fingerprint(root):
     return splits.fingerprint(root, digest_json({path.name: digest_file(path) for path in files}))
 
 
-NESTED_MODELS = ("TrajBERT", "TrajGPT")
+NESTED_MODELS = ("TrajBERT", "TrajGPT", "GETNext", "TrajCL")
 
 
 def nested_validation(suite):
@@ -37,13 +39,19 @@ def nested_validation(suite):
 
 
 def validation_indices(root):
-    if root.name == "TrajGPT":
+    if root.name == "TrajCL" or (root / "val_queries.jsonl").is_file():
+        from harness.trajcl_data import read_validation_query_ids
+        indices = np.asarray(read_validation_query_ids(root / "val_queries.jsonl"), dtype=np.int64)
+    elif root.name == "TrajGPT":
         from harness.trajgpt_data import read_visits
         indices = np.arange(len(read_visits(root / "val.csv")))
     elif root.name == "Earthquake":
         with (root / "data_val.pkl").open("rb") as stream:
             count = len(EventReader(stream).load())
         indices = np.arange(count)
+    elif (root / "val.csv").is_file():
+        from harness.getnext_data import read_validation_users
+        indices = np.asarray(read_validation_users(root / "val.csv"), dtype=np.int64)
     else:
         with np.load(root / f"TrajBERT_{root.parent.name}_train.npz", allow_pickle=False) as archive:
             count = len(archive["traj"])
@@ -58,12 +66,24 @@ def cohorts(root):
     return [group.tolist() for group in np.array_split(indices, 4)]
 
 
+def outer_groups(groups, purpose):
+    if purpose not in ("diagnosis", "policy_selection"):
+        raise ValueError("Unexpected outer role.")
+    result = []
+    for ids in groups:
+        cut = len(ids) // 2
+        if not cut:
+            raise ValueError("Separate diagnosis and selection require at least two outer samples.")
+        result.append(ids[:cut] if purpose == "diagnosis" else ids[cut:])
+    return result
+
+
 def partitions(root):
     saved = splits.manifest(root)
     if saved:
         return saved
     indices = validation_indices(root)
-    if root.name == "TrajGPT":
+    if root.name in ("TrajGPT", "TrajCL") or (root / "val.csv").is_file() or (root / "val_queries.jsonl").is_file():
         indices = np.random.default_rng(42).permutation(indices)
     cut = len(indices) * 6 // 10
     if cut < 1 or cut >= len(indices):
@@ -78,6 +98,10 @@ def verify(root, suite):
         raise ValueError("Managed splits require a nested validation suite")
     if suite.purpose == "final_test":
         allowed = [[-1]]
+    elif suite.suite_id.startswith("split-") and nested_validation(suite):
+        allowed = outer_groups(partitions(root)["evolve"], suite.purpose)
+    elif suite.suite_id.startswith("split-") and suite.purpose in ("diagnosis", "policy_selection"):
+        allowed = cohorts(root)[:2] if suite.purpose == "diagnosis" else cohorts(root)[2:]
     elif suite.purpose == "diagnosis":
         allowed = partitions(root)["evolve"] if nested_validation(suite) else cohorts(root)
     else:
@@ -128,8 +152,12 @@ def score(harness, suite, case, source, *, skip_baseline=False):
     final = suite.purpose == "final_test"
     experiments = [summary["best_exp_id"]] if final else [
         record.exp_id for record in state.records if record.status == "success"]
-    if skip_baseline and suite.purpose == "diagnosis":
+    if skip_baseline and suite.purpose in ("diagnosis", "policy_selection"):
         experiments.remove(summary["baseline_exp_id"])
+        experiments = [eid for eid in experiments if eid not in getattr(state, "cached_outer", {})]
+        if not experiments:
+            write_json(root / "outer_metrics.json", {})
+            return
     write_json(root / "outer_request.json", {
         "experiments": experiments, "ids": list(case.partition.user_ids),
         "source": str(source), "final": final, "seed": case.seed,
@@ -143,7 +171,13 @@ def score(harness, suite, case, source, *, skip_baseline=False):
 
 
 def held_out_file(model, dataset):
-    return {"TrajGPT": "test.csv", "DSTPP": "data_test.pkl"}.get(model, f"TrajBERT_{dataset}_test.npz")
+    return {"TrajGPT": "test.csv", "GETNext": "test.csv", "DSTPP": "data_test.pkl"}.get(model, f"TrajBERT_{dataset}_test.npz")
+
+
+def held_out_files(root, model, dataset):
+    if model == "TrajCL":
+        return [root / name for name in ("test_queries.jsonl", "test_gallery.jsonl", "test_pairs.csv")]
+    return [root / held_out_file(model, dataset)]
 
 
 def evaluate_weights():
@@ -155,8 +189,13 @@ def evaluate_weights():
     data = json.loads((root / "artifacts/splits.json").read_text(encoding="utf8"))
     source = Path(req["source"])
     if req["final"]:
-        name = held_out_file(data["model"], data["dataset"])
-        data["files"]["test"] = str(source / name)
+        if data["model"] == "TrajCL":
+            data["files"]["test_queries"] = str(source / "test_queries.jsonl")
+            data["files"]["test_gallery"] = str(source / "test_gallery.jsonl")
+            data["files"]["test_pairs"] = str(source / "test_pairs.csv")
+        else:
+            name = held_out_file(data["model"], data["dataset"])
+            data["files"]["test"] = str(source / name)
     else:
         data["validation_ids"] = req["ids"]
     results = {}
