@@ -51,7 +51,7 @@ def test_outer_partial_edit_and_leaf_limit():
             assert "at most 2" in messages[-1]["content"]
         return json.dumps(dict(changes=replies[attempt], rationale="test", expected_effect="gain"))
     patch = propose_with_llm(DiagnosticReport(schema_version=1, findings=[]), suite, parent,
-                             AcceptanceCriteria(min_mean_net_validation_gain=0.01), llm_callable=propose)
+                             AcceptanceCriteria(min_mean_net_validation_gain=0.01), llm_callable=propose, max_policy_edits=2)
     assert patch.changes.search_strategy.initial == "conservative"
     assert patch.changes.max_effective_changes.default == 3
     assert set(policy_diff(parent, patch.changes)) == {"max_effective_changes.final", "search_strategy.improving"}
@@ -94,6 +94,17 @@ def test_four_turn_run(tmp_path, monkeypatch):
                             validation_status="corroborated", confidence="moderate", quality="helpful"))
     path = tmp_path / "memory.json"
     path.write_text(json.dumps(dict(schema_version=1, status="gated_online", entries=entries)))
+    from traj_rsi.proposer import proposer_memory
+    from traj_rsi.writeback import read_gated
+    rules = read_gated(path)
+    wrong = rules[0].model_copy(update={"scope": rules[0].scope.model_copy(update={"city": "elsewhere"})})
+    augmented = rules[0].model_copy(update={"conditions": {"parent_augmentation": {"op": "crop"}}})
+    items = proposer_memory([wrong, augmented, *rules], suite.model_copy(update={"mode": "po"}))
+    assert [item["experience_id"] for item in items] == [r.experience_id for r in rules]
+    assert items[0]["action"]["changes"][0]["before"] == 32
+    assert items[-1]["support_count"] == 5 and items[-1]["direction"] == "positive"
+    assert items[-1]["quality"] == "helpful" and items[-1]["mean_support_gain"] == .1
+
     p = policy(parameter_priority={"initial":["optimization"], "improving":["training"]},
                search_strategy={"improving":"local_refine"}, max_effective_changes={"regressing":1},
                failure_recovery={"trigger_after":1,"action":"revert_best"},
@@ -146,6 +157,22 @@ def test_inactive_rule_cannot_publish_even_with_positive_scores():
                      [{"case_id": "empty", "policy_contexts": []}])
     assert decision["acceptance_status"] == "rejected"
     assert "search_strategy.improving" in decision["reasons"][0]
+
+
+def test_proposer_receives_memory_and_counts_only_po():
+    suite = Suite.model_validate_json(DEFAULT_SUITE.read_text(encoding="utf8"))
+    items = [{"stage": "optimize_po", "experience_id": "a", "direction": "negative"},
+             {"stage": "optimize_da", "experience_id": "b", "direction": "positive"}]
+
+    def propose(messages, attempt):
+        payload = json.loads(messages[1]["content"])
+        assert payload["gated_long_term_memory"] == items
+        assert payload["task_context"]["gated_po_count"] == 1
+        return json.dumps(dict(decision="KEEP_POLICY", rationale="one eligible PO rule"))
+
+    assert propose_with_llm(DiagnosticReport(schema_version=1, findings=[]), suite, policy(),
+                            AcceptanceCriteria(min_mean_net_validation_gain=.01),
+                            gated_memory=items, targeted=True, llm_callable=propose) == "KEEP_POLICY"
 
 
 def test_no_memory_candidate_is_retried():

@@ -275,8 +275,15 @@ the initial diagnosis traces, plus one diagnosis-suite run of each newly
 accepted policy. That run is charged to the training budget and is skipped
 when the remaining budget cannot cover it. With the noise-aware gate, each
 round's confirmation block uses seeds not used by calibration or earlier rounds.
-Each LLM proposal may change at most `--max-policy-edits` policy fields
-(default 2).
+The proposer receives scoped, gated diagnosis rules in catalog order, including
+actions, signed parent-relative gains, support and retrieval quality. The candidate
+count is a ceiling. Different interventions may cite the same diagnosis. Valid
+proposals still enter screening when other slots fail, with duplicate policies rejected.
+
+Policy proposals have no default field count limit. Set `--max-policy-edits 2` to cap
+changed leaves at two in every round. This does not affect inner PO limits.
+Targeted proposals must describe one hypothesis, its trigger, opposing evidence,
+successful behavior to preserve and risks.
 
 For a smaller CPU pilot, pass
 `--selection-suite eval_harness/foursquare_nyc_po_pilot_selection.json` and

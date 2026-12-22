@@ -215,8 +215,25 @@ def test_partition_evidence_filters():
             dict(row, partition_sha256="d", policy_version="other"),
             dict(row, partition_sha256="e", outcome="timeout")]
     evidence = training_evidence(rows, scope, policy)
-    assert len(evidence) == 1 and evidence[0]["training_profile"] == {"users": 2}
-    assert evidence[0]["da"] == [-.25, -.25]
+    assert len(evidence) == 2 and evidence[0]["training_profile"] == {"users": 2}
+    assert [group["da"] for group in evidence] == [[-.25], [-.25]]
+
+
+def test_shared_partition_keeps_all_searches():
+    from traj_rsi.proposer import action_outcomes, gains_over_best
+    policy = OptimizerPolicy(policy_version="parent")
+    scope = {"higher_is_better": True}
+    rows = [dict(scope=scope, policy_version="parent", partition_sha256="shared", suite_purpose="diagnosis",
+                 seed=seed, run_id=run, turn=turn, da_enabled=False, stage="optimize_po",
+                 baseline_validation=seed, validation=seed + turn % 3 - 1,
+                 effective_changes=[{"parameter": "dim"}], outcome=["regressed", "tied", "improved"][turn % 3])
+            for seed in range(3) for run in range(3) for turn in range(1, 7)]
+    groups = training_evidence(rows, scope, policy, "po")
+    assert len(groups) == 9 and all(len(g["trials"]) == 6 for g in groups)
+    assert action_outcomes(groups) == [dict(stage="optimize_po", po_edit_size=1,
+                                            improved=18, tied=18, regressed=18)]
+    gains = gains_over_best(rows)
+    assert all(gains[id(row)] == 0 for row in rows if row["turn"] == 1)
 
 
 def test_po_evidence_lists_each_trial_with_parameters_and_validation():

@@ -21,7 +21,7 @@ from .__main__ import agent_report
 from . import crr as same_state
 from .diagnosis import identify_patterns, report_runs
 from .distill import distill
-from .proposer import DEFAULT_MAX_POLICY_EDITS, PROPOSER_MAX_TOKENS, append_sim_entry, normalize_edits, policy_diff, propose_with_llm, read_sim_ledger
+from .proposer import DEFAULT_MAX_POLICY_EDITS, PROPOSER_MAX_TOKENS, append_sim_entry, normalize_edits, policy_diff, propose_with_llm, proposer_memory, read_sim_ledger
 from .strategy import Gate, PolicyPatch, check_suite_roles, count_repeated_trials, propose, select
 from .trajectory_memory import TrajectoryMemory, behavior_metrics, diagnose_rollouts
 from .writeback import gate, merge, read_gated, write_gated
@@ -471,7 +471,7 @@ def pareto_front(scores):
 
 def measured_screen(args, output, suite, candidates, distilled, audit, index, parent=None):
     audit["screen_budget"] = suite.budget.model_dump(mode="json")
-    records = {r["patch_id"]: r for r in audit["candidates"]}
+    records = {r["patch_id"]: r for r in audit["candidates"] if "patch_id" in r}
     scores = {}
     used = 0
     if args is not None:
@@ -670,9 +670,7 @@ def cycle(args):
                  "requested_candidates": candidate_count, "candidates": []}
         summary["candidate_audits"].append(audit_path.name)
         write_json(output / "study.json", summary)
-        edit_limit = min(max_edits, 1 if args.rounds >= 3 and index == args.rounds else
-                         2 if index > 1 else max_edits)
-        audit["max_policy_edits"] = edit_limit
+        audit["max_policy_edits"] = max_edits
         candidates = []
         memory = None
         if selection.model == "MulT-TTE" and use_feedback:
@@ -693,13 +691,8 @@ def cycle(args):
                 history = ()
                 sim_ledger = [{**e, "observed_outcome": {"acceptance_status":
                                e.get("observed_outcome", {}).get("acceptance_status")}} for e in sim_ledger]
-            gated_po_count = sum(
-                e.stage.value == "optimize_po" and e.scope.model == selection.model
-                and e.scope.task == selection.task and e.scope.dataset == selection.dataset
-                and e.scope.city == selection.city and e.scope.metric == selection.metric_name
-                and e.scope.higher_is_better == selection.higher_is_better
-                for e in (read_gated(distilled) if distilled else [])
-            )
+            gated_memory = proposer_memory(read_gated(distilled) if distilled else (), selection)
+            audit["gated_long_term_memory"] = gated_memory
             for slot in range(1, candidate_count + 1):
                 record = {"slot": slot, "status": "proposing", "attempts": []}
                 audit["candidates"].append(record)
@@ -707,11 +700,11 @@ def cycle(args):
                     proposal = propose_with_llm(
                         report, selection, parent, criteria, history,
                         sim_ledger=sim_ledger, trace_rows=latest_trace_rows, study_memory=memory,
-                        trajectory_diagnosis=diagnosis, gated_po_count=gated_po_count,
+                        trajectory_diagnosis=diagnosis, gated_memory=gated_memory,
                         targeted=targeted, full_turns=comparer is not None, inherited_task=getattr(args, "inherited_task", False),
                         proposer_model=proposer_model, proposer_base_url=proposer_base_url,
                         round_candidates=candidates, audit=record["attempts"],
-                        max_policy_edits=edit_limit, llm_log=output / "llm_calls.jsonl",
+                        max_policy_edits=max_edits, llm_log=output / "llm_calls.jsonl",
                         llm_context={"round": index, "slot": slot},
                     )
                 finally:
@@ -766,10 +759,7 @@ def cycle(args):
                             continue
             write_json(audit_path, audit)
             break
-        if not comparer and candidate_count > 1 and len(candidates) < candidate_count and not audit.get("action"):
-            for item in audit["candidates"]:
-                if "patch_id" in item:
-                    item.update(status="screened_out", reason="Incomplete candidate pool after bounded retries.")
+        if not comparer and candidate_count > 1 and not candidates:
             audit.update(valid_candidates=len(candidates), selected_patch_id=None)
             write_json(audit_path, audit)
             summary["stop_reason"] = "insufficient_distinct_candidates"
@@ -961,10 +951,10 @@ def parse_args(argv=None):
     parser.add_argument("--fork-audit", action="store_true", help="Audit active PO decisions with an independent R repeat and candidate fork.")
     parser.add_argument("--rounds", type=int, choices=range(1, 21), default=1)
     parser.add_argument("--candidates-per-round", type=int, choices=(1, 3, 5),
-                        help="Proposal slots per round (default: 3 for real LLM runs, otherwise 1). "
+                        help="Maximum proposal slots per round (default: 3 for real LLM runs, otherwise 1). "
                         "With multiple proposals, each runs a diagnosis pilot before one receives full paired evaluation.")
     parser.add_argument("--max-policy-edits", type=int, choices=range(1, 15), default=DEFAULT_MAX_POLICY_EDITS,
-                        help="First-round edit cap. Later rounds allow at most two fields and the last one for 3+ rounds.")
+                        help="Optional policy leaf limit per proposal in every round. Omit for no limit.")
     parser.add_argument("--max-train-calls", type=int)
     parser.add_argument("--max-consecutive-rejections", type=int, default=2)
     parser.add_argument("--output-dir", type=Path, required=True)

@@ -68,7 +68,7 @@ def test_citation_must_touch_related_fields_and_edit_count_is_capped():
         seen.append(messages[-1]["content"])
         return replies[attempt]
 
-    patch = propose_with_llm(report, suite, parent, criteria, llm_callable=llm, max_retries=2)
+    patch = propose_with_llm(report, suite, parent, criteria, llm_callable=llm, max_retries=2, max_policy_edits=2)
     assert "concerns module `da_selection`" in seen[1]
     assert "at most 2 are allowed" in seen[2]
     assert json.loads(seen[0])["max_changed_fields"] == 2
@@ -230,6 +230,31 @@ def test_po_guards_are_fixed_even_for_legacy_policies():
             assert propose_with_llm(report, suite, parent, criteria, llm_callable=invalid) is None
 
 
+def test_default_allows_three_edits():
+    suite, report, parent, criteria = setup()
+    def propose(messages, attempt):
+        assert json.loads(messages[1]["content"])["max_changed_fields"] is None
+        return reply({"max_effective_changes": 3, "recent_trials_window": 7, "experience_top_k": 4})
+    patch = propose_with_llm(report, suite, parent, criteria, llm_callable=propose)
+    assert len(patch.feedback["policy_diff"]) == 3
+
+
+def test_same_diagnosis_distinct_interventions():
+    suite, report, parent, criteria = setup()
+    diagnostic = report.findings[0].diagnostic_id
+    first = propose_with_llm(report, suite, parent, criteria,
+                             llm_callable=lambda *_: reply({"max_effective_changes": 2}, diagnostic))
+
+    def propose(messages, attempt):
+        payload = json.loads(messages[1]["content"])
+        assert payload["other_candidates_in_this_round"][0]["diagnostic_id"] == diagnostic
+        assert "may support multiple solutions" in payload["diversity_requirement"]
+        return reply({"po_parent_mode": "best_overall"} if attempt else {"max_effective_changes": 2}, diagnostic)
+
+    other = propose_with_llm(report, suite, parent, criteria, round_candidates=[first], llm_callable=propose)
+    assert other.diagnostic == first.diagnostic and other.patch_id != first.patch_id
+
+
 def test_targeted_contract():
     suite, report, parent, criteria = setup()
     for action in ("KEEP_POLICY", "COLLECT_EVIDENCE"):
@@ -240,6 +265,12 @@ def test_targeted_contract():
     assert propose_with_llm(report, suite, parent, criteria, targeted=True,
         llm_callable=lambda *_: json.dumps(raw), max_retries=0) is None
     raw["diagnostic_id"] = report.findings[0].diagnostic_id
+    assert propose_with_llm(report, suite, parent, criteria, targeted=True,
+        llm_callable=lambda *_: json.dumps(raw), max_retries=0) is None
+    raw["target_behavior"] = dict(problem="compound loss", supporting_evidence="regressed trial",
+                counterexamples="no matching success observed", preserve_behavior="retain single edits",
+                causal_hypothesis="changes interact", trigger_condition="compound proposal",
+                expected_behavior_change="reduce simultaneous changes", potential_risk="miss interactions")
     assert propose_with_llm(report, suite, parent, criteria, targeted=True,
         llm_callable=lambda *_: json.dumps(raw)).diagnostic == report.findings[0]
 

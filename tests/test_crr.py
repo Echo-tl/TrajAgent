@@ -96,7 +96,10 @@ def study(tmp_path, monkeypatch):
         if isinstance(changes, str):
             return json.dumps({"decision": changes, "rationale": "none"})
         return json.dumps(dict(decision="PROPOSE", rationale="r", expected_effect="e", changes=changes,
-                               target_behavior={"failure": "poor rate"}, failure_index=[99, 0]))
+                               target_behavior=dict(problem="compound loss", supporting_evidence="regressed trial",
+                counterexamples="no matching success observed", preserve_behavior="retain single edits",
+                causal_hypothesis="changes interact", trigger_condition="compound proposal",
+                expected_behavior_change="reduce simultaneous changes", potential_risk="miss interactions"), failure_index=[99, 0]))
 
     monkeypatch.setattr(SequenceBackend, "train", train)
     monkeypatch.setattr(sequence, "score", score)
@@ -110,7 +113,7 @@ def study(tmp_path, monkeypatch):
                          "--data-root", str(tmp_path), "--output-dir", str(tmp_path / "out"),
                          "--memory-root", str(tmp_path / "memory"), *extra])
         study_path, = (tmp_path / "out").rglob("study.json")
-        return code, study_path, json.loads(study_path.read_text())
+        return code, study_path, json.loads(study_path.read_text(encoding="utf-8"))
     run.trained, run.proposals, run.root = trained, proposals, tmp_path
     return run
 
@@ -125,7 +128,7 @@ def test_failed_rounds_continue_until_a_better_policy_is_accepted(study):
     code, path, summary = study(reply, "--rounds", "2")
     assert code == 0
     assert summary["comparison"] == "crr" and summary["stop_reason"] == "round_limit"
-    first, second = (json.loads((path.parent / f"round-0{i}-candidates.json").read_text()) for i in (1, 2))
+    first, second = (json.loads((path.parent / f"round-0{i}-candidates.json").read_text(encoding="utf-8")) for i in (1, 2))
     assert first["candidates"][0]["pilot"]["status"] == "same_decisions" and first["pilot_train_calls"] == 0
     assert second["candidates"][0]["pilot"]["mean_gain"] > 0
     decision, = summary["rounds"]
@@ -134,12 +137,12 @@ def test_failed_rounds_continue_until_a_better_policy_is_accepted(study):
     # The failed idea reaches the next proposal with its state-level result.
     ledger = study.proposals[-1]["sim_evolution_ledger"]
     assert ledger[0]["state_comparisons"][0]["gain"] == 0
-    result = json.loads(Path(decision["decision_path"]).with_name("state_comparison.json").read_text())
+    result = json.loads(Path(decision["decision_path"]).with_name("state_comparison.json").read_text(encoding="utf-8"))
     assert len(result["states"]) >= crr.MIN_DIFFERENT
     assert all(s["seed"] >= 40 and s["seeds"][1:] == [30, 31] for s in result["states"])
     # Each configuration is trained once per seed.
     assert len({json.dumps(t, sort_keys=True) for t in study.trained}) == len(study.trained)
-    manifest = json.loads(next(study.root.rglob("workflow.json")).read_text())
+    manifest = json.loads(next(study.root.rglob("workflow.json")).read_text(encoding="utf-8"))
     assert manifest["completed"] and manifest["active_policy"] == decision["candidate_policy_version"]
     assert next((study.root / "memory").rglob("latest.json")).is_file()
 
@@ -152,7 +155,7 @@ def test_accepted_policy_supplies_the_states_of_the_next_round(study):
 
     code, path, summary = study(reply, "--rounds", "2")
     assert code == 0 and summary["rounds"][0]["evidence_run"]["status"] == "done"
-    audit = json.loads((path.parent / "round-02-candidates.json").read_text())
+    audit = json.loads((path.parent / "round-02-candidates.json").read_text(encoding="utf-8"))
     pilot = audit["candidates"][0]["pilot"]
     assert pilot["status"] == "same_decisions"
     assert all(a["overrides"]["learning_rate"] == .0005 for s in pilot["states"] for a in s["R"])
@@ -171,7 +174,7 @@ def test_controls_check_the_comparison_without_evolving(study):
         {"name": "better", "expected": "accepted", "changes": {"system_guidance": GOOD}},
         {"name": "unchanged", "expected": "rejected", "changes": {}}]))
     code, path, summary = study(None, "--controls", str(controls))
-    rows = json.loads((path.parent / "controls.json").read_text())
+    rows = json.loads((path.parent / "controls.json").read_text(encoding="utf-8"))
     assert code == 0 and summary["stop_reason"] == "controls_finished" and not study.proposals
     assert [r["matches"] for r in rows] == [True, True]
     assert rows[1]["confirmation"]["same"] > 0 and not (study.root / "memory").exists()
@@ -221,7 +224,7 @@ def test_extra_evidence_uses_new_seeds(study):
 
     code, path, summary = study(reply, "--rounds", "2")
     assert code == 0 and seen == [1, 2]
-    suites = [json.loads(p.read_text()) for p in sorted(path.parent.glob("supplement_*_suite.json"))]
+    suites = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(path.parent.glob("supplement_*_suite.json"))]
     assert [[c["seed"] for c in s["cases"]] for s in suites] == [[200, 201, 202], [203, 204, 205]]
     assert all({c["partition"]["sha256"] for c in s["cases"]} == {suites[0]["cases"][0]["partition"]["sha256"]}
                for s in suites)

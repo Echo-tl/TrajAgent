@@ -401,6 +401,7 @@ def diagnose_rollouts(memory, evaluation, model, endpoint, extra_body, output, i
             "is separate. Missing pairs or incomplete groups are weak evidence. Avoid causal claims. "
             "Judge adaptation using inner feedback only. Outer gains describe generalization. "
             "Compare successful and failed trajectories and cite opposing cases where available. "
+            "Identify successful decisions to preserve in suggested_strategy. Separate ties from wins. "
             "A failed combined patch cannot identify which field caused the effect. "
             "Return one JSON object: problem, observation, hypothesis, suggested_strategy (short strings), "
             "confidence (low/moderate/high), supporting_cases (nonempty array of exact Case labels), "

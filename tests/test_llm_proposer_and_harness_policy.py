@@ -317,24 +317,23 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
             self.assertTrue(shown["reasons"])
             self.assertEqual(ledger[0]["policy_rule"], "llm_proposal")
 
-    def test_incomplete_candidate_pool_never_starts_paired_training(self):
+    def test_partial_candidate_pool_screens_valid_proposal(self):
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()):
             root = Path(folder)
             diagnostic = root / "diagnosis.json"
             diagnostic.write_text(json.dumps(sample_diagnosis()), encoding="utf-8")
             reply = json.dumps({"rationale": "Avoid repeats", "expected_effect": "Reduce cost",
                                 "changes": {"experience_top_k": 3}})
-            with patch("traj_rsi.proposer.call_proposer_llm", return_value=reply), patch(
-                    "traj_rsi.evolution.evaluate_round") as evaluate:
+            with patch("traj_rsi.proposer.call_proposer_llm", return_value=reply):
                 evolution_main(["--diagnosis-report", str(diagnostic), "--proposer", "llm",
                                 "--candidates-per-round", "5", "--output-dir", str(root)])
-                evaluate.assert_not_called()
             study_path = next(root.rglob("study.json"))
             study = json.loads(study_path.read_text(encoding="utf-8"))
-            self.assertEqual(study["stop_reason"], "insufficient_distinct_candidates")
             audit = json.loads((study_path.parent / study["candidate_audits"][0]).read_text(encoding="utf-8"))
             self.assertEqual(audit["valid_candidates"], 1)
-            self.assertIsNone(audit["selected_patch_id"])
+            self.assertEqual(audit["selected_patch_id"], audit["candidates"][0]["patch_id"])
+            self.assertIn("pilot_gains", audit["candidates"][0])
+            self.assertTrue(all("patch_id" not in c for c in audit["candidates"][1:]))
 
     def test_evolution_screens_five_distinct_proposals_with_separate_pilot_budget(self):
         changes = [
