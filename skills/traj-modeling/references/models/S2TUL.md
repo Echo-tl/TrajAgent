@@ -1,6 +1,6 @@
 # 模型卡片：S2TUL
 
-**本轮实验**　轨迹用户关联 · 主指标 `Acc@5` ↑。目录保留 Hit@5，接入时核对其与 Acc@5 的计算口径及标签映射。
+**本轮实验**　轨迹用户关联 · 主指标 `Acc@5` ↑，按完整轨迹计算真实用户进入前五的比例。
 
 **建议分区单位**　保留用户类别的轨迹组。在每个用户类别内划分完整轨迹，评估用户须在训练集中有样本。固定用户标签映射，避免同一轨迹的片段跨组。
 
@@ -10,7 +10,7 @@
 - **Baseline 角色**：POI 轨迹用户关联的**首选**模型（WSDM 2023，OpenAlex 引用 37）。备选为 [MainTUL](MainTUL.md)。官方仓库：[LIWEIDENG0830/S2TUL](https://github.com/LIWEIDENG0830/S2TUL)。
 - **论文模式与接入候选**：TrajAgent 表 2 在 Foursquare、Brightkite 报告 `baseline` / `da` / `po` / `joint`。
 - **评测指标**：TrajAgent 表 2 为 `Hit@5`，表 1 与旧 UniEnv 结果键为 `Acc@5`，均越高越好。
-- **当前接入状态**：参考选型，尚未注册到当前 Harness（原仓库脚本：`UniEnv/base_model/S2TUL.sh`、`UniEnv/param_optimize/base_model/S2TUL.sh`）
+- **当前接入状态**　S2TUL-R 已接入 Harness，支持 Foursquare NYC 和 Brightkite 的 `baseline` / `po`。不需要预训练权重。
 
 ---
 
@@ -47,19 +47,26 @@ S2TUL（Semi-Supervised Trajectory-User Linking）是面向匿名签到轨迹用
 
 > 对齐 `UniEnv/etc/model_config/S2TUL.json` 与 `param_optimize/utils/params.py`。
 
-| 参数名 | 类型 | 默认值 | 合法枚举 | 作用、可能收益与风险 |
-|---|---|---|---|---|
-| `temporal` | `int` | `5` | `[3, 4, 5, 6]` | 时间邻近构图阈值（出行时间间隔阈值）。放宽阈值可连接更多相关轨迹点，但可能引入无关邻居。收紧阈值可减少噪声，但可能使图过于稀疏。 |
-| `spatio` | `int` | `500` | `[300, 400, 500, 600]` | 空间邻近构图阈值（出行距离阈值）。放宽阈值可连接更多相关轨迹点，但可能引入无关邻居。收紧阈值可减少噪声，但可能使图过于稀疏。 |
-| `hidden_size` | `int` | `32` | `[8, 16, 32, 64, 128]` | 轨迹图与序列编码隐层维度。加宽可容纳更多特征，但增加计算量和过拟合风险。缩窄可节省资源，但可能限制复杂模式的表达。 |
-| `lr` | `float` | `0.001` | `[0.0001, 0.001, 0.01]` | 学习率。步长较大时可能更快降低损失，也可能越过较优解而震荡。较小步长有利于细调，但有限轮数内可能收敛不足。 |
-| `batch_size` | `int` | `64` | `[16, 32, 64, 128]` | 训练批大小。较大批次可降低梯度噪声，但占用更多显存且每轮更新较少。较小批次可增加更新次数，但波动可能更大。 |
-| `dropout` | `float` | `0.1` | `[0.001, 0.01, 0.1, 0.15]` | Dropout 比例。提高丢弃率可能缓解过拟合，也可能削弱有效信号。降低丢弃率保留更多特征，但可能增加对训练样本的依赖。 |
+| 参数名 | 类型 | 默认值 | 作用、可能收益与风险 |
+|---|---|---|---|
+| `hidden_size` | `int` | `32` | 轨迹图与序列编码隐层维度。加宽可容纳更多特征，但增加计算量和过拟合风险。缩窄可节省资源，但可能限制复杂模式的表达。 |
+| `lr` | `float` | `0.001` | 学习率。步长较大时可能更快降低损失，也可能越过较优解而震荡。较小步长有利于细调，但有限轮数内可能收敛不足。 |
+| `batch_size` | `int` | `64` | 分类器分块大小，固定为 64。分块降低显存峰值，每轮累积完整训练图的梯度后更新一次。 |
+| `weight_decay` | `float` | `0.0001` | Adam 权重衰减。增大可抑制过拟合，但可能削弱低频用户的信号。 |
+| `dropout` | `float` | `0.1` | Dropout 比例。提高丢弃率可能缓解过拟合，也可能削弱有效信号。降低丢弃率保留更多特征，但可能增加对训练样本的依赖。 |
 
 ---
 
 ## 五、约束条件
 
 1. 仅适用于签到轨迹（`checkin`）的轨迹用户关联（TUL）任务。
-2. 调整 `spatio` / `temporal` 会改变轨迹关系图稠密度：阈值过大可能导致图过稠密引入噪声边，过小则图过稀疏失去半监督传播效果。
+2. S2TUL-R 仅使用 POI 访问次数构图，时空变体的 `spatio` 和 `temporal` 不参与调参。
 3. 评测指标 `Hit@5` / `Acc@5` 越高越好（`higher_is_better = true`）。
+
+## 六、本地执行协议
+
+基于 [官方 S2TUL-R](https://github.com/LIWEIDENG0830/S2TUL/tree/c933da7acb82fa97e1e8116ad0884ef01ca9e16f) 用 PyTorch 实现两层 GCN。训练仅使用训练图，评分时从训练节点向查询轨迹单向传播，查询之间不连边。全新 POI 没有训练邻居，仍计入评分。采用全图梯度更新，按内层 Acc@1 保存最佳轮次，按 Acc@5 比较配置。该归纳式评估与原论文全图传导和小批次更新协议不同。
+
+输入为 `dataset/input_format/_splits_v2/input_format/{dataset}/S2TUL` 下的 train、val、test CSV。Foursquare 复用 GETNext 筛选数据，Brightkite 按训练集前 500 活跃用户、用户及 POI 频率至少 10、轨迹至少 2 点筛选。按 user_id 和 session_id 组合分组，poi_id 作为访问特征。运行 `python -m harness.s2tul_data --data-root DATA --dataset foursquare` 或替换为 brightkite 来生成冻结清单。只读取测试文件的校验摘要，训练与选参不使用测试内容。
+
+`python cli.py run --data-root DATA --model S2TUL --dataset foursquare --mode po --save-weights`。抽样仅供流程测试，会将评估限制在抽样训练用户中。

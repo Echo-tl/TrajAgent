@@ -148,6 +148,48 @@
       }
     }
   },
+  "S2TUL": {
+    "foursquare": {
+      "status": "pending",
+      "calibration_epochs": 200,
+      "screen_epochs": 10,
+      "formal_epochs": 200,
+      "patience": null,
+      "stage_turns": 4,
+      "screen_turns": 2,
+      "split": {
+        "source": "_splits_v2/input_format/foursquare/S2TUL",
+        "manifest": "foursquare_S2TUL_500.json",
+        "sha256": "0438c2e6af04cd540896072a3164f76207914e71dbb48eec474774203503d867",
+        "files": {
+          "train": "train.csv",
+          "val": "val.csv",
+          "test": "test.csv"
+        },
+        "unit": "sequence"
+      }
+    },
+    "brightkite": {
+      "status": "pending",
+      "calibration_epochs": 200,
+      "screen_epochs": 10,
+      "formal_epochs": 200,
+      "patience": null,
+      "stage_turns": 4,
+      "screen_turns": 2,
+      "split": {
+        "source": "_splits_v2/input_format/brightkite/S2TUL",
+        "manifest": "brightkite_S2TUL_500.json",
+        "sha256": "2604c9f57a6fe3214b41f632c856f2ff40c5974d14643179795b1d447e3236f7",
+        "files": {
+          "train": "train.csv",
+          "val": "val.csv",
+          "test": "test.csv"
+        },
+        "unit": "sequence"
+      }
+    }
+  },
   "GETNext": {
     "foursquare": {
       "status": "pending",

@@ -32,9 +32,9 @@ class SequenceBackend:
         saved = manifest(self.config.formatted_input)
         if saved:
             inner_ids = saved["inner"]
-        elif nested or (getattr(self.config, "calibration", False) and self.task.model in ("TrajBERT", "TrajGPT", "GETNext", "TrajCL")):
+        elif nested or (getattr(self.config, "calibration", False) and self.task.model in ("TrajBERT", "TrajGPT", "GETNext", "S2TUL", "TrajCL")):
             from eval_harness.sequence import partitions
-            inner_ids = partitions(self.config.formatted_input)["inner"]
+            inner_ids = partitions(self.config.formatted_input, self.task.model)["inner"]
         else:
             inner_ids = list(self.config.fixed_partition.user_ids) if cohort else None
         if saved or outer or cohort or nested or getattr(self.config, "calibration", False):
@@ -156,6 +156,16 @@ class TrajGPTBackend(SequenceBackend):
                 width * config["d_embed"] % config["num_heads"] for width in (2, 3, 4)):
             raise ValueError("TrajGPT attention heads must divide 2, 3 and 4 times d_embed.")
         return config
+
+
+class S2TULBackend(SequenceBackend):
+    supported_datasets = ("foursquare", "brightkite")
+    split = "Complete user sessions, fixed training labels and disjoint validation session IDs"
+
+    def files(self, root):
+        if self.task.dataset == "foursquare" and self.task.city != "NewYork":
+            raise ValueError("The registered Foursquare S2TUL input covers NYC only.")
+        return {name: root / (name + ".csv") for name in ("train", "val", "test")}
 
 
 class GETNextBackend(SequenceBackend):

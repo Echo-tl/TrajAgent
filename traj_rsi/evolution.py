@@ -422,7 +422,7 @@ def pilot_suite(diagnosis, index):
         from eval_harness.porto import protocol, tier_for
         updates = protocol()[tier_for(diagnosis)]["screen"]
         updates["epochs"] = min(updates["epochs"], diagnosis.budget.epochs)
-    if diagnosis.model in ("TrajBERT", "TrajGPT", "DSTPP", "GETNext", "TrajCL"):
+    if diagnosis.model in ("TrajBERT", "TrajGPT", "DSTPP", "GETNext", "S2TUL", "TrajCL"):
         # Use the calibrated model budget, retaining early stopping and explicit smaller caps.
         budget = diagnosis.budget
         from harness.budgets import budget_for
@@ -435,7 +435,7 @@ def pilot_suite(diagnosis, index):
         updates["stage_turns"] = diagnosis.screen_turns
     elif "stage_turns" in updates:
         updates["stage_turns"] = min(updates["stage_turns"], diagnosis.budget.stage_turns)
-    if (diagnosis.model in ("TrajBERT", "TrajGPT", "MulT-TTE", "DSTPP", "GETNext", "TrajCL")
+    if (diagnosis.model in ("TrajBERT", "TrajGPT", "MulT-TTE", "DSTPP", "GETNext", "S2TUL", "TrajCL")
             and len({c.partition.sha256 for c in cases}) == 1):
         return diagnosis.model_copy(update={
             "cases": [cases[0].model_copy(update={"seed": seed, "case_id": f"screen-0-{seed}"})

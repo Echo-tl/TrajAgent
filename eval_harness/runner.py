@@ -91,7 +91,7 @@ def evaluate_suite(args, policy=None):
         raise ValueError("Use python -m traj_rsi.final with a completed frozen workflow.")
     llm_model = args.llm_model or suite.llm_model
     source = Path("mock")
-    adapter = {"travel_time": porto, "generation": sequence, "recovery": sequence, "trajgpt": sequence, "getnext": sequence, "trajcl": sequence}.get(
+    adapter = {"travel_time": porto, "generation": sequence, "recovery": sequence, "trajgpt": sequence, "getnext": sequence, "s2tul": sequence, "trajcl": sequence}.get(
         load_profile(suite.task, suite.dataset, suite.model, mode=suite.mode)[0]["backend"])
     source_digest = adapter.fingerprint if adapter else digest_file
     code = harness_source()

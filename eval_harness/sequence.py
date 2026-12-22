@@ -31,14 +31,14 @@ def fingerprint(root):
     return splits.fingerprint(root, digest_json({path.name: digest_file(path) for path in files}))
 
 
-NESTED_MODELS = ("TrajBERT", "TrajGPT", "GETNext", "TrajCL")
+NESTED_MODELS = ("TrajBERT", "TrajGPT", "GETNext", "S2TUL", "TrajCL")
 
 
 def nested_validation(suite):
     return suite.model in (*NESTED_MODELS, "DSTPP") and suite.suite_id.endswith(("-v2", "-v2-screen"))
 
 
-def validation_indices(root):
+def validation_indices(root, model=None):
     if root.name == "TrajCL" or (root / "val_queries.jsonl").is_file():
         from harness.trajcl_data import read_validation_query_ids
         indices = np.asarray(read_validation_query_ids(root / "val_queries.jsonl"), dtype=np.int64)
@@ -49,6 +49,9 @@ def validation_indices(root):
         with (root / "data_val.pkl").open("rb") as stream:
             count = len(EventReader(stream).load())
         indices = np.arange(count)
+    elif model == "S2TUL" or root.name == "S2TUL":
+        from harness.s2tul_data import sessions
+        indices = np.arange(len(sessions(root / "val.csv")))
     elif (root / "val.csv").is_file():
         from harness.getnext_data import read_validation_users
         indices = np.asarray(read_validation_users(root / "val.csv"), dtype=np.int64)
@@ -78,11 +81,11 @@ def outer_groups(groups, purpose):
     return result
 
 
-def partitions(root):
+def partitions(root, model=None):
     saved = splits.manifest(root)
     if saved:
         return saved
-    indices = validation_indices(root)
+    indices = validation_indices(root, model)
     if root.name in ("TrajGPT", "TrajCL") or (root / "val.csv").is_file() or (root / "val_queries.jsonl").is_file():
         indices = np.random.default_rng(42).permutation(indices)
     cut = len(indices) * 6 // 10
@@ -99,11 +102,11 @@ def verify(root, suite):
     if suite.purpose == "final_test":
         allowed = [[-1]]
     elif suite.suite_id.startswith("split-") and nested_validation(suite):
-        allowed = outer_groups(partitions(root)["evolve"], suite.purpose)
+        allowed = outer_groups(partitions(root, suite.model)["evolve"], suite.purpose)
     elif suite.suite_id.startswith("split-") and suite.purpose in ("diagnosis", "policy_selection"):
         allowed = cohorts(root)[:2] if suite.purpose == "diagnosis" else cohorts(root)[2:]
     elif suite.purpose == "diagnosis":
-        allowed = partitions(root)["evolve"] if nested_validation(suite) else cohorts(root)
+        allowed = partitions(root, suite.model)["evolve"] if nested_validation(suite) else cohorts(root)
     else:
         raise ValueError("Unexpected sequence evaluation purpose.")
     for case in suite.cases:
@@ -137,7 +140,7 @@ def suites(args, task):
                      cases=cases, budget=budget, llm_model=args.llm_model,
                      llm_tool_mode=args.llm_tool_mode, llm_extra_body=args.llm_extra_body)
 
-    groups = partitions(root)["evolve"] if nested else cohorts(root)
+    groups = partitions(root, task.model)["evolve"] if nested else cohorts(root)
     evolve = build("diagnosis", groups, [10] if args.pilot else ([10, 11, 12] if nested else [10, 11]))
     final = build("final_test", [[-1]], [100, 101, 102])
     return evolve, evolve, final
@@ -171,7 +174,7 @@ def score(harness, suite, case, source, *, skip_baseline=False):
 
 
 def held_out_file(model, dataset):
-    return {"TrajGPT": "test.csv", "GETNext": "test.csv", "DSTPP": "data_test.pkl"}.get(model, f"TrajBERT_{dataset}_test.npz")
+    return {"TrajGPT": "test.csv", "GETNext": "test.csv", "S2TUL": "test.csv", "DSTPP": "data_test.pkl"}.get(model, f"TrajBERT_{dataset}_test.npz")
 
 
 def held_out_files(root, model, dataset):

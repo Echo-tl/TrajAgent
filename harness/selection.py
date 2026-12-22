@@ -244,6 +244,8 @@ def validate_selection(catalog, payload, overrides=None):
     if isinstance(result, RunnableSelection):
         if not is_runnable:
             raise ValueError("No executable Harness route for this task, model, dataset and mode.")
+        if selected.model == "S2TUL" and selected.dataset == "foursquare" and selected.city != "NewYork":
+            raise ValueError("S2TUL Foursquare requires NewYork.")
         if selected.city not in catalog["datasets"][selected.dataset]["cities"]:
             raise ValueError(f"Unknown city for {selected.dataset}: {selected.city}.")
         profile, model_profile = load_profile(selected.task, selected.dataset, selected.model, catalog)

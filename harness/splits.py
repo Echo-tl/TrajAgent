@@ -34,7 +34,7 @@ def resolve_source(root, model, dataset):
         if not spec:
             raise ValueError(f"No registered split for {model}/{dataset}")
         return (inputs / spec.source).resolve()
-    if model == "GETNext":
+    if model in ("GETNext", "S2TUL"):
         return inputs / (f"{dataset}/NYC" if dataset == "foursquare" else f"{dataset}/global")
     folder = "MulTTTE" if model == "MulT-TTE" else model
     return inputs / ("Earthquake" if model == "DSTPP" else f"{dataset}/{folder}")
@@ -95,7 +95,7 @@ def manifest(source, *, final=False):
             raise ValueError("Query IDs differ from the validation query file")
     else:
         from eval_harness.sequence import validation_indices
-        allowed = validation_indices(source)
+        allowed = validation_indices(source, model)
         if set(ids) != set(allowed):
             raise ValueError("Validation indices differ from the frozen holdout")
         if spec.unit == "archive_row":

@@ -194,6 +194,9 @@ def score_saved(data, cfg, device, seed, checkpoint, final):
     if data["model"] == "TrajGPT":
         from .trajgpt_train import train
         return train(data, cfg, device, False, checkpoint=checkpoint, final=final)
+    if data["model"] == "S2TUL":
+        from .s2tul_train import train
+        return train(data, cfg, device, False, checkpoint=checkpoint, final=final)
     if data["model"] == "GETNext":
         from .getnext_train import train
         return train(data, cfg, device, False, checkpoint=checkpoint, final=final)
@@ -221,6 +224,9 @@ def main(manifest, device, seed, weights):
         return travel_time(data, cfg, device, weights)
     if data["model"] == "TrajGPT":
         from .trajgpt_train import train
+        return train(data, cfg, device, weights)
+    if data["model"] == "S2TUL":
+        from .s2tul_train import train
         return train(data, cfg, device, weights)
     if data["model"] == "GETNext":
         from .getnext_train import train

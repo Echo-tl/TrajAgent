@@ -6,7 +6,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 
 # TrajRSI 轨迹建模选型与优化 Skill
 
-当前 Skill 开放 6 个可执行模型，共 10 个模型与数据集组合。先检查[目录](specs/catalog.json)的 `skill_enabled`（缺省为 true），再核对 `harness`。禁用条目不推荐、不执行，也不返回为参考候选。用户明确指定时返回 `needs_input` 并说明暂时停用，禁止自动替换。
+当前 Skill 开放 7 个可执行模型，共 12 个模型与数据集组合。先检查[目录](specs/catalog.json)的 `skill_enabled`（缺省为 true），再核对 `harness`。禁用条目不推荐、不执行，也不返回为参考候选。用户明确指定时返回 `needs_input` 并说明暂时停用，禁止自动替换。
 
 文档链接均位于 Skill 包内。命令、配置和源码路径从包含 `cli.py` 和 `harness/` 的 TrajRSI 项目根目录解析。单独安装 Skill 时可查阅卡片和生成选型，执行与校验需要项目环境。
 
@@ -28,7 +28,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 | **1. 轨迹预测** `Trajectory_Prediction`     | 下一地点预测 `Next_Location_Prediction`    | `checkin`    | `foursquare`（已可执行）、`brightkite`（参考）           | 首选 [GETNext](references/models/GETNext.md)   | `baseline` / `po`（`da` / `joint` 论文参考） | `Acc@5`（↑）       | `[已可执行]`  |
 |                                         | 出行时间估计 `Travel_Time_Estimation`      | `gps` + 路网   | `porto`、`chengdu`                                | 首选 [MulT-TTE](references/models/MulT-TTE.md) | `baseline` / `po`                   | `MAE`（↓）         | `[已可执行]`  |
 | **2. 轨迹恢复** `Trajectory_Recovery`       | 稀疏轨迹恢复 `Trajectory_Recovery`         | `gps`        | `porto`、`chengdu`（论文原用 T-Drive、Geolife、CDR，见模型卡） | 首选 [TrajBERT](references/models/TrajBERT.md) | `baseline` / `po`（论文表 7 另含 `joint`） | `MAE`（↓）         | `[已可执行]`  |
-| **3. 轨迹分类** `Trajectory_Classification` | 轨迹用户关联 `Trajectory_User_Linkage`     | `checkin`    | `foursquare`、`brightkite`                        | 首选 [S2TUL](references/models/S2TUL.md)       | `baseline` / `da` / `po` / `joint`  | `Acc@5`（↑）       | `[参考待接入]` |
+| **3. 轨迹分类** `Trajectory_Classification` | 轨迹用户关联 `Trajectory_User_Linkage`     | `checkin`    | `foursquare`（NYC）、`brightkite`                        | 首选 [S2TUL](references/models/S2TUL.md)       | `baseline` / `po`  | `Acc@5`（↑）       | `[已可执行]` |
 |                                         | 轨迹用户关联 `Trajectory_User_Linkage`     | `checkin`    | `foursquare`、`brightkite`                        | 备选 [MainTUL](references/models/MainTUL.md)   | `baseline` / `po`（内置长期增强）           | `Acc@5`（↑）       | `[参考待接入]` |
 | **4. 轨迹生成** `Trajectory_Generation`     | 活动轨迹生成 `Trajectory_Generation`       | `checkin`    | `foursquare`                                     | [VOLUNTEER](references/models/VOLUNTEER.md)  | `baseline` / `po`                   | `JSD`（↓）         | `[参考待接入]` |
 |                                         | 可控轨迹生成 `Trajectory_Generation`       | `gps`        | `geolife`、`porto`                                | [TrajGPT](references/models/TrajGPT.md)      | `baseline` / `po`                   | `Acc@5`（↑，区域预测）  | `[已可执行]`  |
@@ -62,7 +62,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 | GETNext | NYC、TKY（Foursquare）、Gowalla-CA | 200 | 20 / 1e-3 | 未给时长，RTX 3090 | 否，`da` 可选 |
 | MulT-TTE | 成都（DataCastle 竞赛）、波尔图（Kaggle） | 50，patience 10 | 48 / 1e-3 | 未核实 | 否，内置路段掩码 |
 | TrajBERT | T-Drive、Geolife、CDR 基站记录 | 50 | 256 / 1e-3（README 示例 1e-4） | 未核实 | 否，内置掩码 |
-| S2TUL | Foursquare（仓库仅带 NYC）、Brightkite、Gowalla | 200 | 64 / 1e-3 | 未核实 | 否，`da` 可选 |
+| S2TUL | Foursquare NYC、Brightkite | 200 | 64 / 1e-3 | 随机初始化 | 否，仅 baseline / po |
 | MainTUL | Foursquare、Weeplaces | 30，patience 3 | 512 / 1e-3 | 未核实 | 否，内置长期历史增强 |
 | VOLUNTEER | NYC、TKY（Foursquare）；代码另支持 GeoLife、MME、ISP（运营商数据未公开） | 30 | 1 / 1e-5 | 未核实 | 否，不建议 |
 | TrajGPT | GeoLife、MobilitySim（私有仿真数据，旧金山 2,000 个体、30 天） | 最多 2000，patience 50 | 64 / Adafactor 默认 | A100 上约 45 分钟 | 否 |
@@ -78,6 +78,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 | 可执行组合 | Evolve 分区单位 | Held-out | 平均净增益下限 δ | 单案原始退步上限 3δ |
 |---|---|---|---|---|
 | GETNext · Foursquare（NYC）· po | 对齐 TrajAgent 规则（前 500 活跃用户 + `loc_freq>=10`），验证集 467 用户按 60%/40% 分为内层 280 用户与 1 组外层 187 用户（3 种子 6 次 3 对） | 封存 test.csv | Acc@5 增加 0.01 | 0.03 |
+| S2TUL-R · Foursquare NYC / Brightkite · po | 完整验证轨迹按 60%/40% 固定分组，训练用户标签映射固定 | 封存 test.csv | Acc@5 增加 0.01 | 0.03 |
 | TrajCL · Porto/Chengdu · po | 按查询轨迹 ID 将验证集 2,000 查询按 60%/40% 分为内层 1,200 条与 1 组外层 800 条（固定 2,000 候选库，3 种子 6 次 3 对） | 封存 test_{queries,gallery,pairs} | Hit@5 增加 0.01 | 0.03 |
 | MulT-TTE · Porto · po | 验证轨迹的 40% 分成 4 组，其余 60% 留给内层 | 原始 test.npy | MAE 减少 1 秒 | 3 秒 |
 | TrajBERT · Porto/Chengdu · po | 训练归档中固定留出的 10% 轨迹分成 4 组 | 原始测试归档 | 初始平均基线 MAE 的 1% | 初始平均基线 MAE 的 3% |
@@ -151,7 +152,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 2. `reference_only`：用户明确要求比较或规划的待接入组合；命中论文实证记录用 `evidence: "paper"`，其余目录候选用 `evidence: "candidate"`，并在 `reason` 写明缺少的接入条件：
 
 ```json
-{"status":"reference_only","candidate":{"task":"Trajectory_User_Linkage","dataset":"foursquare","model":"S2TUL","mode":"baseline","evidence":"paper"},"reason":"跨任务扩展需要为 S2TUL 注册 Harness 后端和指标。"}
+{"status":"reference_only","candidate":{"task":"Trajectory_User_Linkage","dataset":"foursquare","model":"S2TUL","mode":"joint","evidence":"paper"},"reason":"当前 S2TUL-R 未接入外部数据增强。"}
 ```
 
 3. `needs_input`：缺少会改变任务、数据或协议选择的关键信息时使用：
@@ -198,6 +199,7 @@ MulT-TTE 支持 Porto 和成都单次运行，仅 Porto 已接入外层演化。
 | MulT-TTE | chengdu | 60 | — | 50 | — | 10 | —/2 | 已隔离原始 ID，待校准 |
 | DSTPP | earthquake | 100 | 1 | 5 | 5 | 无 | 2/2 | 待校准 |
 | GETNext | foursquare | 50 | 10 | 20 | 20 | 6 | 2/4 | 待校准 |
+| S2TUL | foursquare、brightkite | 200 | 10 | 200 | 200 | 无 | 2/4 | 待校准 |
 | TrajCL | porto、chengdu | 30 | 8 | 20 | 20 | 5 | 2/4 | 待校准 |
 
 1. 单次运行显式指定模型，默认使用正式预算。`--epochs` 和 `--stage-turns` 可覆盖本次设置。历史固定套件与 `--pilot` 独立，不能用来证明收敛。

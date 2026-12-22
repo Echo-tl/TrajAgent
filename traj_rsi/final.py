@@ -94,7 +94,7 @@ def evaluate(args):
         raise ValueError("Final evaluation requires MulT-TTE or a nested sequence workflow.")
     isolated = "diagnosis" in protocol
     evolve = read_json(folder / ("selection_suite.json" if isolated else "evolve_suite.json"))
-    outer, = adapter.partitions(root)["evolve"]
+    outer, = (porto.partitions(root) if travel else sequence.partitions(root, suite.model))["evolve"]
     if isolated:
         diagnosis = read_json(folder / "diagnosis_suite.json")
         formal = (formal and diagnosis == protocol["diagnosis"] and evolve["purpose"] == "policy_selection"

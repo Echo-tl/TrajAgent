@@ -153,7 +153,7 @@ def main(argv=None):
         total = args.total_time if args.total_time is not None else budget.get("total_seconds", 7200)
         if calibration:
             timeout, total = args.timeout, args.total_time
-        sequence = profile["backend"] in ("recovery", "generation", "trajgpt", "travel_time", "getnext", "trajcl")
+        sequence = profile["backend"] in ("recovery", "generation", "trajgpt", "travel_time", "getnext", "s2tul", "trajcl")
         if sequence and task.city not in catalog["datasets"][task.dataset]["cities"]:
             raise ValueError("City does not match the selected dataset.")
         if not sequence and args.sample_sequences is not None:
