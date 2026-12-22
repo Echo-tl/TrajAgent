@@ -25,8 +25,9 @@ from .fork_audit import INVALID_ACTIONS, ReferencePrefix, active
 
 SAMPLES = 3            # decisions per policy at one state
 PILOT_STATES = 4       # states per candidate in the pilot
+PILOT_MIN_DIFFERENT = 2  # pilot states with different decisions required before anything is trained
 CONFIRM_STATES = 4     # differing states scored in the confirmation
-CONFIRM_RUNS = 3       # fresh R trajectories available to one confirmation
+CONFIRM_RUNS = 3       # fresh R trajectories per confirmation
 MIN_DIFFERENT = 3      # states with different decisions required for acceptance
 EXTRA_SEEDS = (30, 31)  # added to the trajectory seed when scoring
 ROUND_BUDGET = 90      # physical trainings per round
@@ -36,7 +37,7 @@ PATIENCE = 3           # rounds without an accepted policy before stopping
 
 
 def settings():
-    return dict(samples=SAMPLES, pilot_states=PILOT_STATES, confirm_states=CONFIRM_STATES, confirm_runs=CONFIRM_RUNS,
+    return dict(samples=SAMPLES, pilot_states=PILOT_STATES, pilot_min_different=PILOT_MIN_DIFFERENT, confirm_states=CONFIRM_STATES, confirm_runs=CONFIRM_RUNS,
                 min_different_states=MIN_DIFFERENT, extra_seeds=list(EXTRA_SEEDS),
                 round_budget=ROUND_BUDGET, pilot_budget=PILOT_BUDGET, evidence_seed=EVIDENCE_SEED, value="direct_outer", patience=PATIENCE)
 
@@ -148,6 +149,14 @@ class Comparer:
             self.used += row["physical_train_calls"]
         return row
 
+    def map(self, function, items):
+        """Apply function to every item in order, several at a time when the options allow it."""
+        workers = getattr(self.options, "parallel", None) or 1
+        if workers < 2 or len(items) < 2:
+            return [function(item) for item in items]
+        with ThreadPoolExecutor(workers) as pool:
+            return list(pool.map(function, items))
+
     # Reference trajectories ----------------------------------------------
     def use(self, report, distilled):
         """Use an evaluation of the active policy as the state source for later pilots."""
@@ -243,6 +252,16 @@ class Comparer:
             self.answers[slot] = [first, *self.ask(state, parent, SAMPLES - 1)]
         return self.answers[slot]
 
+    def compare(self, states, parent, candidate):
+        """Ask both policies at every state. Returns (state, R answers, C answers) rows and the errors."""
+        def ask(state):
+            try:
+                return state, self.reference_answers(state, parent), self.ask(state, candidate, SAMPLES)
+            except (ValueError, KeyError, OSError) as error:
+                return f"{state['case'].case_id} turn {state['turn']}: {error}"[:300]
+        rows = self.map(ask, states)
+        return [r for r in rows if not isinstance(r, str)], [r for r in rows if isinstance(r, str)]
+
     # Scores ---------------------------------------------------------------
     def score(self, key, seed):
         if (key, seed) not in self.scores:
@@ -321,12 +340,7 @@ class Comparer:
         record = dict(states=[], triggered=len(states), errors=[], stopped_early=False)
         if not states:
             return dict(record, status="not_triggered", reason="The edit never becomes active at the recorded states.")
-        asked = []
-        for state in states:
-            try:
-                asked.append((state, self.reference_answers(state, parent), self.ask(state, patch.changes, SAMPLES)))
-            except (ValueError, KeyError, OSError) as error:
-                record["errors"].append(f"{state['case'].case_id} turn {state['turn']}: {error}"[:300])
+        asked, record["errors"] = self.compare(states, parent, patch.changes)
         # The most common answer stands for each policy here. The confirmation uses all answers.
         pairs = [(s, [most_common(r)], [most_common(c)], r, c) for s, r, c in asked]
         same = [self.describe(s, r, c, 0.0, same=True) for s, a, b, r, c in pairs if a[0]["key"] == b[0]["key"]]
@@ -336,6 +350,14 @@ class Comparer:
         if not pairs:
             return dict(record, states=same, mean_gain=0.0, status="same_decisions",
                         reason="The edit was active but did not change any decision.")
+        if len(pairs) < PILOT_MIN_DIFFERENT:
+            # One differing state cannot separate a better policy from one lucky answer, and a policy that rarely
+            # changes a decision would not reach the states the confirmation needs.
+            return dict(record, states=same + [self.describe(s, r, c, 0.0, same=False, scored=False)
+                                               for s, _, _, r, c in pairs],
+                        mean_gain=None, status="few_differences",
+                        reason=f"The edit changed the decision at {len(pairs)} of {len(asked)} states, "
+                               f"{PILOT_MIN_DIFFERENT} required. Nothing was scored.")
 
         def rows(extra):
             self.prefetch([(answer["key"], seed) for state, a, b, _, _ in pairs
@@ -376,34 +398,22 @@ class Comparer:
     # Confirmation -----------------------------------------------------------
     def confirm(self, parent, patch, distilled, index, force=False):
         """Judge one candidate on fresh trajectories that neither the proposer nor the pilot has seen."""
-        budget = self.suite.budget.stage_turns + 1
-        different, same, errors, runs = [], 0, [], []
-        spent = False
-        for attempt in range(CONFIRM_RUNS):
-            seed = 40 + (index - 1) * CONFIRM_RUNS + attempt
-            case = self.suite.cases[0].model_copy(update=dict(seed=seed, case_id=f"confirm-{seed}"))
-            try:
-                row = self.run(case, "references", parent, reserve=budget, distilled_experiences=distilled)
-            except BudgetSpent:
-                spent = True
-                break
-            runs.append(row["run_dir"])
-            if row["status"] != "done":
-                errors.append(f"seed {seed}: {row['error']}"[:300])
-                continue
-            for state in self.states(self.trajectory([row], distilled), parent, patch.changes, force):
-                try:
-                    left = self.reference_answers(state, parent)
-                    right = self.ask(state, patch.changes, SAMPLES)
-                except (ValueError, KeyError, OSError) as error:
-                    errors.append(f"seed {seed} turn {state['turn']}: {error}"[:300])
-                    continue
-                if Counter(a["key"] for a in left) == Counter(a["key"] for a in right):
-                    same += 1
-                else:
-                    different.append((state, left, right))
-            if len(different) >= MIN_DIFFERENT:
-                break
+        cost = self.suite.budget.stage_turns + 1
+        count = min(CONFIRM_RUNS, max(0, (self.limit - self.round_used) // cost))
+        cases = [self.suite.cases[0].model_copy(update=dict(seed=seed, case_id=f"confirm-{seed}"))
+                 for seed in range(40 + (index - 1) * CONFIRM_RUNS, 40 + (index - 1) * CONFIRM_RUNS + count)]
+        # All trajectories run, so the states come from several of them instead of mostly the first one.
+        rows = self.map(lambda case: self.run(case, "references", parent, reserve=0,
+                                              distilled_experiences=distilled), cases)
+        runs = [row["run_dir"] for row in rows]
+        errors = [f"seed {row['seed']}: {row['error']}"[:300] for row in rows if row["status"] != "done"]
+        done = self.trajectory([row for row in rows if row["status"] == "done"], distilled)
+        states = [s for item in done for s in self.states([item], parent, patch.changes, force)]
+        asked, failed = self.compare(states, parent, patch.changes)
+        errors += failed
+        different = [row for row in asked if Counter(a["key"] for a in row[1]) != Counter(a["key"] for a in row[2])]
+        same = len(asked) - len(different)
+        spent = count < CONFIRM_RUNS and len(different) < MIN_DIFFERENT
         chosen = spread(different, CONFIRM_STATES)
 
         def measure(rows, extra):
@@ -456,5 +466,6 @@ def feedback_states(states, limit=4):
         return [dict(changes=k[0], tool=k[1], count=n, **({"invalid": k[2]} if k[2] else {})) for k, n in tally.items()]
     ranked = sorted(states, key=lambda s: -abs(s["gain"]))[:limit]
     return [dict(turn=s["turn"], signals=s["signals"], incumbent=s["incumbent"], active_policy=counts(s["R"]),
-                 candidate=counts(s["C"]), gain=round(s["gain"], 6)) for s in ranked]
+                 candidate=counts(s["C"]),
+                 gain=None if s.get("scored") is False else round(s["gain"], 6)) for s in ranked]
 

@@ -259,10 +259,30 @@ def read_citation(parsed, findings, snippets):
     return finding, index
 
 
+def gains_over_best(rows):
+    """Gain of every successful trial over the best score its search had reached before it."""
+    best, gains = {}, {}
+    for row in sorted(rows, key=lambda r: (str(r.get("run_id")), r.get("turn") or 0)):
+        score, baseline = row.get("validation"), row.get("baseline_validation")
+        if score is None or baseline is None or row.get("outcome") not in ("improved", "regressed", "tied"):
+            continue
+        sign = 1 if (row.get("scope") or {}).get("higher_is_better", True) else -1
+        previous = best.setdefault(row.get("run_id"), sign * baseline)
+        gains[id(row)] = sign * score - previous
+        best[row.get("run_id")] = max(previous, sign * score)
+    return gains
+
+
 def extract_failure_snippets(rows: Iterable[Dict[str, Any]], max_items: int = 4,
-                             skip=frozenset()) -> List[Dict[str, Any]]:
-    """Extract compact, concrete failed/regressed decision steps (never touching final_test)."""
+                             skip=frozenset(), stalled=False) -> List[Dict[str, Any]]:
+    """Extract compact, concrete failed/regressed decision steps (never touching final_test).
+
+    stalled also lists trials that did not beat the best earlier trial of their search. Without them a
+    model whose default configuration is easy to beat offers no failure to cite.
+    """
     candidates = []
+    rows = list(rows)
+    over_best = gains_over_best(rows) if stalled else {}
     for row in rows:
         if row.get("suite_purpose") == "post_release":
             raise ValueError("Monitoring trajectories are reserved for rollback.")
@@ -280,9 +300,11 @@ def extract_failure_snippets(rows: Iterable[Dict[str, Any]], max_items: int = 4,
                                "da_operator_disallowed", "da_duplicate",
                                "invalid_params", "train_failed", "timeout", "no_tool_call")
         is_regressed = outcome == "regressed" or (delta is not None and delta < 0)
-        if not (is_error or is_regressed):
+        wasted = over_best.get(id(row), 1.0) <= 0
+        if not (is_error or is_regressed or wasted):
             continue
-        severity = (0 if is_error else 1, delta if delta is not None else 0.0)
+        severity = (0 if is_error else 1, delta) if is_error or is_regressed else (2, over_best[id(row)])
+        severity = (severity[0], severity[1] if severity[1] is not None else 0.0)
         candidates.append((severity, {
             "case_id": row.get("case_id"),
             "stage": row.get("stage"),
@@ -295,6 +317,7 @@ def extract_failure_snippets(rows: Iterable[Dict[str, Any]], max_items: int = 4,
             "effective_changes": row.get("effective_changes"),
             "outcome": outcome,
             "validation_delta": round(delta, 5) if isinstance(delta, (int, float)) else delta,
+            **({"gain_over_best_so_far": round(over_best[id(row)], 5)} if id(row) in over_best else {}),
             "error_type": (row.get("tool_result") or {}).get("error_type"),
             "error_summary": ((row.get("tool_result") or {}).get("summary") or "")[:180],
         }))
@@ -348,6 +371,8 @@ def call_proposer_llm(messages: List[Dict[str, str]], model: str, base_url: Opti
 def _collect_tried_fingerprints(parent: OptimizerPolicy, history, sim_ledger, suite_hash: str) -> set:
     tried = {policy_fingerprint(parent)}
     for entry in sim_ledger:
+        if (entry.get("observed_outcome") or {}).get("acceptance_status") == "not_confirmed":
+            continue
         ctx = entry.get("eval_context") or {}
         if ctx.get("selection_suite_sha256") in (None, suite_hash):
             fp = entry.get("candidate_fingerprint")
@@ -458,7 +483,8 @@ def propose_with_llm(
     round_fps = {policy_fingerprint(patch.changes) for patch in round_candidates}
     trace_rows = [row for row in trace_rows or () if row.get("suite_purpose") == "diagnosis"]
     snippets = extract_failure_snippets(
-        trace_rows, max_items=4, skip=INTERFACE_OUTCOMES if targeted else frozenset()) if trace_rows else []
+        trace_rows, max_items=4, skip=INTERFACE_OUTCOMES if targeted else frozenset(),
+        stalled=full_turns) if trace_rows else []
 
     evidence = training_evidence(trace_rows, scope, parent, suite.mode)
     active_stage = "da" if parent.da_enabled else "po"
@@ -569,7 +595,10 @@ Candidates are compared with the active policy at the same search states, not th
 searches. An edit that never changes a decision is rejected. state_comparisons in the ledger lists, for
 earlier candidates, what each policy decided at a state and the resulting gain. Use it to revise a failed
 idea or to leave it. This comparison already produces paired, multi-seed evidence for every proposal, so
-missing paired runs are no reason for COLLECT_EVIDENCE. That decision only reruns the active policy on new seeds."""
+missing paired runs are no reason for COLLECT_EVIDENCE. That decision only reruns the active policy on new seeds.
+A snippet with gain_over_best_so_far at or below zero spent a trial without improving the search, even when it beat
+the baseline. It can be cited as a failure. acceptance_status not_confirmed marks an idea that passed the first check
+but was not fully tested. It may be proposed again."""
     model = proposer_model or suite.llm_model
 
     for attempt in range(max_retries + 1):

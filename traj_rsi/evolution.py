@@ -243,7 +243,7 @@ def state_round(comparer, registry, study_id, index, parent, candidates, suite, 
         record.update(pilot=result, status="screened_out", reason=result["reason"])
         if result["status"] == "passed":
             record["reason"] = "Another candidate had a larger pilot gain."
-            passed.append((result["mean_gain"], patch))
+            passed.append((result["mean_gain"], patch, result))
         elif result["status"] != "failed":
             append_sim_entry(registry, patch, {
                 "study_id": study_id, "round_index": index, "acceptance_status": "rejected",
@@ -256,6 +256,15 @@ def state_round(comparer, registry, study_id, index, parent, candidates, suite, 
     if not passed:
         return None
     patch = max(passed, key=lambda item: item[0])[1]
+    for gain, other, result in passed:
+        if other is not patch:
+            # Not a rejection: the proposer sees the gain and may submit the idea again.
+            append_sim_entry(registry, other, {
+                "study_id": study_id, "round_index": index, "acceptance_status": "not_confirmed",
+                "reasons": ["Passed the pilot. Another candidate had a larger pilot gain and was confirmed instead."],
+                "mean_validation_gain": gain, "cases": [{"validation_gain": s["gain"]} for s in result["states"]],
+                "state_comparisons": same_state.feedback_states(result["states"]),
+            }, suite)
     records[patch.patch_id].update(status="selected", reason=None)
     round_id = uuid4().hex
     root = registry / "rounds" / round_id
@@ -293,7 +302,7 @@ def run_controls(comparer, controls, parent, criteria, suite, distilled, output,
     """Check that the comparison accepts a known better policy and rejects an unchanged one."""
     rows = []
     for index, control in enumerate(controls, 1):
-        comparer.new_round(remaining - comparer.used)
+        comparer.new_round(remaining - comparer.used, pilot=True)
         changes = OptimizerPolicy.model_validate({
             **parent.model_dump(), **normalize_edits(parent, control["changes"]),
             "policy_version": "control-" + control["name"], "parent_policy_version": parent.policy_version,
@@ -304,6 +313,7 @@ def run_controls(comparer, controls, parent, criteria, suite, distilled, output,
                             selection_suite_sha256=digest_json(suite.model_dump(mode="json")))
         force = not control["changes"]
         pilot = comparer.pilot(parent, patch, force)
+        comparer.limit = comparer.round_limit
         result = comparer.confirm(parent, patch, distilled, index, force)
         actual = "accepted" if result["accepted"] else "rejected"
         rows.append(dict(name=control["name"], expected=control["expected"], actual=actual,

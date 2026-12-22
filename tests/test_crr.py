@@ -301,3 +301,43 @@ def test_prefetch_stays_within_the_budget():
     comparer.score = score
     comparer.prefetch([("a", 1), ("b", 1), ("a", 1), ("a", 2), ("b", 2)])
     assert sorted(trained, key=str) == sorted([((), 1), ("a", 1), ("b", 1), ((), 2), ("a", 2)], key=str)
+
+
+def test_trials_below_the_best_so_far_can_be_cited():
+    from traj_rsi.proposer import extract_failure_snippets
+    # Every trial beats the default configuration, so the old rule found nothing to cite.
+    rows = [dict(suite_purpose="diagnosis", run_id="a", turn=n, baseline_validation=10.0, validation=v, gain=10 - v,
+                 outcome="improved", scope={"higher_is_better": False}) for n, v in enumerate((6.0, 7.0, 5.0, 5.5), 1)]
+    assert extract_failure_snippets(rows) == []
+    found = extract_failure_snippets(rows, stalled=True)
+    assert [(s["turn"], s["gain_over_best_so_far"]) for s in found] == [(2, -1.0), (4, -.5)]
+
+
+def test_pilot_needs_two_differing_states_before_training(monkeypatch):
+    from types import SimpleNamespace as N
+    comparer = object.__new__(crr.Comparer)
+    comparer.options, comparer.source, comparer.delta = N(parallel=2), None, .01
+    comparer.states = lambda *a, **k: [dict(case=N(case_id=f"c{i}", seed=i), turn=1, signals={}) for i in range(4)]
+    comparer.incumbent = lambda state: ()
+    key = lambda lr: (("lr", lr),)
+    comparer.reference_answers = lambda state, parent: [dict(key=key(1), tool="t", invalid=None)] * 3
+    comparer.ask = lambda state, policy, count: [
+        dict(key=key(2 if state["case"].seed == 3 else 1), tool="t", invalid=None)] * 3
+    comparer.score = lambda *a: pytest.fail("nothing may be trained")
+    result = comparer.pilot(None, N(changes=None))
+    assert result["status"] == "few_differences" and len(result["states"]) == 4
+    assert [s["gain"] for s in crr.feedback_states(result["states"])].count(None) == 1
+
+
+def test_unconfirmed_candidate_is_remembered_and_weights_are_removed(study):
+    def reply(payload, context):
+        if context["round"] == 1 and context["slot"] < 3:
+            return {"system_guidance": GOOD + " Be brief." * (context["slot"] - 1)}
+        return "KEEP_POLICY"
+
+    code, path, summary = study(reply, "--rounds", "2")
+    assert code == 0 and summary["rounds"][0]["acceptance_status"] == "accepted"
+    ledger = study.proposals[-1]["sim_evolution_ledger"]
+    assert [e["observed_outcome"]["acceptance_status"] for e in ledger] == ["not_confirmed", "accepted"]
+    assert ledger[0]["state_comparisons"]
+    assert not list((study.root / "out").rglob("weights.pt"))

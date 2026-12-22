@@ -312,6 +312,10 @@ def run_workflow(args):
                 config.checkpoint = None
         config.checkpoint = checkpoint
     study, summary = cycle(config)
+    if comparison == "crr" and not getattr(args, "keep_weights", False):
+        # Every score is recorded by now. The final test trains its own models.
+        for path in output.rglob("weights.pt"):
+            path.unlink()
     rounds = summary["rounds"]
     if controls:
         print(f"Controls: {study / 'controls.json'}", flush=True)
