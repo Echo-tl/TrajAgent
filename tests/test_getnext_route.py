@@ -164,3 +164,25 @@ def test_getnext_train_and_score_saved_roundtrip(tmp_path, monkeypatch):
     final_data = {**data, "files": {**data["files"], "test": str(root / "test.csv")}}
     test_metrics = score_saved(final_data, cfg, "cpu", 0, work / "weights.pt", final=True)
     assert 0.0 <= test_metrics["Acc@5"] <= 1.0
+
+
+def test_graph_attention_rows_match_upstream_attention_map():
+    """The sparse row lookup must equal the full N x N map of the official module, including rows without edges."""
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+    from harness.getnext_train import GETNextWrapper, _load_upstream_model_module
+
+    torch.manual_seed(0)
+    n = 7
+    x = torch.randn(n, 5)
+    adjacency = torch.rand(n, n) * (torch.rand(n, n) > .5)
+    adjacency[3] = 0
+    attention = _load_upstream_model_module().NodeAttnMap(in_features=5, nhid=4)
+    rows, columns = adjacency.nonzero(as_tuple=True)
+    pointer = torch.cat([torch.zeros(1, dtype=torch.long), torch.bincount(rows, minlength=n).cumsum(0)])
+    wh = x @ attention.W
+    source = torch.tensor([3, 0, 6, 0, 3, 5])
+    actual = GETNextWrapper.graph_attention_rows(
+        SimpleNamespace(node_attn_model=attention, num_pois=n), source, wh @ attention.a[:4], wh @ attention.a[4:],
+        pointer, columns, adjacency[rows, columns])
+    torch.testing.assert_close(actual, attention(x, adjacency)[source])

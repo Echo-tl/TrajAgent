@@ -165,3 +165,29 @@ def test_trajcl_train_and_score_saved_roundtrip(tmp_path, monkeypatch):
     }
     test_metrics = score_saved({**data, "files": final_files}, cfg, "cpu", 0, work / "weights.pt", final=True)
     assert 0.0 <= test_metrics["Hit@5"] <= 1.0
+
+
+def test_batch_encoding_matches_the_reference_functions():
+    """The vectorized input pipeline must give exactly the values of the per-point functions."""
+    from types import SimpleNamespace
+    import numpy as np
+    from harness import trajcl_data as data
+
+    rng = np.random.default_rng(0)
+    trajs = [np.cumsum(rng.normal(0, 80, (n, 2)), axis=0) for n in (2, 3, 7, 60, 200)]
+    x_min, y_min, x_max, y_max = data.fit_cellspace_bounds(trajs[:4])
+    space = SimpleNamespace(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max, x_unit=100, y_unit=100,
+                            y_size=int(np.ceil((y_max - y_min) / 100)), x_size=int(np.ceil((x_max - x_min) / 100)))
+    space.get_cellid_by_point = lambda x, y: (int(x - x_min) // 100) * space.y_size + int(y - y_min) // 100
+    vocab = {int(c): i for i, c in enumerate(np.unique(data.clamped_cells(trajs[3], space)[1]))}
+    unknown = len(vocab)
+    items = [(data.PreparedTrajectory(t, space, vocab, unknown), keep)
+             for t, keep in zip(trajs, (None, None, slice(2, 6), np.arange(0, 60, 2), None))]
+    cells, spatial, lengths = data.encode_batch(items, space, unknown)
+    for column, (traj, (_, keep)) in enumerate(zip(trajs, items)):
+        ids, points = data.merc2cell_clamped((traj if keep is None else traj[keep]).tolist(), space)
+        n = len(ids)
+        assert lengths[column] == n
+        assert cells[:n, column].tolist() == [vocab.get(i, unknown) for i in ids]
+        assert (cells[n:, column] == unknown).all() and not spatial[n:, column].any()
+        np.testing.assert_allclose(spatial[:n, column], data.generate_spatial_features(points, space), rtol=0, atol=1e-7)

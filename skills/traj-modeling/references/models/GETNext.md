@@ -10,7 +10,7 @@
 - **Baseline 角色**：当前开放候选中的 POI 下一跳预测**首选**模型（SIGIR 2022，OpenAlex 引用 451；历史参考首选 [ROTAN](ROTAN.md) 暂未启用）。官方仓库：[songyangco/GETNext](https://github.com/songyangco/GETNext)，论文 [arXiv:2303.04741](https://arxiv.org/abs/2303.04741)。
 - **论文模式与接入候选**：TrajAgent 表 2 在 Foursquare、Brightkite 报告 `baseline` / `da` / `po` / `joint`；当前 Harness 在 `foursquare/NewYork` 已接入 `baseline` 与 `po`（`brightkite` 与签到 `da`/`joint` 为参考待扩展）。
 - **评测指标**：`Acc@5`（越高越好，单目标预测等价于 `Recall@5`，并附报 `Acc@1`、`Acc@10`、`MRR`）
-- **当前接入状态**：`[已可执行]`（`foursquare/NewYork`，后端 `getnext`，上游源码默认路径 `../GETNext-upstream` 或环境变量 `GETNEXT_SOURCE`，隔离数据 `_splits_v2/input_format/foursquare/GETNext`，对齐 TrajAgent `threshold=500 / user_freq>=10 / loc_freq>=10` 仅训练集拟合，冻结分区 `_splits_v2/foursquare_GETNext.json`，60% Inner 280 用户 + 40% 单组 Outer 187 用户）
+- **当前接入状态**：`[已可执行]`（`foursquare/NewYork`，后端 `getnext`，上游源码已随仓库放在 `UniEnv/model_lib/GETNext`，可用环境变量 `GETNEXT_SOURCE` 改用其他版本，隔离数据 `_splits_v2/input_format/foursquare/GETNext`，对齐 TrajAgent `threshold=500 / user_freq>=10 / loc_freq>=10` 仅训练集拟合，冻结分区 `_splits_v2/foursquare_GETNext.json`，60% Inner 280 用户 + 40% 单组 Outer 187 用户）
 
 ---
 

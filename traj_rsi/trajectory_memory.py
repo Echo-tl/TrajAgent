@@ -100,12 +100,28 @@ class TrajectoryMemory:
             if "selected_config" not in {r[1] for r in db.execute("PRAGMA table_info(trajectories)")}:
                 db.execute("ALTER TABLE trajectories ADD COLUMN selected_config TEXT")
 
-    def record(self, path, study, index, role, accepted=None):
+    def record(self, path, study, index, role, accepted=None, suite=None):
+        """Store one evaluation. suite describes extra runs that differ from the Evolve suite only in their seeds."""
         report = read_json(path)
-        if (report["suite_purpose"] != "diagnosis" or report["suite_config_sha256"] != self.suite_hash
-                or scope_hash(report) != self.scope
-                or len(report["cases"]) != len(self.expected)
-                or {c["case_id"]: (c["partition_sha256"], c["seed"]) for c in report["cases"]} != self.expected):
+        suite_hash, expected = self.suite_hash, self.expected
+        if suite is not None and suite != self.suite:
+            if ({c.partition.sha256 for c in suite.cases} != {c.partition.sha256 for c in self.suite.cases}
+                    or suite.model_copy(update=dict(cases=self.suite.cases)) != self.suite):
+                raise ValueError("Extra evidence may only change the seeds of the Evolve suite.")
+            suite_hash = digest_json(suite.model_dump(mode="json"))
+            expected = {c.case_id: (c.partition.sha256, c.seed) for c in suite.cases}
+        original = report
+        if suite_hash != self.suite_hash:
+            # Everything except the seeds must match the runtime of the initial evaluation.
+            protocol = read_json(path.parent / "protocol.json")
+            if digest_json(protocol) != report["protocol_sha256"] or protocol["suite"] != suite.protocol():
+                raise ValueError("Extra evidence does not match its protocol.")
+            original = {**report, "suite_config_sha256": self.suite_hash,
+                        "protocol_sha256": digest_json({**protocol, "suite": self.suite.protocol()})}
+        if (report["suite_purpose"] != "diagnosis" or report["suite_config_sha256"] != suite_hash
+                or scope_hash(original) != self.scope
+                or len(report["cases"]) != len(expected)
+                or {c["case_id"]: (c["partition_sha256"], c["seed"]) for c in report["cases"]} != expected):
             raise ValueError("Trajectory memory requires the exact Evolve suite and runtime.")
         evaluation = report["evaluation_id"]
         sign = 1 if self.suite.higher_is_better else -1

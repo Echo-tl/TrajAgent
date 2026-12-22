@@ -124,6 +124,14 @@ def evaluate(args):
     if ablation:
         arms = {"A": ("initial", "initial"), "B": ("frozen", "initial"),
                 "C": ("initial", "frozen"), "D": ("frozen", "frozen")}
+    same_policy = policies["initial"] == policies["frozen"]
+    same_memory = ((memories["initial"] or {}).get("entries", []) == (memories["frozen"] or {}).get("entries", []))
+    if same_policy and (same_memory or not ablation):
+        print("Final evaluation skipped: the policy did not change"
+              + (" and neither did the memory." if ablation else ". Use --ablation to test the memory."))
+        return {"skipped": "unchanged_policy"}
+    # Identical arms would only repeat the same search, so they share one evaluation.
+    reused = {"B": "A", "D": "C"} if ablation and same_policy else {}
     output = folder / "final"
     def held_out_hash():
         if len(test_files) == 1:
@@ -144,6 +152,8 @@ def evaluate(args):
     plan = {arm: dict(policy=p, memory=m) for arm, (p, m) in arms.items()}
     write_json(output / "plan.json", plan)
     for arm, (policy_key, memory_key) in arms.items():
+        if arm in reused:
+            continue
         policy = policies[policy_key]
         memory = folder / (memory_key + "_memory.json") if memories[memory_key] is not None else None
         if snapshot(memory_key + "_memory") != memories[memory_key]:
@@ -161,12 +171,12 @@ def evaluate(args):
                 or held_out_hash() != test_hash):
             raise ValueError(f"Invalid final evaluation: {directory}")
         scores[arm] = {c["seed"]: c["test_metrics"] for c in cases}
+    for arm, original in reused.items():
+        scores[arm] = scores[original]
     if ablation:
         summary = ablation_summary(scores, suite)
         summary["arms"] = plan
-        summary["same_policy"] = policies["initial"] == policies["frozen"]
-        summary["same_memory_entries"] = ((memories["initial"] or {}).get("entries", []) ==
-                                          (memories["frozen"] or {}).get("entries", []))
+        summary.update(same_policy=same_policy, same_memory_entries=same_memory, reused_arms=reused)
     else:
         summary = summarize(scores) if travel else summarize_sequence(scores, suite)
     summary["test_sha256"] = test_hash

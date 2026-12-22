@@ -18,10 +18,11 @@ from harness.state import write_json
 from harness.conditional_policy import resolve, memory_trigger
 
 from .__main__ import agent_report
+from . import crr as same_state
 from .diagnosis import identify_patterns, report_runs
 from .distill import distill
-from .proposer import DEFAULT_MAX_POLICY_EDITS, PROPOSER_MAX_TOKENS, append_sim_entry, policy_diff, propose_with_llm, read_sim_ledger
-from .strategy import Gate, check_suite_roles, count_repeated_trials, propose, select
+from .proposer import DEFAULT_MAX_POLICY_EDITS, PROPOSER_MAX_TOKENS, append_sim_entry, normalize_edits, policy_diff, propose_with_llm, read_sim_ledger
+from .strategy import Gate, PolicyPatch, check_suite_roles, count_repeated_trials, propose, select
 from .trajectory_memory import TrajectoryMemory, behavior_metrics, diagnose_rollouts
 from .writeback import gate, merge, read_gated, write_gated
 
@@ -153,7 +154,8 @@ def run_block(args, base, suite, policies, distilled, output, name):
             gpu_id=getattr(args, "gpu_id", None), data_root=args.data_root,
             llm_base_url=args.llm_base_url, llm_model=None, experience_retrieval=args.experience_retrieval,
             compare_to=None, distilled_experiences=distilled, save_weights=False,
-            comparison_kind="po_policy", output_dir=output, baseline_pool=getattr(args, "baseline_pool", None))
+            comparison_kind="po_policy", output_dir=output, baseline_pool=getattr(args, "baseline_pool", None),
+            parallel=getattr(args, "parallel", None))
         results.append(evaluate_suite(options, policy))
     return results
 
@@ -225,6 +227,91 @@ def evaluate_round(args, registry, study_id, index, parent, patch, suites, monit
     write_json(root / "decision.json", decision)
     write_json(root / "retained_policy.json", current.model_dump(mode="json"))
     return root, decision
+
+
+def state_round(comparer, registry, study_id, index, parent, candidates, suite, distilled, audit, remaining):
+    """Pilot every candidate on recorded states, then confirm the best one on fresh trajectories."""
+    comparer.new_round(remaining, pilot=True)
+    records = {r["patch_id"]: r for r in audit["candidates"] if "patch_id" in r}
+    passed = []
+    for patch in candidates:
+        record = records[patch.patch_id]
+        try:
+            result = comparer.pilot(parent, patch)
+        except same_state.BudgetSpent:
+            result = dict(status="failed", reason="The round training budget was spent.", states=[])
+        record.update(pilot=result, status="screened_out", reason=result["reason"])
+        if result["status"] == "passed":
+            record["reason"] = "Another candidate had a larger pilot gain."
+            passed.append((result["mean_gain"], patch))
+        elif result["status"] != "failed":
+            append_sim_entry(registry, patch, {
+                "study_id": study_id, "round_index": index, "acceptance_status": "rejected",
+                "reasons": ["Pilot: " + result["reason"]], "mean_validation_gain": result.get("mean_gain"),
+                "cases": [{"validation_gain": s["gain"]} for s in result["states"]],
+                "state_comparisons": same_state.feedback_states(result["states"]),
+            }, suite)
+    audit["pilot_train_calls"] = comparer.round_used
+    comparer.limit = comparer.round_limit
+    if not passed:
+        return None
+    patch = max(passed, key=lambda item: item[0])[1]
+    records[patch.patch_id].update(status="selected", reason=None)
+    round_id = uuid4().hex
+    root = registry / "rounds" / round_id
+    root.mkdir(parents=True, exist_ok=False)
+    write_json(root / "patch.json", patch.model_dump(mode="json"))
+    write_json(root / "parent_policy.json", parent.model_dump(mode="json"))
+    write_json(root / "candidate_policy.json", patch.changes.model_dump(mode="json"))
+    result = comparer.confirm(parent, patch, distilled, index)
+    write_json(root / "state_comparison.json", result)
+    decision = {
+        "comparison": "crr", "round_id": round_id, "study_id": study_id, "round_index": index, "backend": "real",
+        "patch_id": patch.patch_id, "policy_rule": patch.rule, "selection_suite_sha256": patch.selection_suite_sha256,
+        "candidate_policy_version": patch.changes.policy_version, "parent_policy_version": parent.policy_version,
+        "candidate_evaluation_id": round_id,
+        "acceptance_status": "accepted" if result["accepted"] else "rejected", "reasons": result["reasons"],
+        "mean_validation_gain": result["noise"]["mean_gain"], "noise": result["noise"],
+        "wins": result["wins"], "losses": result["losses"], "different_states": result["different"],
+        "same_states": result["same"], "stopped_early": result["stopped_early"],
+        "budget_spent": result["budget_spent"], "errors": result["errors"],
+        "cases": [{"case_id": f"{s['case_id']}-turn-{s['turn']}", "validation_gain": s["gain"]}
+                  for s in result["states"]],
+        "any_case_completed": result["budget_spent"] or bool(result["reference_runs"]) and not (
+            result["errors"] and not result["states"] and not result["same"]),
+        "train_calls": comparer.round_used - audit["pilot_train_calls"],
+    }
+    current = commit_decision(registry, patch, decision)
+    write_json(root / "decision.json", decision)
+    write_json(root / "retained_policy.json", current.model_dump(mode="json"))
+    append_sim_entry(registry, patch, {
+        **decision, "state_comparisons": same_state.feedback_states(result["states"])}, suite)
+    return patch, root, decision
+
+
+def run_controls(comparer, controls, parent, criteria, suite, distilled, output, remaining):
+    """Check that the comparison accepts a known better policy and rejects an unchanged one."""
+    rows = []
+    for index, control in enumerate(controls, 1):
+        comparer.new_round(remaining - comparer.used)
+        changes = OptimizerPolicy.model_validate({
+            **parent.model_dump(), **normalize_edits(parent, control["changes"]),
+            "policy_version": "control-" + control["name"], "parent_policy_version": parent.policy_version,
+            "patch_id": "control-" + control["name"]})
+        patch = PolicyPatch(patch_id="control-" + control["name"], parent_policy_version=parent.policy_version,
+                            reason="Control policy.", changes=changes, expected_effect=control["expected"],
+                            validation_criteria=criteria, rule="llm_proposal", parent_policy=parent,
+                            selection_suite_sha256=digest_json(suite.model_dump(mode="json")))
+        force = not control["changes"]
+        pilot = comparer.pilot(parent, patch, force)
+        result = comparer.confirm(parent, patch, distilled, index, force)
+        actual = "accepted" if result["accepted"] else "rejected"
+        rows.append(dict(name=control["name"], expected=control["expected"], actual=actual,
+                         matches=actual == control["expected"], train_calls=comparer.round_used,
+                         pilot=pilot, confirmation=result))
+        write_json(output / "controls.json", rows)
+        print(f"Control {control['name']}: expected {control['expected']}, got {actual}. {result['reasons']}", flush=True)
+    return rows
 
 
 def prior_feedback(registry):
@@ -476,6 +563,14 @@ def cycle(args):
                 or not (selection.model == "MulT-TTE" or nested_validation(selection))):
             raise ValueError("--fork-audit requires a real nested PO validation suite.")
         per_round += 2 * len(selection.cases) * selection.budget.stage_turns
+    comparison = getattr(args, "comparison", "full")
+    if comparison == "crr":
+        from eval_harness.sequence import nested_validation
+        if (args.backend != "real" or selection.mode != "po" or not shared_evolve or not targeted
+                or not (selection.model == "MulT-TTE" or nested_validation(selection))
+                or getattr(args, "initial_evaluation", None) is None or getattr(args, "baseline_pool", None) is None):
+            raise ValueError("Same-state comparison requires a real nested PO study with its diagnosis evaluation.")
+        pilot_budget, per_round = 0, same_state.ROUND_BUDGET
     per_round += pilot_budget
     limit = args.max_train_calls if args.max_train_calls is not None else args.rounds * (per_round + per_evidence)
     max_edits = getattr(args, "max_policy_edits", DEFAULT_MAX_POLICY_EDITS)
@@ -518,6 +613,13 @@ def cycle(args):
         trajectories = TrajectoryMemory(registry / "trajectories.sqlite3", suites[0],
                                         read_json(initial_path), criteria.min_mean_net_validation_gain)
         active_evaluation = trajectories.record(initial_path, study_id, 0, "initial")
+    comparer = None
+    if comparison == "crr":
+        comparer = same_state.Comparer(argparse.Namespace(
+            backend=args.backend, gpu_id=getattr(args, "gpu_id", None), data_root=args.data_root,
+            llm_base_url=args.llm_base_url, experience_retrieval=args.experience_retrieval,
+            baseline_pool=args.baseline_pool, parallel=getattr(args, "parallel", None)), selection, output / "states", criteria.min_mean_net_validation_gain)
+        comparer.use(read_json(initial_path), distilled)
     latest_trace_rows = list(initial_trace_rows)
     evidence_dirs = []
     rejection_history = []
@@ -534,11 +636,21 @@ def cycle(args):
                "max_consecutive_rejections": args.max_consecutive_rejections, "remaining_train_calls": limit,
                "stop_reason": "interrupted", "rounds": [], "candidate_audits": [],
                "candidates_per_round": candidate_count, "max_evaluated_candidates_per_round": 1,
-               "max_policy_edits": max_edits, "pilot_budget_per_round": pilot_budget}
-    rejections = 0
+               "max_policy_edits": max_edits, "pilot_budget_per_round": pilot_budget, "comparison": comparison,
+               **({"same_state_settings": same_state.settings()} if comparer else {})}
+    rejections = stalls = 0
     write_json(output / "study.json", summary)
+    if comparer and getattr(args, "controls", None):
+        run_controls(comparer, args.controls, active_policy(registry), criteria, selection, distilled, output, limit)
+        summary.update(stop_reason="controls_finished", remaining_train_calls=limit - comparer.used,
+                       active_policy_version=active_policy(registry).policy_version)
+        write_json(output / "study.json", summary)
+        return output, summary
     for index in range(1, args.rounds + 1):
-        if summary["remaining_train_calls"] < per_round:
+        if comparer and stalls >= same_state.PATIENCE:
+            summary["stop_reason"] = "no_progress"
+            break
+        if summary["remaining_train_calls"] < (selection.budget.stage_turns + 1 if comparer else per_round):
             summary["stop_reason"] = "train_budget"
             break
         parent = active_policy(registry)
@@ -586,7 +698,7 @@ def cycle(args):
                         report, selection, parent, criteria, history,
                         sim_ledger=sim_ledger, trace_rows=latest_trace_rows, study_memory=memory,
                         trajectory_diagnosis=diagnosis, gated_po_count=gated_po_count,
-                        targeted=targeted, inherited_task=getattr(args, "inherited_task", False),
+                        targeted=targeted, full_turns=comparer is not None, inherited_task=getattr(args, "inherited_task", False),
                         proposer_model=proposer_model, proposer_base_url=proposer_base_url,
                         round_candidates=candidates, audit=record["attempts"],
                         max_policy_edits=edit_limit, llm_log=output / "llm_calls.jsonl",
@@ -609,13 +721,19 @@ def cycle(args):
                 candidates.append(proposal)
                 audit["candidates"].append({"slot": 1, "patch_id": proposal.patch_id,
                                             "patch": proposal.model_dump(mode="json")})
+        if comparer and not candidates and audit.get("action") != "COLLECT_EVIDENCE":
+            stalls += 1
+            audit.update(valid_candidates=0, selected_patch_id=None)
+            write_json(audit_path, audit)
+            continue
         if audit.get("action") and not candidates:
             summary["stop_reason"] = "keep_policy"
             if audit["action"] == "COLLECT_EVIDENCE":
                 if summary["remaining_train_calls"] < evidence_cost(suites[0]):
                     summary["stop_reason"] = "train_budget"
                 else:
-                    ((extra, directory),) = run_block(args, output, suites[0], (parent,), distilled,
+                    extra_suite = same_state.evidence_suite(suites[0], index) if comparer else suites[0]
+                    ((extra, directory),) = run_block(args, output, extra_suite, (parent,), distilled,
                                                       output / "evidence", f"supplement_{index}")
                     used = sum(c["train_attempts"] for c in extra["cases"])
                     summary["remaining_train_calls"] -= used
@@ -627,14 +745,18 @@ def cycle(args):
                         latest_trace_rows = [*rows, *initial_trace_rows]
                         report, audit["refresh"] = refresh_diagnosis(initial_report, rows, output, index)
                         if trajectories:
-                            active_evaluation = trajectories.record(directory / "report.json", study_id, index, "supplement")
+                            active_evaluation = trajectories.record(
+                                directory / "report.json", study_id, index, "supplement", suite=extra_suite)
                         summary["stop_reason"] = "evidence_collected"
+                        if comparer:
+                            comparer.source.extend(comparer.trajectory(extra["cases"], distilled))
+                            stalls += 1
                         if index < args.rounds:
                             write_json(audit_path, audit)
                             continue
             write_json(audit_path, audit)
             break
-        if candidate_count > 1 and len(candidates) < candidate_count and not audit.get("action"):
+        if not comparer and candidate_count > 1 and len(candidates) < candidate_count and not audit.get("action"):
             for item in audit["candidates"]:
                 if "patch_id" in item:
                     item.update(status="screened_out", reason="Incomplete candidate pool after bounded retries.")
@@ -642,20 +764,35 @@ def cycle(args):
             write_json(audit_path, audit)
             summary["stop_reason"] = "insufficient_distinct_candidates"
             break
-        if pilot_budget:
+        if comparer:
+            tested = state_round(comparer, registry, study_id, index, parent, candidates, selection, distilled,
+                                 audit, summary["remaining_train_calls"])
+            summary["remaining_train_calls"] -= audit["pilot_train_calls"]
+            patch = tested[0] if tested else None
+        elif pilot_budget:
             patch = measured_screen(args, output, pilot_suite(pilot_base, index), candidates, distilled, audit, index, parent if targeted else None)
             summary["remaining_train_calls"] -= audit["pilot_train_calls"]
         else:
             patch = screen_round_candidates(parent, candidates, audit["candidates"])
         audit.update(valid_candidates=len(candidates), selected_patch_id=patch.patch_id if patch else None)
         write_json(audit_path, audit)
+        if patch is None and comparer:
+            stalls += 1
+            if all(r["pilot"]["status"] == "failed" for r in audit["candidates"] if "pilot" in r):
+                summary["stop_reason"] = "evaluation_failed"
+                break
+            write_json(output / "study.json", summary)
+            continue
         if patch is None:
             summary["stop_reason"] = "evaluation_failed" if pilot_budget else "no_new_candidate"
             if audit.get("screen_result") == "no_pilot_improvement":
                 summary["stop_reason"] = "no_pilot_improvement"
             break
-        root, decision = evaluate_round(args, registry, study_id, index, parent, patch, suites, monitor, distilled)
-        if trajectories and shared_evolve:
+        if comparer:
+            _, root, decision = tested
+        else:
+            root, decision = evaluate_round(args, registry, study_id, index, parent, patch, suites, monitor, distilled)
+        if trajectories and shared_evolve and not comparer:
             accepted = decision["acceptance_status"] == "accepted"
             reference_id = trajectories.record(root / decision["reference_report"], study_id, index, "reference")
             candidate_id = trajectories.record(root / decision["candidate_report"], study_id, index,
@@ -667,7 +804,8 @@ def cycle(args):
             "decision_path": str(root / "decision.json"),
         }
         write_json(audit_path, audit)
-        append_sim_entry(registry, patch, decision, selection)
+        if not comparer:
+            append_sim_entry(registry, patch, decision, selection)
         if decision["acceptance_status"] == "rejected":
             rejection_history.append(dict(round_index=index, patch_id=patch.patch_id,
                                           changes=policy_diff(parent, patch.changes), status="rejected"))
@@ -680,7 +818,27 @@ def cycle(args):
             entry["behavior_metrics"] = behavior_metrics(trajectories.groups(active_evaluation))
         if collect_evidence:
             try:
-                if shared_evolve:
+                if comparer:
+                    # New states must come from the newly active policy.
+                    if decision["acceptance_status"] == "accepted" and index < args.rounds:
+                        if summary["remaining_train_calls"] < evidence_cost(suites[0]):
+                            entry["evidence_run"] = {"status": "skipped_train_budget"}
+                        else:
+                            ((evidence, evidence_dir),) = run_block(
+                                args, output, suites[0], (active_policy(registry),), distilled,
+                                output / "evidence", f"evidence_round_{index:02d}")
+                            used = sum(case["physical_train_calls"] for case in evidence["cases"])
+                            summary["remaining_train_calls"] -= used
+                            entry["remaining_train_calls"] = summary["remaining_train_calls"]
+                            if not evidence["cases"] or any(c["status"] != "done" for c in evidence["cases"]):
+                                raise ValueError("Incomplete diagnosis rerun.")
+                            evidence_dirs.append(evidence_dir)
+                            comparer.use(evidence, distilled)
+                            active_evaluation = trajectories.record(
+                                evidence_dir / "report.json", study_id, index, "diagnosis")
+                            entry["evidence_run"] = {"status": "done", "train_calls": used,
+                                                     "report": str(evidence_dir / "report.json")}
+                elif shared_evolve:
                     if decision["acceptance_status"] == "accepted":
                         candidate_report = root / decision["candidate_report"]
                         evidence_dirs.append(candidate_report.parent)
@@ -729,6 +887,12 @@ def cycle(args):
         if not decision["any_case_completed"] or (collect_evidence and rows is None):
             summary["stop_reason"] = "evaluation_failed"
             break
+        if comparer:
+            stalls = 0 if decision["acceptance_status"] == "accepted" else stalls + 1
+            if (entry.get("evidence_run") or {}).get("status") == "skipped_train_budget":
+                summary["stop_reason"] = "train_budget"
+                break
+            continue
         rejections = rejections + 1 if decision["acceptance_status"] == "rejected" else 0
         if rejections >= args.max_consecutive_rejections:
             summary["stop_reason"] = "consecutive_rejections"
@@ -736,7 +900,8 @@ def cycle(args):
     else:
         summary["stop_reason"] = "round_limit"
     if (auto_writeback and targeted and not summary["rounds"]
-            and summary["stop_reason"] in ("keep_policy", "no_pilot_improvement", "evidence_collected")):
+            and summary["stop_reason"] in ("keep_policy", "no_pilot_improvement", "evidence_collected",
+                                           *(("no_progress", "round_limit", "train_budget") if comparer else ()))):
         distilled, summary["experience_writeback"] = write_back(
             initial_experiences, latest_trace_rows, args, selection.llm_model, output, 0)
     current = active_policy(registry)

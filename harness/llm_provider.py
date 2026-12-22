@@ -210,6 +210,9 @@ def parse_text_call(text):
         if isinstance(value, dict):
             name = value.get("tool", value.get("name"))
             arguments = value.get("arguments", value.get("parameters", {}))
+            if "arguments" not in value and "parameters" not in value and "overrides" in value:
+                # Some replies omit the wrapper and put the tool fields next to the tool name.
+                arguments = {k: value[k] for k in ("overrides", "experience_ids") if k in value}
             if isinstance(name, str) and name:
                 return name, arguments if isinstance(arguments, dict) else None
         start = text.find("{", start + 1)

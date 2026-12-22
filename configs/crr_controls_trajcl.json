@@ -1,0 +1,11 @@
+[
+  {
+    "name": "attention-first",
+    "expected": "accepted",
+    "changes": {
+      "parameter_priority.initial": ["architecture", "regularization"],
+      "system_guidance": "Start with attention structure and regularization. Leave capacity changes until those directions stop helping."
+    }
+  },
+  {"name": "unchanged", "expected": "rejected", "changes": {}}
+]

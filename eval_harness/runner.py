@@ -3,6 +3,7 @@ import json
 import os
 import platform
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from time import monotonic
@@ -54,6 +55,8 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
     if args.backend == "mock":
         profile = {**profile, "backend": "eval_mock"}
         provider = OfflineProvider(profile, model_profile)
+    elif getattr(args, "provider", None) is not None:
+        provider = args.provider
     else:
         provider = OpenAICompatibleProvider(llm_model, suite.llm_tool_mode, args.llm_base_url,
                                             {**suite.llm_extra_body, "seed": case.seed})
@@ -62,6 +65,7 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
             suite.model == "MulT-TTE" or sequence.nested_validation(suite)):
         harness.state.baseline_pool = getattr(args, "baseline_pool", None)
     harness.loop.fork = getattr(args, "fork", None)
+    harness.state.dry_run = bool(getattr(harness.loop.fork, "samples", 0))
     print(f"{case.case_id} seed={case.seed} run={harness.state.root}", flush=True)
     start = monotonic()
     error = None
@@ -158,13 +162,21 @@ def evaluate_suite(args, policy=None):
     output = args.output_dir.resolve() / evaluation_id
     output.mkdir(parents=True, exist_ok=False)
     write_json(output / "protocol.json", protocol)
-    rows = []
     with patch.dict(BACKENDS, eval_mock=lambda state, runner, profile, model_profile:
                     MockBackend(state, args.mock_fault, model_profile)):
-        for case in suite.cases:
+        def run_one(case):
             row = run_case(args, suite, case, source, output, evaluation_id, llm_model, policy)
-            rows.append(row)
             print(f"{case.case_id}: {row['status']}", flush=True)
+            return row
+        workers = (getattr(args, "parallel", None) or 1) if args.backend == "real" else 1
+        if len({(case.partition.sha256, case.seed) for case in suite.cases}) < len(suite.cases):
+            workers = 1  # cases that share a baseline must run in order
+        if workers > 1:
+            # Training runs in its own process, so threads only wait. Small models leave most of the GPU idle alone.
+            with ThreadPoolExecutor(workers) as pool:
+                rows = list(pool.map(run_one, suite.cases))
+        else:
+            rows = [run_one(case) for case in suite.cases]
     if harness_source() != code or (args.backend == "real" and source_digest(source) != suite.data_sha256):
         raise ValueError("Harness source or input CSV changed during evaluation.")
     report = {

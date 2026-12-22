@@ -10,7 +10,7 @@
 - **Baseline 角色**：GPS 轨迹检索的**首选**模型（ICDE 2023，OpenAlex 引用 163），完全不依赖路网。备选为 [TrajGAT](TrajGAT.md)。官方仓库：[changyanchuan/TrajCL](https://github.com/changyanchuan/TrajCL)，论文 [arXiv:2210.05155](https://arxiv.org/abs/2210.05155)。作者在 README 里推荐其后续工作 TSMini，但飞书基线表指定的是 TrajCL。
 - **论文模式与接入候选**：模型论文报告在 Porto、Chengdu 上的检索实验；当前 Harness 已在 `porto` 与 `chengdu` 接入 `baseline` 与 `po`。
 - **评测指标**：主指标 `Hit@5`（越高越好，等价于 `HR@5`），附报 `Hit@1`、`Hit@10`、`MRR`、`MeanRank`。
-- **当前接入状态**：`[已可执行]`（`porto` / `chengdu`，后端 `trajcl`，上游源码默认路径 `../TrajCL-upstream` 或环境变量 `TRAJCL_SOURCE`，冻结分区 `_splits_v2/{porto,chengdu}_TrajCL.json`，单组外层 40% 整体验证）
+- **当前接入状态**：`[已可执行]`（`porto` / `chengdu`，后端 `trajcl`，上游源码已随仓库放在 `UniEnv/model_lib/TrajCL`，可用环境变量 `TRAJCL_SOURCE` 改用其他版本，冻结分区 `_splits_v2/{porto,chengdu}_TrajCL.json`，单组外层 40% 整体验证）
 
 ---
 

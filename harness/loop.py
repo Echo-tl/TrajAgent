@@ -68,6 +68,23 @@ class UnifiedAgentLoop:
                               state.config.stage_turns, None if remaining == float("inf") else round(max(0, remaining), 3),
                               error_type, state.config.target_validation, moment)
 
+    def _sample(self, allowed, messages, tools, turn, remaining, injected, snapshot_id):
+        """Ask for the same decision several times and validate each answer without training."""
+        for index in range(1, self.fork.samples + 1):
+            call = self.provider.complete(messages, tools, turn, remaining)
+            arguments = dict(call.arguments) if call.arguments is not None else None
+            if arguments is not None and injected:
+                arguments.pop("experience_ids", None)
+            if call.exchange is not None:
+                self.state.log_llm_call(kind="inner_decision_sample", turn=turn, sample=index,
+                                        decision_snapshot_id=snapshot_id, **call.exchange)
+            result = (self.registry.invoke(allowed, call.name, arguments) if call.name else
+                      ToolResult(ok=False, error_type="no_tool_call", summary="No tool call found."))
+            self.state.trace("decision_sample", turn=turn, sample=index, tool=call.name, arguments=arguments,
+                             ok=result.ok, error_type=result.error_type, overrides=result.data.get("overrides"),
+                             fallback_model=call.fallback_model)
+        return ToolResult(summary="Decision samples recorded.", data={"finish": True}), None
+
     def _step(self, allowed, instruction, observations, turn, remaining):
         before = self._memory(turn, remaining, observations[-1]["error_type"] if observations else None)
         self.state.snapshot_id = before.snapshot_id
@@ -143,6 +160,8 @@ class UnifiedAgentLoop:
                          recent=len(payload["recent"]), injected=len(injected), available=len(retrieved),
                          overrides=len(payload.get("po_previous_overrides", [])),
                          stage_name=self.state.stage.value, **context)
+        if self.fork and getattr(self.fork, "samples", 0):
+            return self._sample(allowed, messages, tools, turn, remaining, injected, before.snapshot_id)
         # The provider splits the remaining budget across its endpoints (INNER_WAITS).
         call = self.provider.complete(messages, tools, turn, remaining)
         arguments = dict(call.arguments) if call.arguments is not None else None

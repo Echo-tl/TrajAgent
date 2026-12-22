@@ -18,7 +18,7 @@ from harness.profile import load_catalog, parameter_groups
 from .policy_semantics import EVOLVABLE_FIELDS, prompt_table
 
 SIM_LEDGER_NAME = "evolution_memory.jsonl"
-PROPOSER_MAX_TOKENS = 8192
+PROPOSER_MAX_TOKENS = 16384
 
 CONDITIONAL = {"parent_overrides", "parameter_priority", "search_strategy", "failure_recovery", "retrieval_triggers", "experience_selection_mode"}
 NESTED = {"parent_overrides", "parameter_priority", "search_strategy", "failure_recovery", "max_effective_changes"}
@@ -139,7 +139,7 @@ def model_parameter_groups(model):
     return parameter_groups({"parameters": entry.get("parameters", {})})
 
 
-def conditional_error(parent, candidate, suite):
+def conditional_error(parent, candidate, suite, full_turns=False):
     diff = policy_diff(parent, candidate)
     roots = {path.split(".")[0] for path in diff}
     if suite.mode == "da" and roots & (CONDITIONAL | {"max_effective_changes"}):
@@ -149,7 +149,7 @@ def conditional_error(parent, candidate, suite):
         for key, change in diff.items():
             if key.startswith("parameter_priority.") and change["after"] and not set(change["after"]) <= set(available):
                 return f"Parameter priority contains unavailable categories. Available: {sorted(available)}."
-    turns = suite.screen_turns or suite.budget.stage_turns
+    turns = suite.budget.stage_turns if full_turns else suite.screen_turns or suite.budget.stage_turns
     recovery = candidate.failure_recovery
     if "failure_recovery" in roots and recovery.trigger_after and recovery.trigger_after >= turns:
         return "Recovery cannot activate before the screening or search budget ends."
@@ -196,6 +196,7 @@ def append_sim_entry(registry: Path, patch, decision: Dict[str, Any], suite) -> 
         problems.extend(patch.feedback["reasons"][:2])
     entry = {
         "schema_version": 1,
+        **({"state_comparisons": decision["state_comparisons"]} if decision.get("state_comparisons") else {}),
         "round_id": decision.get("round_id"),
         "study_id": decision.get("study_id"),
         "round_index": decision.get("round_index"),
@@ -239,7 +240,27 @@ def append_sim_entry(registry: Path, patch, decision: Dict[str, Any], suite) -> 
     return entry
 
 
-def extract_failure_snippets(rows: Iterable[Dict[str, Any]], max_items: int = 4) -> List[Dict[str, Any]]:
+# Malformed calls are interface faults. Changing the search policy cannot fix them.
+INTERFACE_OUTCOMES = {"invalid_params", "no_tool_call"}
+
+
+def supported_findings(findings):
+    """Keep findings about the policy itself whose support is not outnumbered by counterexamples."""
+    return [f for f in findings if f.module != "tool_interface"
+            and f.counterexample_count <= f.observation_count]
+
+
+def read_citation(parsed, findings, snippets):
+    """Accept a finding ID or a snippet index. A list of indexes uses its first valid entry."""
+    finding = next((f for f in findings if f.diagnostic_id == parsed.get("diagnostic_id")), None)
+    raw = parsed.get("failure_index")
+    index = next((i for i in (raw if isinstance(raw, list) else [raw])
+                  if type(i) is int and 0 <= i < len(snippets)), None)
+    return finding, index
+
+
+def extract_failure_snippets(rows: Iterable[Dict[str, Any]], max_items: int = 4,
+                             skip=frozenset()) -> List[Dict[str, Any]]:
     """Extract compact, concrete failed/regressed decision steps (never touching final_test)."""
     candidates = []
     for row in rows:
@@ -250,6 +271,8 @@ def extract_failure_snippets(rows: Iterable[Dict[str, Any]], max_items: int = 4)
         if row.get("suite_purpose") != "diagnosis":
             continue
         outcome = row.get("outcome")
+        if outcome in skip:
+            continue
         delta = row.get("validation_delta")
         if delta is None:
             delta = row.get("gain")
@@ -407,6 +430,7 @@ def propose_with_llm(
     llm_context=None,
     gated_po_count=None,
     targeted=False,
+    full_turns=False,
 ):
     """Generate a validated PolicyPatch using an LLM Proposer grounded in diagnostics, traces, and SIM ledger."""
     from .strategy import PolicyPatch
@@ -420,6 +444,8 @@ def propose_with_llm(
         entry for entry in report.findings
         if entry.scope.model_dump() == scope
     ]
+    if targeted:
+        scoped_findings = supported_findings(scoped_findings)
     findings_to_show = scoped_findings[:6]
 
     relevant_history = [item for item in history if item.get("selection_suite_sha256") == suite_hash]
@@ -431,7 +457,8 @@ def propose_with_llm(
     tried_fps = _collect_tried_fingerprints(parent, relevant_history, relevant_ledger, suite_hash)
     round_fps = {policy_fingerprint(patch.changes) for patch in round_candidates}
     trace_rows = [row for row in trace_rows or () if row.get("suite_purpose") == "diagnosis"]
-    snippets = extract_failure_snippets(trace_rows, max_items=4) if trace_rows else []
+    snippets = extract_failure_snippets(
+        trace_rows, max_items=4, skip=INTERFACE_OUTCOMES if targeted else frozenset()) if trace_rows else []
 
     evidence = training_evidence(trace_rows, scope, parent, suite.mode)
     active_stage = "da" if parent.da_enabled else "po"
@@ -444,7 +471,7 @@ def propose_with_llm(
             "mode": suite.mode,
             "inner_llm_model": suite.llm_model,
             "stage_turns": suite.budget.stage_turns,
-            "screen_turns": suite.screen_turns,
+            "screen_turns": suite.budget.stage_turns if full_turns else suite.screen_turns,
             "gated_po_count": gated_po_count,
             "model_parameter_groups": model_parameter_groups(suite.model),
             "cases": len(suite.cases),
@@ -475,6 +502,7 @@ def propose_with_llm(
                 "rationale": e.get("rationale"),
                 "expected_effect": e.get("expected_effect"),
                 "observed_outcome": {key: (e.get("observed_outcome") or {}).get(key) for key in LEDGER_OUTCOME_KEYS},
+                **({"state_comparisons": e["state_comparisons"]} if e.get("state_comparisons") else {}),
             }
             for e in relevant_ledger[-8:]
         ],
@@ -535,6 +563,13 @@ If evidence is insufficient return {"decision":"COLLECT_EVIDENCE","rationale":"w
 If no further justified edit exists for this slot return {"decision":"KEEP_POLICY","rationale":"why"}.
 With earlier valid slots, abstention closes the pool for screening. Otherwise it applies to the round.
 These two decisions replace the edit contract. Do not fill slots with speculative edits."""
+    if full_turns:
+        messages[0]["content"] += """
+Candidates are compared with the active policy at the same search states, not through separate full
+searches. An edit that never changes a decision is rejected. state_comparisons in the ledger lists, for
+earlier candidates, what each policy decided at a state and the resulting gain. Use it to revise a failed
+idea or to leave it. This comparison already produces paired, multi-seed evidence for every proposal, so
+missing paired runs are no reason for COLLECT_EVIDENCE. That decision only reruns the active policy on new seeds."""
     model = proposer_model or suite.llm_model
 
     for attempt in range(max_retries + 1):
@@ -569,16 +604,29 @@ These two decisions replace the edit contract. Do not fill slots with speculativ
                 error_msg = str(exc)
             if targeted:
                 choice = parsed.get("decision")
-                idx = parsed.get("failure_index")
+                cited_finding, idx = read_citation(parsed, scoped_findings, snippets)
+                behavior = parsed.get("target_behavior")
+                if isinstance(behavior, dict):
+                    behavior = json.dumps(behavior, ensure_ascii=False) if behavior else ""
                 if choice in ("KEEP_POLICY", "COLLECT_EVIDENCE") and rationale and changes in (None, {}):
                     review["status"] = choice
                     return choice
-                if (choice != "PROPOSE" or not isinstance(parsed.get("target_behavior"), str)
-                        or not parsed["target_behavior"].strip()
-                        or not (cited_finding or type(idx) is int and 0 <= idx < len(snippets))):
-                    error_msg = "Supply a supported PROPOSE with target_behavior or choose KEEP_POLICY/COLLECT_EVIDENCE."
-                elif rationale:
-                    rationale += " Target: " + str(parsed["target_behavior"])
+                missing = []
+                if choice != "PROPOSE":
+                    missing.append('Set decision to "PROPOSE", "KEEP_POLICY" or "COLLECT_EVIDENCE".')
+                if not isinstance(behavior, str) or not behavior.strip():
+                    missing.append("target_behavior is missing.")
+                if cited_finding is None and idx is None:
+                    missing.append(
+                        "No valid citation. Use one diagnostic_id from "
+                        f"{[f.diagnostic_id for f in scoped_findings]} or one failure_index from {list(range(len(snippets)))}.")
+                if missing:
+                    error_msg = " ".join(missing)
+                else:
+                    if cited_finding is None:
+                        diagnostic_id = None
+                    if rationale:
+                        rationale += " Target: " + behavior
             if error_msg:
                 pass
             elif not isinstance(changes, dict) or not changes:
@@ -621,7 +669,7 @@ These two decisions replace the edit contract. Do not fill slots with speculativ
                     elif max_policy_edits is not None and len(policy_diff(parent, preview)) > max_policy_edits:
                         error_msg = (f"The proposal changes {len(policy_diff(parent, preview))} policy fields; "
                                      f"at most {max_policy_edits} are allowed so the effect stays attributable.")
-                    elif issue := conditional_error(parent, preview, suite):
+                    elif issue := conditional_error(parent, preview, suite, full_turns):
                         error_msg = issue
                     elif cited_finding is not None and cited_finding.module in MODULE_FIELDS and not (
                             {k.split(".")[0] for k in policy_diff(parent, preview)} & MODULE_FIELDS[cited_finding.module]):

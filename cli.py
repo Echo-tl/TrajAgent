@@ -73,7 +73,14 @@ def main(argv=None):
     partition.add_argument("--shared-evolve", action="store_true",
                            help="Replay legacy shared data, candidate-only screening and original turn defaults.")
     evolve.add_argument("--fork-audit", action="store_true", help="Audit active PO decisions with an independent R repeat and candidate fork.")
-    evolve.add_argument("--rounds", type=int, choices=range(1, 21), default=2)
+    evolve.add_argument("--comparison", choices=("crr", "full"),
+                        help="crr compares policies at the same search states (default for nested PO studies). "
+                        "full runs separate complete searches.")
+    evolve.add_argument("--parallel", type=int, choices=range(1, 9),
+                        help="Trainings that share the GPU at the same time. Default: 3 for crr on a GPU, otherwise 1.")
+    evolve.add_argument("--controls", type=Path,
+                        help="JSON list of control policies. Tests the comparison itself, then exits without evolving.")
+    evolve.add_argument("--rounds", type=int, choices=range(1, 21), help="Default: 6 with crr, otherwise 2.")
     evolve.add_argument("--pilot", action="store_true", help="One epoch for user, recovery and event tasks. MulT-TTE Porto uses 1024 training rows for two epochs.")
     evolve.add_argument("--search-turns", type=int, choices=range(1, 21),
                         help="Formal PO turns per case for sequence models and MulT-TTE (default 6).")

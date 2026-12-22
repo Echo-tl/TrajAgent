@@ -2,24 +2,24 @@
 import importlib.util
 import math
 import os
+import queue
 import random
+import threading
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 
 from .sequence_train import save, step
 from .trajcl_data import (
     CELL_SIZE,
-    MAX_TRAJ_LEN,
+    PreparedTrajectory,
     build_cell_vocab,
+    encode_batch,
     fit_cellspace_bounds,
-    generate_spatial_features,
-    merc2cell_clamped,
     read_retrieval_split,
     read_train_trajectories,
 )
@@ -36,6 +36,7 @@ TRAJCL_LR_STEP = 5
 TRAJCL_LR_GAMMA = 0.5
 TRAJ_MASK_RATIO = 0.3
 TRAJ_SUBSET_RATIO = 0.7
+PREFETCH_BATCHES = 8
 
 
 def _load_module(name: str, path: Path):
@@ -50,7 +51,7 @@ def _load_module(name: str, path: Path):
 
 
 def _load_upstream_modules():
-    default = Path(__file__).resolve().parents[2] / "TrajCL-upstream"
+    default = Path(__file__).resolve().parents[1] / "UniEnv/model_lib/TrajCL"
     upstream = Path(os.environ.get("TRAJCL_SOURCE", default)).resolve()
     dual_attn = _load_module("trajcl_upstream_dual_attention", upstream / "model/dual_attention.py")
     moco = _load_module("trajcl_upstream_moco", upstream / "model/moco.py")
@@ -58,24 +59,25 @@ def _load_upstream_modules():
     return dual_attn, moco, cellspace
 
 
-def _aug_mask(traj):
-    length = len(traj)
+def _aug_mask(length):
+    """Indices kept after random point masking. None keeps every point."""
     drop = int(length * TRAJ_MASK_RATIO)
     if length - drop < 2:
         drop = max(0, length - 2)
     if drop == 0:
-        return traj
-    drop_idx = set(random.sample(range(length), drop))
-    return [pt for i, pt in enumerate(traj) if i not in drop_idx]
+        return None
+    keep = np.ones(length, dtype=bool)
+    keep[random.sample(range(length), drop)] = False
+    return np.flatnonzero(keep)
 
 
-def _aug_subset(traj):
-    length = len(traj)
+def _aug_subset(length):
+    """A random contiguous part of the trajectory. None keeps every point."""
     keep = max(2, int(length * TRAJ_SUBSET_RATIO))
     if keep >= length:
-        return traj
+        return None
     start = random.randint(0, length - keep)
-    return traj[start : start + keep]
+    return slice(start, start + keep)
 
 
 def _init_2d_sinusoidal_embeddings(cell_coords: np.ndarray, dim: int) -> torch.Tensor:
@@ -96,21 +98,44 @@ def _init_2d_sinusoidal_embeddings(cell_coords: np.ndarray, dim: int) -> torch.T
     return torch.from_numpy(emb)
 
 
-def _encode_view_batch(trajs, cellspace, cell2idx, unk_idx):
-    cell_seqs = []
-    spatial_seqs = []
-    lengths = []
-    for traj in trajs:
-        cids, pts = merc2cell_clamped(traj, cellspace)
-        mapped = [cell2idx.get(cid, unk_idx) for cid in cids[:MAX_TRAJ_LEN]]
-        feats = generate_spatial_features(pts[:MAX_TRAJ_LEN], cellspace)
-        cell_seqs.append(torch.tensor(mapped, dtype=torch.long))
-        spatial_seqs.append(torch.from_numpy(feats))
-        lengths.append(len(mapped))
-    padded_cells = pad_sequence(cell_seqs, batch_first=False, padding_value=unk_idx)  # (L, B)
-    padded_spatial = pad_sequence(spatial_seqs, batch_first=False, padding_value=0.0)  # (L, B, 4)
-    lens = torch.tensor(lengths, dtype=torch.long)
-    return padded_cells, padded_spatial, lens
+def _to_device(arrays, dev):
+    return [torch.from_numpy(a).to(dev) for a in arrays]
+
+
+def _prefetch(make, items):
+    """Yield make(item) in order. One background thread prepares the next batches while the GPU works."""
+    ready, stop = queue.Queue(PREFETCH_BATCHES), threading.Event()
+
+    def put(value):
+        while not stop.is_set():
+            try:
+                return ready.put(value, timeout=0.1)
+            except queue.Full:
+                pass
+
+    def work():
+        try:
+            for item in items:
+                if stop.is_set():
+                    return
+                put((make(item), None))
+            put((None, StopIteration))
+        except BaseException as error:  # handed to the training loop
+            put((None, error))
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    try:
+        while True:
+            value, error = ready.get()
+            if error is StopIteration:
+                return
+            if error is not None:
+                raise error
+            yield value
+    finally:
+        stop.set()
+        thread.join()
 
 
 class TrajCLWrapper(nn.Module):
@@ -192,14 +217,24 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     queue_size = max(batch_size, min(MOCO_QUEUE_SIZE, len(train_trajs)))
     model = TrajCLWrapper(dual_attn_mod, moco_mod, cell_coords, cfg, queue_size=queue_size).to(dev)
 
+    def prepare(trajs):
+        return [PreparedTrajectory(traj, cellspace, cell2idx, unk_idx) for traj in trajs]
+
+    encoded = {}
+
+    def collection_batches(trajs, eval_bs=128):
+        """Evaluation inputs never change, so they are encoded once per collection."""
+        if id(trajs) not in encoded:
+            items = [(item, None) for item in prepare(trajs)]
+            encoded[id(trajs)] = trajs, [
+                _to_device(encode_batch(items[start : start + eval_bs], cellspace, unk_idx), dev)
+                for start in range(0, len(items), eval_bs)]
+        return encoded[id(trajs)][1]
+
     @torch.no_grad()
-    def encode_collection(trajs, eval_bs=128):
+    def encode_collection(trajs):
         model.eval()
-        chunks = []
-        for start in range(0, len(trajs), eval_bs):
-            c, sp, lens = _encode_view_batch(trajs[start : start + eval_bs], cellspace, cell2idx, unk_idx)
-            chunks.append(model.encode(c.to(dev), sp.to(dev), lens.to(dev)))
-        return torch.cat(chunks, dim=0)
+        return torch.cat([model.encode(*batch) for batch in collection_batches(trajs)], dim=0)
 
     @torch.no_grad()
     def evaluate_retrieval(queries, gallery, positives):
@@ -246,20 +281,22 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         limit=limit,
     )
 
-    def collate_train(batch):
-        v1 = [_aug_mask(t) for t in batch]
-        v2 = [_aug_subset(t) for t in batch]
-        return _encode_view_batch(v1, cellspace, cell2idx, unk_idx) + _encode_view_batch(
-            v2, cellspace, cell2idx, unk_idx
-        )
+    prepared = prepare(train_trajs)
+
+    def make_batch(indices):
+        # Runs in the prefetch thread, the only user of the random module during training.
+        items = [prepared[i] for i in indices]
+        v1 = [(item, _aug_mask(len(item.cells))) for item in items]
+        v2 = [(item, _aug_subset(len(item.cells))) for item in items]
+        return encode_batch(v1, cellspace, unk_idx) + encode_batch(v2, cellspace, unk_idx)
 
     drop_last = len(train_trajs) > batch_size
     train_loader = DataLoader(
-        train_trajs,
+        range(len(prepared)),
         batch_size=batch_size,
         shuffle=True,
         drop_last=drop_last,
-        collate_fn=collate_train,
+        collate_fn=list,
     )
 
     optimizer = torch.optim.Adam(model.parameters(), lr=TRAJCL_LR, weight_decay=TRAJCL_WEIGHT_DECAY)
@@ -275,10 +312,9 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
 
     for epoch in range(epochs):
         model.train()
-        for c1, sp1, l1, c2, sp2, l2 in train_loader:
-            logits, labels = model.forward_contrastive(
-                c1.to(dev), sp1.to(dev), l1.to(dev), c2.to(dev), sp2.to(dev), l2.to(dev)
-            )
+        # The order is drawn here, so the thread never touches the torch generator.
+        for batch in _prefetch(make_batch, list(train_loader)):
+            logits, labels = model.forward_contrastive(*_to_device(batch, dev))
             loss = model.clmodel.loss(logits, labels)
             step(optimizer, loss)
         scheduler.step()

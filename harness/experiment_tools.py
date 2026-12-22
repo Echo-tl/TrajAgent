@@ -128,6 +128,9 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
         if limit is not None:
             effective_overrides = dict(parent.overrides or {}) if parent_mode == "best_overall" else {}
             effective_overrides.update({change["parameter"]: change["after"] for change in changes})
+        if getattr(state, "dry_run", False):
+            # Policy comparison only needs the validated decision here. Scoring happens separately.
+            return ToolResult(summary="Validated without training.", data={"overrides": effective_overrides})
         return run_experiment(overrides=effective_overrides, parent=parent)
 
     def try_augmentation(action):

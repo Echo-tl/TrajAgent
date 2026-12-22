@@ -118,3 +118,45 @@ def test_only_winner_passed_to_sealed_inference(tmp_path):
     sequence.score(harness, suite, case, tmp_path)
     assert calls[0]["experiments"] == ["exp-002"]
     assert calls[0]["final"] is True
+
+
+@pytest.mark.parametrize("ablation, memory, expected", [
+    (False, {"entries": [1]}, None), (True, None, None), (True, {"entries": [1]}, ["A", "C"])])
+def test_unchanged_policy_skips_repeated_searches(tmp_path, monkeypatch, ablation, memory, expected):
+    """The same policy is never searched twice. Only a changed memory still needs a comparison."""
+    from harness.profile import load_catalog
+    model = "TrajBERT"
+    task = TaskSpec(model=model, dataset="porto", city="Porto", mode="po", metric_name="MAE",
+                    higher_is_better=False, task=load_catalog()["models"][model]["task"])
+    args = SimpleNamespace(data_root=tmp_path, pilot=False, llm_model="offline", llm_tool_mode="auto", llm_extra_body={})
+    source = sequence.source_dir(tmp_path, task)
+    source.mkdir(parents=True)
+    np.savez(source / "TrajBERT_porto_train.npz", traj=np.zeros((100, 2, 4)))
+    np.savez(source / "TrajBERT_porto_test.npz", traj=np.zeros((10, 2, 4)))
+    suites = sequence.suites(args, task)
+    folder = tmp_path / "workflow"
+    save_suite_paths(folder, suites)
+    policy = OptimizerPolicy(policy_version="same").model_dump(mode="json")
+    protocol = dict(suites=[s.model_dump(mode="json") for s in suites[1:]], source=harness_source(),
+                    endpoint_hash=digest_json("example"), device=None)
+    snapshots = dict(initial_policy=policy, frozen_policy=policy, initial_memory=None, frozen_memory=memory,
+                     protocol=protocol, final_suite=suites[-1].model_dump(mode="json"))
+    for name, value in snapshots.items():
+        write_json(folder / (name + ".json"), value)
+    write_json(folder / "workflow.json", dict(
+        completed=True, final_test_run=False, initial_policy="same", active_policy="same",
+        freeze={name: digest_json(value) for name, value in snapshots.items()}))
+    arms = []
+
+    def fake(options, _):
+        arms.append(options.output_dir.name)
+        return {"cases": [{"seed": s, "status": "done", "test_metrics": {"MAE": len(arms)}}
+                          for s in (100, 101, 102)]}, options.output_dir
+    monkeypatch.setattr(final, "evaluate_suite", fake)
+    result = final.evaluate(SimpleNamespace(ablation=ablation, workflow=folder / "workflow.json",
+                                            data_root=tmp_path, llm_base_url="example"))
+    if expected is None:
+        assert result == {"skipped": "unchanged_policy"} and not arms and not (folder / "final").exists()
+    else:
+        assert arms == expected and result["reused_arms"] == {"B": "A", "D": "C"}
+        assert result["paired_gains"]["B_vs_A"]["mean"] == 0 and result["paired_gains"]["C_vs_A"]["mean"] == -1

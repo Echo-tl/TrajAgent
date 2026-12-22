@@ -36,17 +36,16 @@ def read_validation_query_ids(path: Path) -> List[int]:
     return ids
 
 
-def _coords_to_mercator(coords: Sequence[Sequence[float]]) -> List[List[float]]:
-    points = []
-    for pair in coords[:MAX_TRAJ_LEN]:
-        lon, lat = float(pair[0]), float(pair[1])
-        if not (math.isfinite(lon) and math.isfinite(lat)):
-            raise ValueError("Non-finite GPS coordinate in TrajCL input.")
-        x, y = lonlat2meters(lon, lat)
-        points.append([x, y])
-    if len(points) < 2:
+def _coords_to_mercator(coords: Sequence[Sequence[float]]) -> np.ndarray:
+    """lonlat2meters for a whole trajectory."""
+    pairs = np.array([pair[:2] for pair in coords[:MAX_TRAJ_LEN]], dtype=np.float64).reshape(-1, 2)
+    if not np.isfinite(pairs).all():
+        raise ValueError("Non-finite GPS coordinate in TrajCL input.")
+    if len(pairs) < 2:
         raise ValueError("TrajCL trajectory must contain at least 2 points.")
-    return points
+    sine = np.sin(np.clip(pairs[:, 1], -85.0, 85.0) * 0.017453292519943295)
+    return np.stack([6378137.0 * (pairs[:, 0] * 0.017453292519943295),
+                     3189068.5 * np.log((1.0 + sine) / (1.0 - sine))], axis=1)
 
 
 def read_train_trajectories(path: Path, limit: Optional[int] = None) -> List[List[List[float]]]:
@@ -132,12 +131,10 @@ def read_retrieval_split(
 
 def fit_cellspace_bounds(train_trajs: Sequence[Sequence[Sequence[float]]]) -> Tuple[float, float, float, float]:
     """Compute Mercator bounding box strictly from training trajectories."""
-    xs = [pt[0] for traj in train_trajs for pt in traj]
-    ys = [pt[1] for traj in train_trajs for pt in traj]
-    x_min = min(xs) - CELLSPACE_BUFFER
-    y_min = min(ys) - CELLSPACE_BUFFER
-    x_max = max(xs) + CELLSPACE_BUFFER
-    y_max = max(ys) + CELLSPACE_BUFFER
+    low = np.min([np.min(traj, axis=0) for traj in train_trajs], axis=0)
+    high = np.max([np.max(traj, axis=0) for traj in train_trajs], axis=0)
+    x_min, y_min = (float(v) - CELLSPACE_BUFFER for v in low)
+    x_max, y_max = (float(v) + CELLSPACE_BUFFER for v in high)
     return x_min, y_min, x_max, y_max
 
 
@@ -191,15 +188,72 @@ def generate_spatial_features(src: Sequence[Sequence[float]], cellspace) -> np.n
     return feats
 
 
+def clamped_cells(src, cellspace) -> Tuple[np.ndarray, np.ndarray]:
+    """Clamped points and the cell of every point."""
+    eps_x = max(1e-6, (cellspace.x_max - cellspace.x_min) * 1e-9)
+    eps_y = max(1e-6, (cellspace.y_max - cellspace.y_min) * 1e-9)
+    xy = np.asarray(src, dtype=np.float64)
+    x = np.minimum(np.maximum(xy[:, 0], cellspace.x_min), cellspace.x_max - eps_x)
+    y = np.minimum(np.maximum(xy[:, 1], cellspace.y_min), cellspace.y_max - eps_y)
+    ix = (x - cellspace.x_min).astype(np.int64) // cellspace.x_unit
+    iy = (y - cellspace.y_min).astype(np.int64) // cellspace.y_unit
+    return np.stack([x, y], axis=1), ix * cellspace.y_size + iy
+
+
+class PreparedTrajectory:
+    """Clamped points and their cells. Both depend on single points, so any subset of a trajectory can reuse them."""
+    __slots__ = ("points", "cells", "vocab")
+
+    def __init__(self, src, cellspace, cell2idx, unk_idx):
+        self.points, self.cells = clamped_cells(src, cellspace)
+        self.vocab = np.fromiter((cell2idx.get(int(c), unk_idx) for c in self.cells), np.int64, len(self.cells))
+
+
+def encode_batch(items, cellspace, unk_idx):
+    """Encode (PreparedTrajectory, kept point indices or None) pairs into padded (L, B) cells and (L, B, 4) features.
+
+    Same values as merc2cell_clamped followed by generate_spatial_features, computed for the whole batch at once.
+    """
+    points, cells, vocab, sizes = [], [], [], []
+    for item, keep in items:
+        points.append(item.points if keep is None else item.points[keep])
+        cells.append(item.cells if keep is None else item.cells[keep])
+        vocab.append(item.vocab if keep is None else item.vocab[keep])
+        sizes.append(len(cells[-1]))
+    points, cells, vocab = map(np.concatenate, (points, cells, vocab))
+    batch = np.repeat(np.arange(len(sizes)), sizes)
+    # Consecutive points in the same cell collapse into the first one.
+    fresh = np.ones(len(cells), dtype=bool)
+    fresh[1:] = (cells[1:] != cells[:-1]) | (batch[1:] != batch[:-1])
+    points, vocab, batch = points[fresh], vocab[fresh], batch[fresh]
+    lengths = np.bincount(batch, minlength=len(sizes))
+    row = np.arange(len(batch)) - np.repeat(np.cumsum(lengths) - lengths, lengths)
+
+    feats = np.zeros((len(batch), 4), dtype=np.float32)
+    feats[:, 0] = (points[:, 0] - cellspace.x_min) / max(1e-6, cellspace.x_max - cellspace.x_min)
+    feats[:, 1] = (points[:, 1] - cellspace.y_min) / max(1e-6, cellspace.y_max - cellspace.y_min)
+    inner = np.flatnonzero((row > 0) & (row < lengths[batch] - 1))
+    if len(inner):
+        before, after = points[inner - 1] - points[inner], points[inner + 1] - points[inner]
+        dist = 0.5 * (np.hypot(before[:, 0], before[:, 1]) + np.hypot(after[:, 0], after[:, 1]))
+        radian = math.pi - np.arctan2(before[:, 0], before[:, 1]) + np.arctan2(after[:, 0], after[:, 1])
+        feats[inner, 2] = dist / (LOCAL_MASK_SIDELEN / 1.414)
+        feats[inner, 3] = 1.0 - np.abs(radian) / math.pi
+
+    keep = row < MAX_TRAJ_LEN
+    lengths = np.minimum(lengths, MAX_TRAJ_LEN)
+    padded = np.full((int(lengths.max()), len(sizes)), unk_idx, dtype=np.int64)
+    spatial = np.zeros((*padded.shape, 4), dtype=np.float32)
+    padded[row[keep], batch[keep]] = vocab[keep]
+    spatial[row[keep], batch[keep]] = feats[keep]
+    return padded, spatial, lengths.astype(np.int64)
+
+
 def build_cell_vocab(
     train_trajs: Sequence[Sequence[Sequence[float]]], cellspace
 ) -> Tuple[Dict[int, int], np.ndarray]:
     """Build compact cell vocabulary strictly on training trajectories and return normalized 2D cell coordinates."""
-    seen = set()
-    for traj in train_trajs:
-        cells, _ = merc2cell_clamped(traj, cellspace)
-        seen.update(cells)
-    ordered = sorted(seen)
+    ordered = np.unique(np.concatenate([clamped_cells(traj, cellspace)[1] for traj in train_trajs])).tolist()
     cell2idx = {cid: idx for idx, cid in enumerate(ordered)}
     coords = np.zeros((len(ordered) + 1, 2), dtype=np.float32)
     x_denom = max(1.0, float(cellspace.x_size - 1))

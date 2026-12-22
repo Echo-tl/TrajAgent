@@ -52,7 +52,7 @@ GeoLife 常规策略演进的诊断和配对使用 50 轮上限。完成至少 1
 
 ## 四、在 TrajAgent 中运行
 
-使用官方源码提交 `276fdee9acf37db81fa5330421dd81b8dc2fc282`。默认查找与 TrajAgent 同级的 `TrajGPT-upstream`，也可设置环境变量 `TRAJGPT_SOURCE` 指向官方 checkout。训练需要支持 `torch.optim.Adafactor` 的 PyTorch。
+使用官方源码提交 `276fdee9acf37db81fa5330421dd81b8dc2fc282`。源码已随仓库放在 `UniEnv/model_lib/TrajGPT`，也可设置环境变量 `TRAJGPT_SOURCE` 指向其他 checkout。训练需要支持 `torch.optim.Adafactor` 的 PyTorch。
 
 准备 `train.csv`、`val.csv` 和 `test.csv`，放在 `dataset/input_format/geolife/TrajGPT`（Porto 使用 `porto/TrajGPT`）。三个文件使用相同表头。
 

@@ -23,7 +23,7 @@ TIME_LOSS_WEIGHT = 10.0
 
 
 def _load_upstream_model_module():
-    default = Path(__file__).resolve().parents[2] / "GETNext-upstream"
+    default = Path(__file__).resolve().parents[1] / "UniEnv/model_lib/GETNext"
     upstream = Path(os.environ.get("GETNEXT_SOURCE", default)).resolve()
     model_file = upstream / "model.py"
     if not model_file.is_file():
@@ -36,28 +36,29 @@ def _load_upstream_model_module():
     return module
 
 
-def _collate_sessions(batch):
-    bs = len(batch)
-    lengths = [len(item[1]) for item in batch]
-    max_len = max(lengths)
-    user_idx = torch.tensor([item[0] for item in batch], dtype=torch.long)
-    in_poi = torch.zeros((bs, max_len), dtype=torch.long)
-    in_time = torch.zeros((bs, max_len), dtype=torch.float32)
-    in_cat = torch.zeros((bs, max_len), dtype=torch.long)
-    out_poi = torch.full((bs, max_len), -1, dtype=torch.long)
-    out_time = torch.full((bs, max_len), -1.0, dtype=torch.float32)
-    out_cat = torch.full((bs, max_len), -1, dtype=torch.long)
-    seq_lens = torch.tensor(lengths, dtype=torch.long)
+class SessionTensors:
+    """All sessions padded once on the training device, so a batch is only an index operation."""
 
-    for i, item in enumerate(batch):
-        length = lengths[i]
-        in_poi[i, :length] = torch.tensor(item[1], dtype=torch.long)
-        in_time[i, :length] = torch.tensor(item[2], dtype=torch.float32)
-        in_cat[i, :length] = torch.tensor(item[3], dtype=torch.long)
-        out_poi[i, :length] = torch.tensor(item[4], dtype=torch.long)
-        out_time[i, :length] = torch.tensor(item[5], dtype=torch.float32)
-        out_cat[i, :length] = torch.tensor(item[6], dtype=torch.long)
-    return user_idx, in_poi, in_time, in_cat, out_poi, out_time, out_cat, seq_lens
+    def __init__(self, sessions, device):
+        self.lengths = [len(item[1]) for item in sessions]
+        shape = (len(sessions), max(self.lengths, default=0))
+        row = np.repeat(np.arange(len(sessions)), self.lengths)
+        column = np.concatenate([np.arange(n) for n in self.lengths]) if sessions else row
+        self.columns = []
+        for field, dtype, padding in ((1, np.int64, 0), (2, np.float32, 0), (3, np.int64, 0),
+                                      (4, np.int64, -1), (5, np.float32, -1), (6, np.int64, -1)):
+            values = np.full(shape, padding, dtype=dtype)
+            if sessions:
+                values[row, column] = np.concatenate([np.asarray(item[field], dtype=dtype) for item in sessions])
+            self.columns.append(torch.from_numpy(values).to(device))
+        self.users = torch.tensor([item[0] for item in sessions], dtype=torch.long, device=device)
+        self.last = torch.tensor(self.lengths, dtype=torch.long, device=device) - 1
+
+    def batch(self, indices):
+        """User index, six (B, L) columns padded to the longest session of the batch, last positions."""
+        longest = max(self.lengths[i] for i in indices)
+        index = torch.tensor(indices, dtype=torch.long, device=self.users.device)
+        return self.users[index], *(c[index, :longest] for c in self.columns), self.last[index]
 
 
 class GETNextWrapper(nn.Module):
@@ -75,6 +76,7 @@ class GETNextWrapper(nn.Module):
                 f"GETNext combined embedding size ({embed_size}) must be divisible by {TRANSFORMER_NHEAD}."
             )
         self.num_pois = num_pois
+        self.masks = {}
         self.poi_embed_model = upstream.GCN(ninput=nfeat, nhid=GCN_NHID, noutput=poi_dim, dropout=GCN_DROPOUT)
         self.node_attn_model = upstream.NodeAttnMap(in_features=nfeat, nhid=NODE_ATTN_NHID, use_mask=False)
         self.user_embed_model = upstream.UserEmbeddings(num_users, user_dim)
@@ -100,28 +102,17 @@ class GETNextWrapper(nn.Module):
         wh2 = torch.matmul(wh, self.node_attn_model.a[nhid:, :])
         return poi_embeddings, wh1, wh2
 
-    def graph_attention_rows(self, src_pois, wh1, wh2, csr_row_ptr, adj_cols, adj_vals):
+    def graph_attention_rows(self, src_pois, wh1, wh2, row_ptr, adj_cols, adj_vals):
         """Exact equivalent of NodeAttnMap(X, A)[src_pois, :] without materializing the N x N matrix."""
         m = src_pois.shape[0]
-        device = wh1.device
         e = self.node_attn_model.leakyrelu(wh1[src_pois] + wh2.T)  # (M, num_pois)
-        a_rows = torch.ones((m, self.num_pois), dtype=e.dtype, device=device)
-        src_cpu = src_pois.detach().cpu().numpy()
-        row_ids = []
-        col_ids = []
-        vals = []
-        for idx, u in enumerate(src_cpu):
-            start = int(csr_row_ptr[u])
-            end = int(csr_row_ptr[u + 1])
-            if end > start:
-                row_ids.append(np.full(end - start, idx, dtype=np.int64))
-                col_ids.append(adj_cols[start:end])
-                vals.append(adj_vals[start:end])
-        if row_ids:
-            r_t = torch.from_numpy(np.concatenate(row_ids)).to(device=device, dtype=torch.long)
-            c_t = torch.from_numpy(np.concatenate(col_ids)).to(device=device, dtype=torch.long)
-            v_t = torch.from_numpy(np.concatenate(vals)).to(device=device, dtype=e.dtype)
-            a_rows.index_put_((r_t, c_t), v_t, accumulate=True)
+        a_rows = torch.ones((m, self.num_pois), dtype=e.dtype, device=e.device)
+        start = row_ptr[src_pois]
+        counts = row_ptr[src_pois + 1] - start
+        rows = torch.repeat_interleave(counts)
+        # Position of every edge in the CSR arrays: row start plus the offset inside the row.
+        edges = torch.arange(len(rows), device=e.device) + (start - counts.cumsum(0) + counts)[rows]
+        a_rows.index_put_((rows, adj_cols[edges]), adj_vals[edges].to(e.dtype), accumulate=True)
         return e * a_rows
 
     def forward_sequence(self, user_idx, in_poi, in_time, in_cat, poi_embeddings):
@@ -137,7 +128,9 @@ class GETNextWrapper(nn.Module):
             self.embed_fuse_model2.fuse_embed(torch.cat((t_emb, c_emb), dim=-1))
         )
         src = torch.cat((f1, f2), dim=-1).transpose(0, 1)  # (L, B, D)
-        src_mask = self.seq_model.generate_square_subsequent_mask(seq_len).to(src.device)
+        if seq_len not in self.masks:
+            self.masks[seq_len] = self.seq_model.generate_square_subsequent_mask(seq_len).to(src.device)
+        src_mask = self.masks[seq_len]
         out_poi, out_time, out_cat = self.seq_model(src, src_mask)
         return out_poi.transpose(0, 1), out_time.transpose(0, 1), out_cat.transpose(0, 1)
 
@@ -168,9 +161,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     adj_sparse = torch.sparse_coo_tensor(
         indices, values, size=(graph["num_pois"], graph["num_pois"]), device=dev, dtype=torch.float32
     ).coalesce()
-    csr_row_ptr = graph["csr_row_ptr"]
-    adj_cols = graph["adj_cols"]
-    adj_vals = graph["adj_vals"]
+    csr_row_ptr, adj_cols, adj_vals = (torch.from_numpy(graph[k]).to(dev) for k in ("csr_row_ptr", "adj_cols", "adj_vals"))
 
     model = GETNextWrapper(
         upstream,
@@ -182,28 +173,22 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     ).to(dev)
 
     batch_size = int(cfg["batch"])
-    train_loader = DataLoader(encoded_train, batch_size=batch_size, shuffle=True, collate_fn=_collate_sessions)
-    val_loader = DataLoader(encoded_val, batch_size=batch_size, shuffle=False, collate_fn=_collate_sessions)
+    train_tensors, val_tensors = SessionTensors(encoded_train, dev), SessionTensors(encoded_val, dev)
+    # The loader only draws the order.
+    train_loader = DataLoader(range(len(encoded_train)), batch_size=batch_size, shuffle=True, collate_fn=list)
 
     @torch.no_grad()
-    def evaluate(loader):
+    def evaluate(sessions):
         model.eval()
         poi_embeddings, wh1, wh2 = model.encode_graph(node_x, adj_sparse)
-        hit1 = hit5 = hit10 = 0
-        mrr_sum = 0.0
-        total = 0
+        results = []
+        total = len(sessions.lengths)
         top_k = min(10, graph["num_pois"])
-        for user_idx, in_poi, in_time, in_cat, out_poi, _, _, seq_lens in loader:
-            user_idx = user_idx.to(dev)
-            in_poi = in_poi.to(dev)
-            in_time = in_time.to(dev)
-            in_cat = in_cat.to(dev)
-            out_poi = out_poi.to(dev)
-            seq_lens = seq_lens.to(dev)
-
+        # A DataLoader also draws one number from the global generator, which later shuffles depend on.
+        for indices in DataLoader(range(total), batch_size=batch_size, collate_fn=list):
+            user_idx, in_poi, in_time, in_cat, out_poi, _, _, last_pos = sessions.batch(indices)
             out_poi_logits, _, _ = model.forward_sequence(user_idx, in_poi, in_time, in_cat, poi_embeddings)
-            b_idx = torch.arange(len(seq_lens), device=dev)
-            last_pos = seq_lens - 1
+            b_idx = torch.arange(len(indices), device=dev)
             last_src_pois = in_poi[b_idx, last_pos]
             last_targets = out_poi[b_idx, last_pos]
             last_logits = out_poi_logits[b_idx, last_pos] + model.graph_attention_rows(
@@ -211,16 +196,15 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             )
             top_indices = last_logits.topk(top_k, dim=-1).indices
             target_col = last_targets.unsqueeze(1)
-            hit1 += (top_indices[:, :1] == target_col).any(dim=1).sum().item()
-            hit5 += (top_indices[:, :min(5, top_k)] == target_col).any(dim=1).sum().item()
-            hit10 += (top_indices == target_col).any(dim=1).sum().item()
-
+            hits = top_indices == target_col
             target_scores = last_logits.gather(1, target_col)
             ranks = (last_logits > target_scores).sum(dim=1).float() + 1.0
-            mrr_sum += (1.0 / ranks).sum().item()
-            total += len(seq_lens)
+            results.append(torch.stack([hits[:, :1].sum().float(), hits[:, :5].sum().float(), hits.sum().float(),
+                                        (1.0 / ranks).sum()]))
         if total == 0:
             raise ValueError("GETNext evaluation split has zero valid samples.")
+        # One transfer for the whole pass instead of four per batch.
+        hit1, hit5, hit10, mrr_sum = (sum(column) for column in zip(*torch.stack(results).tolist()))
         acc5 = hit5 / total
         return {
             "Acc@5": acc5,
@@ -239,9 +223,8 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             )
             if not encoded_test:
                 raise ValueError("GETNext test split has no sequences covered by training users and POIs.")
-            test_loader = DataLoader(encoded_test, batch_size=batch_size, shuffle=False, collate_fn=_collate_sessions)
-            return evaluate(test_loader)
-        return evaluate(val_loader)
+            return evaluate(SessionTensors(encoded_test, dev))
+        return evaluate(val_tensors)
 
     optimizer = torch.optim.Adam(model.parameters(), lr=float(cfg["lr"]), weight_decay=float(cfg["weight_decay"]))
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.1, patience=2)
@@ -256,20 +239,13 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
 
     for epoch in range(epochs):
         model.train()
-        for user_idx, in_poi, in_time, in_cat, out_poi, out_time, out_cat, _ in train_loader:
-            user_idx = user_idx.to(dev)
-            in_poi = in_poi.to(dev)
-            in_time = in_time.to(dev)
-            in_cat = in_cat.to(dev)
-            out_poi = out_poi.to(dev)
-            out_time = out_time.to(dev)
-            out_cat = out_cat.to(dev)
-
+        for indices in train_loader:
+            user_idx, in_poi, in_time, in_cat, out_poi, out_time, out_cat, _ = train_tensors.batch(indices)
             poi_embeddings, wh1, wh2 = model.encode_graph(node_x, adj_sparse)
             out_poi_logits, out_time_pred, out_cat_logits = model.forward_sequence(
                 user_idx, in_poi, in_time, in_cat, poi_embeddings
             )
-            valid = out_poi != -1
+            valid = (out_poi != -1).nonzero(as_tuple=True)
             src_pois_valid = in_poi[valid]
             adj_logits = out_poi_logits[valid] + model.graph_attention_rows(
                 src_pois_valid, wh1, wh2, csr_row_ptr, adj_cols, adj_vals
@@ -280,7 +256,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             loss = loss_poi + TIME_LOSS_WEIGHT * loss_time + loss_cat
             step(optimizer, loss)
 
-        metrics = evaluate(val_loader)
+        metrics = evaluate(val_tensors)
         scheduler.step(metrics["Acc@5"])
         history.append(metrics)
         if metrics["Acc@5"] > best_score:
@@ -304,8 +280,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         encoded_test = encode_sessions(
             test_sessions, graph["user2idx"], graph["poi2idx"], graph["poi2cat"], strict_train=False
         )
-        test_loader = DataLoader(encoded_test, batch_size=batch_size, shuffle=False, collate_fn=_collate_sessions)
-        save("test", evaluate(test_loader))
+        save("test", evaluate(SessionTensors(encoded_test, dev)))
     save(
         "split_info",
         {

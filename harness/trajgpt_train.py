@@ -14,7 +14,7 @@ from .trajgpt_data import effective_epochs, read_visits
 
 
 def train(data, cfg, device, weights, *, checkpoint=None, final=False):
-    default = Path(__file__).resolve().parents[2] / "TrajGPT-upstream"
+    default = Path(__file__).resolve().parents[1] / "UniEnv/model_lib/TrajGPT"
     upstream = Path(os.environ.get("TRAJGPT_SOURCE", default)).resolve()
     if not (upstream / "modules/model.py").is_file():
         raise ValueError(f"TrajGPT checkout missing at {upstream}. Set TRAJGPT_SOURCE to its root.")

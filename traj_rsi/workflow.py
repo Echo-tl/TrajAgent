@@ -13,6 +13,8 @@ from harness.selection import RunnableSelection, select_from_query
 from harness.state import write_json
 from .__main__ import agent_report
 from .diagnosis import identify_patterns, report_runs
+from .crr import settings as same_state_settings
+from harness.shared_baseline import BaselinePool
 from .evolution import DEFAULT_CANDIDATES_PER_ROUND, cycle, parse_args, save_suite_paths
 from .strategy import Gate, check_suite_roles
 from .task_memory import TaskMemory
@@ -136,6 +138,21 @@ def prepare_suites(args, task):
     return evolve, evolve, final
 
 
+def comparison_mode(args, suites):
+    """Same-state comparison is the default for nested PO studies that share one outer partition."""
+    from eval_harness.sequence import nested_validation
+    supported = (suites[0] == suites[1] and suites[1].mode == "po" and not args.pilot
+                 and not getattr(args, "shared_evolve", False)
+                 and (suites[1].model == "MulT-TTE" or nested_validation(suites[1])))
+    chosen = getattr(args, "comparison", None)
+    if chosen is None:
+        return "crr" if supported and not getattr(args, "fork_audit", False) else "full"
+    if chosen == "crr" and (not supported or getattr(args, "fork_audit", False)):
+        raise ValueError("--comparison crr needs a nested PO study without --pilot, --shared-evolve, "
+                         "--separate-evolve or --fork-audit.")
+    return chosen
+
+
 def diagnose(report, directory, suite, output):
     if (report["suite_purpose"] != "diagnosis" or report["llm_model"] != suite.llm_model
             or report["suite_config_sha256"] != digest_json(suite.model_dump(mode="json"))
@@ -172,6 +189,14 @@ def run_workflow(args):
         return 1
     suites = prepare_suites(args, result.selection)
     from eval_harness import sequence
+    comparison = comparison_mode(args, suites)
+    controls = read_json(args.controls) if getattr(args, "controls", None) else None
+    if controls and comparison != "crr":
+        raise ValueError("--controls requires the same-state comparison.")
+    rounds_requested = args.rounds if args.rounds is not None else 6 if comparison == "crr" else 2
+    parallel = getattr(args, "parallel", None)
+    if parallel is None:
+        parallel = 3 if comparison == "crr" and args.gpu_id is not None else 1
     porto = result.selection.model == "MulT-TTE"
     gate = Gate.for_model(result.selection.model)
     identity = {"candidates_per_round": CANDIDATES_PER_ROUND, "suites": [s.model_dump(mode="json") for s in suites[1:]],
@@ -180,6 +205,8 @@ def run_workflow(args):
     isolated = suites[0] != suites[1]
     targeted = not getattr(args, "shared_evolve", False)
     identity["targeted"] = targeted
+    if comparison == "crr":
+        identity["comparison"] = {"kind": "crr", **same_state_settings()}
     if isolated:
         identity["diagnosis"] = suites[0].model_dump(mode="json")
     if porto or sequence.nested_validation(suites[0]):
@@ -243,16 +270,20 @@ def run_workflow(args):
         suite=suite_paths["diagnosis"], backend="real", data_root=args.data_root,
         gpu_id=args.gpu_id, version=parent.policy_version, mock_fault=None, llm_model=args.llm_model,
         llm_base_url=args.llm_base_url, experience_retrieval=True, distilled_experiences=prior,
-        compare_to=None, output_dir=output / "diagnosis", save_weights=args.save_weights)
+        compare_to=None, output_dir=output / "diagnosis", save_weights=args.save_weights,
+        baseline_pool=BaselinePool() if comparison == "crr" else None, parallel=parallel)
     report, directory = evaluate_suite(options, parent)
     diagnosis = diagnose(report, directory, suites[0], output)
     resolved = gate.resolve(report["cases"])
     write_json(output / "protocol.json", {**identity, "resolved_criteria": resolved.model_dump()})
     config = parse_args([*paths, "--diagnosis-report", str(diagnosis), "--backend", "real",
-                         "--output-dir", str(output), "--rounds", str(args.rounds),
+                         "--output-dir", str(output), "--rounds", str(rounds_requested),
                          "--experience-retrieval", "--auto-writeback", "--candidates-per-round", str(CANDIDATES_PER_ROUND)])
     config.fork_audit = getattr(args, "fork_audit", False)
     config.targeted = targeted
+    config.comparison, config.controls, config.parallel = comparison, controls, parallel
+    if comparison == "crr":
+        config.baseline_pool = options.baseline_pool
     config.evidence_archive = registry / "gated.evidence.json"
     config.initial_evaluation = directory / "report.json"
     config.resolved_criteria = resolved
@@ -261,6 +292,8 @@ def run_workflow(args):
     config.distilled_experiences = prior
     config.inherited_task = bool(shared and shared.source)
     def complete_pair(record):
+        if record.get("comparison") == "crr":
+            return record["any_case_completed"]
         for arm in ("reference_report", "candidate_report"):
             report = read_json(Path(record["decision_path"]).parent / record[arm])
             if not all(case["status"] == "done" for case in report["cases"]):
@@ -280,6 +313,9 @@ def run_workflow(args):
         config.checkpoint = checkpoint
     study, summary = cycle(config)
     rounds = summary["rounds"]
+    if controls:
+        print(f"Controls: {study / 'controls.json'}", flush=True)
+        return 0
 
     # Early stops after completed rounds (consecutive rejections, budget, no candidate) are normal outcomes.
     success = bool(rounds) and summary["stop_reason"] not in ("evaluation_failed", "interrupted") and all(
@@ -288,7 +324,9 @@ def run_workflow(args):
         last = Path(rounds[-1]["experience_writeback"]["path"])
         read_gated(last)
         write_json(memory, read_json(last))
-    if not rounds and summary["stop_reason"] in ("keep_policy", "no_pilot_improvement", "evidence_collected"):
+    if not rounds and summary["stop_reason"] in (
+            "keep_policy", "no_pilot_improvement", "evidence_collected",
+            *(("no_progress", "round_limit", "train_budget") if comparison == "crr" else ())):
         success = True
         if summary.get("experience_writeback"):
             last = Path(summary["experience_writeback"]["path"])
@@ -306,7 +344,7 @@ def run_workflow(args):
         files = ("initial_policy", "initial_memory", "frozen_policy", "frozen_memory", "protocol", "final_suite")
         freeze = {name: digest_json(read_json(output / (name + ".json"))) for name in files}
     weights = {}
-    if rounds:
+    if rounds and comparison != "crr":
         last = rounds[-1]
         arm = "candidate" if last["acceptance_status"] == "accepted" else "reference"
         folder = (Path(last["decision_path"]).parent / last[arm + "_report"]).parent
@@ -320,7 +358,7 @@ def run_workflow(args):
         "study": str(study / "study.json"), "initial_policy": parent.policy_version,
         "active_policy": summary["active_policy_version"], "rounds": len(rounds),
         "candidates_per_round": CANDIDATES_PER_ROUND, "candidate_audits": [str(study / p) for p in summary["candidate_audits"]],
-        "stop_reason": summary["stop_reason"], "completed": success,
+        "comparison": comparison, "stop_reason": summary["stop_reason"], "completed": success,
         "best_weights_by_case": weights, "final_test_run": False,
     })
     print(f"Workflow result: {output / 'workflow.json'}", flush=True)
