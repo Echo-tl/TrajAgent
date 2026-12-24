@@ -5,6 +5,21 @@
 - 不包括：DeepMove 自身的超参数（学习率、隐层维度等）。它们是 PO 阶段让 LLM 搜索的对象，不是 TrajRSI 框架的设定。
 - 「当前值来源」一栏说明这个值是怎么来的。目前**没有任何一个值经过敏感性实验校准**，都是开发时按经验设定的。
 
+## evolve 的 LLM Token 预算
+
+| 命令行参数 | 默认值 | 用途 |
+|---|---:|---|
+| `--inner-max-tokens` | 800 | 内层调参与探索首步的输出上限 |
+| `--diagnosis-max-tokens` | 16384 | 外层诊断的输出上限 |
+| `--proposer-max-tokens` | 32768 | 外层生成候选策略的输出上限 |
+| `--diagnosis-input-target` | 40000 | 诊断输入超过此估算值后，共享逐步决策的列名 |
+| `--proposer-input-target` | 48000 | 策略生成输入超过此估算值后，共享逐步决策的列名 |
+| `--context-window` | 131072 | 本地预检使用的总窗口，按实际服务配置设置 |
+
+也可在 `--llm-extra-body` 的 `token_budget` 对象内用下划线形式指定，命令行独立参数优先。原有 `max_tokens` 仅作为内层默认值。预检使用本地近似估算，不能扩大服务端窗口。输入目标是压缩触发点，超过目标仍保留全部入选决策。预检会为分词误差留余量，必要时下调本次输出上限。可用空间过小时会明确报错。
+
+外层返回 `finish_reason=length` 后，程序在原有尝试次数内用相同证据请求简短 JSON。官方 DeepSeek 接口在该次重试关闭思考模式。诊断最多尝试两次，策略生成默认最多尝试三次。查看 `llm_calls.jsonl` 的 `token_budget`、`response.usage` 和 `retry_reason`，或查看 `study.json` 的 `outer_token_usage` 分轮统计。接口缺失用量的次数单列为 `missing_usage`。
+
 ## 一、总览
 
 | 类别 | 数量 | 论文优先级 |

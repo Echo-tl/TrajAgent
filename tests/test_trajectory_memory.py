@@ -25,12 +25,14 @@ def test_retrieve_rejected_and_isolate_protocols(workspace, monkeypatch):
                   suite_purpose="diagnosis", llm_model="offline", backend="mock", version="v1")
     path = workspace / "report.json"
     db = workspace / "memory.sqlite3"
-    memory = tm.TrajectoryMemory(db, suite, report, 1)
+    memory = tm.TrajectoryMemory(db, suite, report)
 
     def extract(root, case, *args):
         return [dict(evaluation_id=report["evaluation_id"], scope=memory.task, suite_purpose="diagnosis", partition_sha256="P",
                      seed=int(case), stage="optimize_po", turn=1, tool="po", effective_changes=[],
-                     augmentation=None, outcome="improved", gain=1)]
+                     augmentation=None, outcome="improved", gain=1,
+                     experience_feedback=[dict(experience_id="lesson", agent_cited=case == "10",
+                         action_matches=True, experience_type="positive", feedback="adopted_improved")])]
 
     monkeypatch.setattr(tm, "extract_run", extract)
 
@@ -43,36 +45,36 @@ def test_retrieve_rejected_and_isolate_protocols(workspace, monkeypatch):
         return memory.record(path, study, index, role, False)
 
     first = record(1, [4, 3])
-    assert memory.groups(first)[0]["category"] == "Positive"
-    mixed = record(2, [5, 3])
-    assert memory.groups(mixed)[0]["category"] == "Contrastive"
-    assert not memory.groups(mixed)[0]["history"]
-    current = record(3, [5, 5])
-    group = memory.groups(current)[0]
-    assert group["category"] == "Negative"
-    assert [(h["seed"], h["round_index"], h["accepted"]) for h in group["history"]] == [(10, 1, 0), (11, 2, 0)]
-    assert len(group["pairs"]) == 2
-    assert not memory.groups(first)[0]["history"]  # No future evidence.
+    assert [r["gain"] for r in memory.groups(first)[0]["current"]] == [1, 2]
+    current = record(2, [5, 3])
+    usage = memory.experience_usage()["lesson"]
+    assert usage["injections"] == 2 and usage["citations"] == usage["cited_matches"] == 1
+    assert usage["mean_cited_match_gain"] == 1
+    assert memory.experience_usage()["lesson"] == usage
+    assert len(memory.groups(current)[0]["history"]) == 2
     later = record(1, [None, 5], "second")
-    assert memory.groups(later)[0]["category"] == "Incomplete"
-    assert memory.groups(later)[0]["history"][0]["study"] == "first"
-    assert tm.TrajectoryMemory(db, suite, report, 3).groups(later)[0]["history"] == []
+    assert not memory.groups(later)[0]["history"]
     ref = record(4, [3, 3], role="reference")
-    assert all(r["reward"] is None for r in memory.groups(ref)[0]["current"])
+    assert all(r["rank"] is None for r in memory.groups(ref)[0]["current"])
     cand = record(4, [1, 5])
     for evaluation in (ref, cand):
         paired = memory.groups(evaluation)[0]
         assert paired["category"] == "Paired"
         assert [c["policy_gain"] for c in paired["comparisons"]] == [2, -2]
-        assert [r["reward"] for r in paired["current"]] == ([0, 1] if evaluation == ref else [1, 0])
+        assert [r["rank"] for r in paired["current"]] == ([2, 1] if evaluation == ref else [1, 2])
     assert paired["current"][0]["relative_gain"] == pytest.approx(0.8)
+    record(5, [3, 3], role="reference")
+    tied = record(5, [3, 3.000001])
+    rows = memory.groups(tied)[0]["current"]
+    assert [r["rank"] for r in rows] == [1, 2]
+    assert rows[1]["paired_gain"] == pytest.approx(-0.000001)
     report["suite_purpose"] = "final_test"
     with pytest.raises(ValueError):
         record(4, [4, 4])
     report["suite_purpose"] = "diagnosis"
     suite.model = "TERI"
     report["suite_config_sha256"] = digest_json(suite.model_dump("json"))
-    assert tm.TrajectoryMemory(db, suite, report, 1).groups(current) == []
+    assert tm.TrajectoryMemory(db, suite, report).groups(current) == []
     with pytest.raises(ValueError):
         record(5, [4, 4])
 
@@ -86,13 +88,6 @@ def test_best_gain(sign):
     assert tm.action_sequence(steps) == tm.action_sequence(rows)
 
 
-def test_pair_labels():
-    ref = dict(score=3, baseline=1, delta=1)
-    assert tm.pair_labels(ref, dict(ref, score=5), True) == ((0, "loss"), (1, "win"))
-    assert tm.pair_labels(ref, dict(ref, score=4), True) == ((None, "neutral"),) * 2
-    assert tm.pair_labels(ref, dict(ref, score=5, baseline=4), True) == ((None, "unreliable"),) * 2
-
-
 def test_diagnosis_fallback(monkeypatch, workspace):
     memory = SimpleNamespace(groups=lambda _: [{"category": "Negative"}], task={}, delta=1)
     monkeypatch.setattr(tm, "call_proposer_llm", lambda *a, **kw: "invalid")
@@ -104,7 +99,7 @@ def test_diagnosis_fallback(monkeypatch, workspace):
 def test_diagnosis_retries_truncation_and_normalizes_list(monkeypatch, workspace):
     budgets = []
     def respond(messages, **kwargs):
-        budgets.append(kwargs["extra_body"]["max_tokens"])
+        budgets.append(kwargs["context"]["retry_reason"])
         if len(budgets) == 1:
             return "Truncated response (finish_reason=length)."
         return json.dumps(dict(problem="p", observation="obs", hypothesis="h",
@@ -115,7 +110,7 @@ def test_diagnosis_retries_truncation_and_normalizes_list(monkeypatch, workspace
     monkeypatch.setattr(tm, "comparison_report", lambda _: ("report", {}, {"I1"}))
     memory = SimpleNamespace(groups=lambda _: [{}], task={}, delta=1)
     result = tm.diagnose_rollouts(memory, "run", "offline", None, {}, workspace, 1)
-    assert budgets == [8192, 12288]
+    assert budgets == [None, "Output truncated"]
     assert result["diagnosis"]["suggested_strategy"] == "compare then refine"
     assert result["diagnosis_errors"] == ["Output truncated"]
 
@@ -151,7 +146,17 @@ def test_activation_observes_actual_context():
         tool_failures={"po_duplicate": 1},
         po_trials=[dict(exp_id="a"), dict(exp_id="b", parent_exp_id="a")])]
     observed = policy_activation(parent, candidate, cases)
-    assert observed["recent_trials_window"]["events"] == 1
+    assert "recent_trials_window" not in observed
     assert observed["experience_top_k"]["events"] == 0
     assert "skip_repeated_po" not in observed
     assert observed["po_parent_mode"]["events"] == 1
+
+
+def test_third_round_includes_previous_rc_and_latest_competition():
+    roles = ["reference"] * 3 + ["candidate"] * 9 + ["recheck_reference", "recheck_candidate"] * 3
+    rows = [dict(id=i, round_index=i//18+1, role=role, policy=role, gain=0, paired_gain=0)
+            for i, role in enumerate(roles * 2)]
+    group = dict(partition="p", current=[], history=rows, comparisons=[], pairs=[])
+    subset, context = tm.stage_retrieval([group], 3, "accepted", [])
+    assert context["retrieval"]["selected"] == 24
+    assert subset[0]["history"] == rows[12:]

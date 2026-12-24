@@ -24,7 +24,9 @@ def measured_action(row):
 def evidence(row):
     return RuleEvidence(**{key: row[key] for key in (
         "run_id", "step_id", "exp_id", "parent_exp_id", "partition_sha256", "seed", "outcome",
-    )}, suite_purpose=row.get("suite_purpose"), validation_gain=row["gain"])
+    )}, suite_purpose=row.get("suite_purpose"), validation_gain=row["gain"],
+        reason=row.get("reason"), config_sha256=row.get("config_sha256"), role=row.get("role"),
+        inner_gain=(row.get("inner_feedback") or {}).get("gain"))
 
 
 def retrieval_quality(comparison):
@@ -63,7 +65,7 @@ def retrieval_quality(comparison):
     return quality
 
 
-def distill(rows, quality_by_experience=None):
+def distill(rows, quality_by_experience=None, *, keep_ties=False):
     groups, siblings = defaultdict(list), defaultdict(list)
     for row in rows:
         if row.get("suite_purpose") != "diagnosis":
@@ -92,7 +94,9 @@ def distill(rows, quality_by_experience=None):
             outcomes[row["outcome"]].append(row)
         directions = [label for label in ("improved", "regressed") if outcomes[label]]
         if not directions:
-            continue
+            if not keep_ties:
+                continue
+            directions = ["tied"]
         direction = max(directions, key=lambda label: len({
             row["partition_sha256"] for row in outcomes[label] if row["partition_sha256"]
         }))
@@ -101,7 +105,7 @@ def distill(rows, quality_by_experience=None):
         partitions = {row["partition_sha256"] for row in support if row["partition_sha256"]}
         seeds = {row["seed"] for row in support if row.get("single_outer") and row.get("seed") is not None}
         repeated = len(partitions) >= 2 or (len(partitions) == 1 and len(seeds) >= 2)
-        status = "mixed" if counter else "corroborated" if repeated else "provisional"
+        status = "mixed" if counter else "corroborated" if repeated and direction != "tied" else "provisional"
         contrasts = {}
         for row, _, _ in items:
             for peer, peer_id in siblings[row["run_id"], row["stage"], row["parent_exp_id"]]:

@@ -1,4 +1,4 @@
-"""Same-state comparison with fake training and scripted LLM replies."""
+"""Complete search competition with fake training and scripted LLM replies."""
 import json
 from pathlib import Path
 
@@ -20,31 +20,30 @@ MAE = {0.0005: 0.10, 0.0003: 0.15, 0.0007: 0.30}
 
 def test_text_call_without_arguments_wrapper():
     text = '{"tool": "try_parameters", "overrides": {"lr": 1}, "experience_ids": ["e"]}'
+    assert parse_text_call('{"tool":"try_parameters","overrides":{},"reason":"test"}') == (
+        "try_parameters", {"overrides": {}, "reason": "test"})
     assert parse_text_call(text) == ("try_parameters", {"overrides": {"lr": 1}, "experience_ids": ["e"]})
     assert parse_text_call('{"tool": "finish_stage", "experience_ids": ["e"]}') == ("finish_stage", {})
 
 
-def state(gain, seeds=None, r=(0, 0, 0), c=None):
-    return dict(gain=gain, seed_gains=seeds or [gain] * 3, r_values=list(r), c_values=list(c or [gain] * 3))
-
-
-def test_verdict_needs_enough_states_and_a_gain_beyond_noise():
-    assert crr.verdict([state(.03), state(.02), state(.025)])["accepted"]
-    assert not crr.verdict([state(.03), state(.02)])["accepted"]
-    assert not crr.verdict([state(.30), state(-.10), state(-.10)])["accepted"]
-    assert not crr.verdict([state(-.03), state(-.02), state(-.02)])["accepted"]
-    # One seed carries the gain.
-    lucky = [state(.02, [.08, -.01, -.01]) for _ in range(3)]
-    result = crr.verdict(lucky)
-    assert not result["accepted"] and result["noise"]["seeds"] > .02
-    # C answers inconsistently, so the CC noise hides the gain.
-    unstable = crr.verdict([state(.02, c=[.3, -.12, -.12]) for _ in range(3)])
-    assert not unstable["accepted"] and unstable["noise"]["cc"] > unstable["noise"]["rr"] == 0
-
-
-def test_spread_covers_both_ends():
-    assert crr.spread(range(10), 4) == [0, 3, 6, 9]
-    assert crr.spread([1, 2], 4) == [1, 2]
+def test_rc_requires_complete_pairs_majority_standard_error_and_changed_edits():
+    def cohort(values, edit):
+        return [dict(seed=i, status="done", validation=v, training_failures=0, partition_sha256="p",
+                     baseline_weights_sha256="w", baseline_validation=1, run_dir="test",
+                     po_trials=[dict(status="success", parent_config={}, effective_changes=[edit])])
+                for i, v in enumerate(values)]
+    refs = cohort([0, 0, 0], "a")
+    for gains, wins, passed in [([15,12,9], 3, True), ([20,15,-25], 2, False),
+                                 ([15,12,-1], 2, True), ([50,-5,-5], 1, False),
+                                 ([1,1,0], 2, True), ([1,1,1], 3, True)]:
+        result = crr.comparison(refs, list(reversed(cohort(gains, "b"))), 1)
+        assert result["wins"] == wins and result["passed"] == passed
+    assert not crr.comparison(refs, cohort([1,2,3], "a"), 1)["passed"]
+    assert not crr.comparison(refs, cohort([1,2], "b"), 1)["passed"]
+    trials = cohort([-1,-1,-1], "b")
+    assert crr.comparison(refs, trials, -1)["passed"]
+    trials[0]["baseline_weights_sha256"] = "other"
+    assert not crr.comparison(refs, trials, -1)["passed"]
 
 
 @pytest.fixture
@@ -55,7 +54,7 @@ def study(tmp_path, monkeypatch):
     source = sequence.source_dir(tmp_path, task)
     source.mkdir(parents=True)
     np.savez(source / "TrajBERT_porto_train.npz", traj=np.zeros((100, 2, 4)))
-    trained, proposals = [], []
+    trained, proposals, diagnoses = [], [], []
 
     def train(self, exp_id, sessions, overrides):
         trained.append((self.config.seed, dict(overrides)))
@@ -79,11 +78,26 @@ def study(tmp_path, monkeypatch):
     def complete(self, messages, tools, turn, timeout):
         if any(t["name"] == "submit_selection" for t in tools):
             return ToolCall("submit_selection", {"status": "runnable", "selection": task.model_dump()})
+        context = json.loads(messages[-1]["content"])
+        assert "reason" in next(t for t in tools if t["name"] == "try_parameters")["parameters"]["required"]
+        if "excluded_edits" in context:
+            if "retry" not in context:
+                return ToolCall("try_parameters", {"overrides": context["excluded_edits"][-1]})
+            rate = .0003 if context["branch"] == "explore_a" else .0005
+            return ToolCall("try_parameters", {"overrides": {"learning_rate": rate}, "reason": context["branch"]})
+        assert len(context["observations"]) == turn - 1
+        if turn == 4 and context["observations"][0].get("reason") in ("explore_a", "explore_b"):
+            assert [step["turn"] for step in context["observations"]] == [1, 2, 3]
+            assert all(step["reason"] and step["validation"] for step in context["observations"])
+        if context.get("po_decision", {}).get("rule_id") == "lower":
+            return ToolCall("try_parameters", {"overrides": {"learning_rate": .0005}})
         rate = 0.0005 if GOOD in json.dumps(messages) else 0.0007
         extra = [{}, {"dropout": .2}, {"dropout": .25}, {"batch_size": 128}, {"weight_decay": .001}, {"dropout": .3}]
-        return ToolCall("try_parameters", {"overrides": {"learning_rate": rate, **extra[turn - 1]}})
+        return ToolCall("try_parameters", {"overrides": {"learning_rate": rate, **extra[turn - 1]},
+                                          "reason": f"Test rate for stability on turn {turn}."})
 
     def diagnose(messages, **kwargs):
+        diagnoses.append(messages[1]["content"])
         return json.dumps(dict(problem="p", observation="o", hypothesis="h", confidence="low",
                                supporting_cases=[], counterexamples=[], suggested_strategy="s"))
 
@@ -104,6 +118,7 @@ def study(tmp_path, monkeypatch):
     monkeypatch.setattr(SequenceBackend, "train", train)
     monkeypatch.setattr(sequence, "score", score)
     monkeypatch.setattr(cli.OpenAICompatibleProvider, "complete", complete)
+    monkeypatch.setattr("traj_rsi.lessons.call_proposer_llm", lambda *a, **kw: '{"lessons":[]}')
     monkeypatch.setattr("traj_rsi.trajectory_memory.call_proposer_llm", diagnose)
     monkeypatch.setattr("traj_rsi.proposer.call_proposer_llm", propose)
 
@@ -114,8 +129,76 @@ def study(tmp_path, monkeypatch):
                          "--memory-root", str(tmp_path / "memory"), *extra])
         study_path, = (tmp_path / "out").rglob("study.json")
         return code, study_path, json.loads(study_path.read_text(encoding="utf-8"))
+    run.diagnoses = diagnoses
     run.trained, run.proposals, run.root = trained, proposals, tmp_path
     return run
+
+
+def test_initial_exploration(study):
+    code, path, _ = study(lambda *_: "KEEP_POLICY", "--rounds", "1")
+    assert code == 0
+    diagnosis = json.loads((path.parent / "trajectory_diagnosis_round_1.json").read_text(encoding="utf8"))
+    group, = diagnosis["evidence"]["groups"]
+    rows = group["current"] + group["history"]
+    assert len(rows) == 9
+    assert len(diagnosis["summary"]["branches"]) == 3
+    assert all(r["rank"] == {"initial": 3, "explore_a": 2, "explore_b": 1}[r["role"]] for r in rows)
+    assert all("label" not in r and "decision_label" not in r["steps"][0] for r in rows)
+    for role, rate in (("initial", .0007), ("explore_a", .0003), ("explore_b", .0005)):
+        branch = [r for r in rows if r["role"] == role]
+        assert sorted(r["seed"] for r in branch) == [10, 11, 12]
+        for row in branch:
+            assert len(row["steps"]) == 4
+            for turn, step in enumerate(row["steps"], 1):
+                expected = role if turn == 1 and role != "initial" else f"Test rate for stability on turn {turn}."
+                assert step["reason"] == expected
+                assert "inner_feedback" in step and "outer_feedback" in step
+                assert f'"reason":"{expected}"' in study.diagnoses[0]
+            assert row["steps"][0]["effective_changes"][0]["after"] == rate
+            assert any(c["parameter"] == "dropout" for c in row["steps"][1]["effective_changes"])
+    contrasts = study.proposals[0]["trajectory_diagnosis"]["summary"]["trajectory_contrasts"]
+    assert {r["id"]: [s["reason"] for s in r["decisions"]] for r in contrasts} == {
+        r["id"]: [s["reason"] for s in r["steps"]] for r in rows}
+    assert all("reason" not in overrides for _, overrides in study.trained)
+    assert sum(not overrides for _, overrides in study.trained) == 3
+
+
+def test_rule_replay_and_complete_search(study):
+    rule = dict(id="lower", priority=5, condition={"all": [dict(field="turn", operator="==", value=1)]},
+                action=dict(category="optimization", max_changes=1))
+    code, path, summary = study(lambda p, c: {"rules": [rule]} if c["slot"] == 1 else "KEEP_POLICY",
+                                "--rounds", "1")
+    audit = json.loads((path.parent / "round-01-candidates.json").read_text(encoding="utf8"))
+    assert "pilot" not in audit["candidates"][0]
+    assert audit["candidates"][0]["competition"]["mean_gain"] > 0
+    decision, = summary["rounds"]
+    assert code == 0 and decision["acceptance_status"] == "accepted"
+    assert decision["full_search"]["mean_gain"] > 0
+    assert [p["seed"] for p in decision["full_search"]["pairs"]] == [2000, 2001, 2002]
+
+
+def test_rejected_rollouts_reach_next_diagnosis(study, monkeypatch):
+    original = crr.Comparer.cohort
+
+    def reverse_scores(self, role, *args):
+        if role == "recheck_reference":
+            monkeypatch.setitem(MAE, .0007, .08)
+        return original(self, role, *args)
+
+    monkeypatch.setattr(crr.Comparer, "cohort", reverse_scores)
+    code, path, summary = study(lambda p, c: {"system_guidance": GOOD}
+                               if c["round"] == c["slot"] == 1 else "KEEP_POLICY", "--rounds", "2")
+    assert code == 0 and summary["rounds"][0]["acceptance_status"] == "rejected"
+    diagnosis = json.loads((path.parent / "trajectory_diagnosis_round_2.json").read_text(encoding="utf8"))
+    candidates = [r for r in diagnosis["summary"]["trajectory_contrasts"] if r["role"] == "recheck_candidate"]
+    assert diagnosis["summary"]["retrieval"]["selected"] == 12
+    assert len(candidates) == 3
+    assert all(r["paired_gain"] < 0 and r["rank"] == 2 and not r["accepted"] for r in candidates)
+    record = summary["rounds"][0]["experience_writeback"]
+    assert record["source_runs"] == 9 + 12
+    archive = json.loads(Path(record["path"]).with_suffix(".evidence.json").read_text(encoding="utf8"))
+    roles = {e["role"] for rule in archive for e in rule["supporting_evidence"] + rule["counterexamples"]}
+    assert {"candidate", "reference", "recheck_candidate", "recheck_reference"} <= roles
 
 
 def test_failed_rounds_continue_until_a_better_policy_is_accepted(study):
@@ -129,19 +212,12 @@ def test_failed_rounds_continue_until_a_better_policy_is_accepted(study):
     assert code == 0
     assert summary["comparison"] == "crr" and summary["stop_reason"] == "round_limit"
     first, second = (json.loads((path.parent / f"round-0{i}-candidates.json").read_text(encoding="utf-8")) for i in (1, 2))
-    assert first["candidates"][0]["pilot"]["status"] == "same_decisions" and first["pilot_train_calls"] == 0
-    assert second["candidates"][0]["pilot"]["mean_gain"] > 0
-    decision, = summary["rounds"]
-    assert decision["acceptance_status"] == "accepted", decision["reasons"]
-    assert decision["noise"]["mean_gain"] > decision["noise"]["error"]
-    # The failed idea reaches the next proposal with its state-level result.
-    ledger = study.proposals[-1]["sim_evolution_ledger"]
-    assert ledger[0]["state_comparisons"][0]["gain"] == 0
-    result = json.loads(Path(decision["decision_path"]).with_name("state_comparison.json").read_text(encoding="utf-8"))
-    assert len(result["states"]) >= crr.MIN_DIFFERENT
-    assert all(s["seed"] >= 40 and s["seeds"][1:] == [30, 31] for s in result["states"])
-    # Each configuration is trained once per seed.
-    assert len({json.dumps(t, sort_keys=True) for t in study.trained}) == len(study.trained)
+    assert first["candidates"][0]["competition"]["mean_gain"] == 0
+    assert second["candidates"][0]["competition"]["mean_gain"] > 0
+    rejected, decision = summary["rounds"]
+    assert rejected["acceptance_status"] == "rejected"
+    assert decision["acceptance_status"] == "accepted"
+    assert study.proposals[-1]["trajectory_diagnosis"]["summary"]["round_results"][0]["accepted"] is False
     manifest = json.loads(next(study.root.rglob("workflow.json")).read_text(encoding="utf-8"))
     assert manifest["completed"] and manifest["active_policy"] == decision["candidate_policy_version"]
     assert next((study.root / "memory").rglob("latest.json")).is_file()
@@ -155,15 +231,15 @@ def test_accepted_policy_supplies_the_states_of_the_next_round(study):
 
     code, path, summary = study(reply, "--rounds", "2")
     assert code == 0 and summary["rounds"][0]["evidence_run"]["status"] == "done"
-    audit = json.loads((path.parent / "round-02-candidates.json").read_text(encoding="utf-8"))
-    pilot = audit["candidates"][0]["pilot"]
-    assert pilot["status"] == "same_decisions"
-    assert all(a["overrides"]["learning_rate"] == .0005 for s in pilot["states"] for a in s["R"])
+    diagnosis = json.loads((path.parent / "trajectory_diagnosis_round_2.json").read_text(encoding="utf8"))
+    assert diagnosis["summary"]["retrieval"]["selected"] == 12
+    assert summary["rounds"][0]["evidence_run"]["source"] == "recheck_candidate"
+    assert summary["rounds"][1]["parent_policy_version"] == summary["rounds"][0]["candidate_policy_version"]
 
 
 def test_stops_after_three_rounds_without_progress(study):
     code, _, summary = study(lambda payload, context: "KEEP_POLICY")
-    assert code == 0 and summary["max_rounds"] == 6
+    assert code == 0 and summary["max_rounds"] == 3
     assert summary["stop_reason"] == "no_progress" and len(summary["candidate_audits"]) == crr.PATIENCE
     assert len(study.trained) == 21
 
@@ -177,42 +253,7 @@ def test_controls_check_the_comparison_without_evolving(study):
     rows = json.loads((path.parent / "controls.json").read_text(encoding="utf-8"))
     assert code == 0 and summary["stop_reason"] == "controls_finished" and not study.proposals
     assert [r["matches"] for r in rows] == [True, True]
-    assert rows[1]["confirmation"]["same"] > 0 and not (study.root / "memory").exists()
-
-
-def scored(monkeypatch, scores, incumbent="inc"):
-    """A Comparer that reads outer scores from a table instead of training."""
-    from types import SimpleNamespace as N
-    comparer = object.__new__(crr.Comparer)
-    comparer.sign = 1
-    comparer.score = lambda key, seed: (0.0, scores[key][seed])
-    comparer.incumbent = lambda state: {}
-    comparer.describe = lambda state, left, right, gain, **extra: dict(gain=gain, **extra)
-    comparer.incumbent = lambda state: incumbent
-    return comparer, N
-
-
-def answers(*keys):
-    return [dict(key=k) for k in keys]
-
-
-def test_gain_compares_the_chosen_configurations_directly(monkeypatch):
-    # Both trials are below the incumbent. The better one still counts.
-    comparer, _ = scored(monkeypatch, {"inc": [.5, .5], "bad": [.3, .3], "fair": [.4, .45]})
-    row = comparer.measure({}, answers("bad"), answers("fair"), (0, 1))
-    assert row["gain"] == pytest.approx(.125) and row["seed_gains"] == pytest.approx([.1, .15])
-    assert row["capped"] == 0
-
-
-def test_stopping_can_lose_but_not_win(monkeypatch):
-    comparer, _ = scored(monkeypatch, {"inc": [.5, .5], "bad": [.3, .3], "good": [.6, .7]})
-    quitting = comparer.measure({}, answers("bad", "bad", "bad"), answers("inc", "inc", "inc"), (0, 1))
-    assert quitting["gain"] == 0 and quitting["capped"] == 3
-    missed = comparer.measure({}, answers("good"), answers("inc"), (0, 1))
-    assert missed["gain"] == pytest.approx(-.15) and missed["capped"] == 0
-    # R stopped, so C is judged against the incumbent it could have kept.
-    tried = comparer.measure({}, answers("inc"), answers("bad"), (0, 1))
-    assert tried["gain"] == pytest.approx(-.2)
+    assert rows[1]["confirmation"]["recheck"]["mean_gain"] == 0 and not (study.root / "memory").exists()
 
 
 def test_extra_evidence_uses_new_seeds(study):
@@ -232,12 +273,12 @@ def test_extra_evidence_uses_new_seeds(study):
 
 
 def test_round_budget_blocks_acceptance(study, monkeypatch):
-    monkeypatch.setattr(crr, "ROUND_BUDGET", 24)
+    monkeypatch.setattr(crr, "ROUND_BUDGET", 27)
     code, _, summary = study(lambda p, c: {"system_guidance": GOOD} if c["slot"] == 1 else "KEEP_POLICY",
                              "--rounds", "1")
     decision, = summary["rounds"]
     assert code == 0 and decision["budget_spent"] and decision["acceptance_status"] == "rejected"
-    assert decision["train_calls"] <= 24
+    assert decision["train_calls"] <= 27
 
 
 def test_proposer_errors_name_the_missing_part_and_skip_weak_findings():
@@ -282,28 +323,10 @@ def test_parallel_training_gives_the_same_result(study, parallel):
                                 "--rounds", "1", "--parallel", parallel)
     decision, = summary["rounds"]
     assert code == 0 and decision["acceptance_status"] == "accepted"
-    assert decision["mean_validation_gain"] == pytest.approx(.2, abs=.005)
+    assert decision["mean_validation_gain"] == pytest.approx(.1, abs=.005)
     # Nothing is trained twice, and the budget counts every training once.
     assert len({json.dumps(t, sort_keys=True) for t in study.trained}) == len(study.trained)
     assert summary["max_rounds"] * crr.ROUND_BUDGET - summary["remaining_train_calls"] == len(study.trained) - 21
-
-
-def test_prefetch_stays_within_the_budget():
-    from threading import Lock
-    from types import SimpleNamespace as N
-    comparer = object.__new__(crr.Comparer)
-    comparer.options, comparer.scores, comparer.lock = N(parallel=4), {}, Lock()
-    comparer.limit, comparer.round_used = 5, 0
-    trained = []
-
-    def score(key, seed):
-        if key and ((), seed) not in comparer.scores:
-            raise AssertionError("baseline missing")
-        trained.append((key, seed))
-        comparer.scores[key, seed] = (0, 0)
-    comparer.score = score
-    comparer.prefetch([("a", 1), ("b", 1), ("a", 1), ("a", 2), ("b", 2)])
-    assert sorted(trained, key=str) == sorted([((), 1), ("a", 1), ("b", 1), ((), 2), ("a", 2)], key=str)
 
 
 def test_trials_below_the_best_so_far_can_be_cited():
@@ -316,22 +339,6 @@ def test_trials_below_the_best_so_far_can_be_cited():
     assert [(s["turn"], s["gain_over_best_so_far"]) for s in found] == [(2, -1.0), (4, -.5)]
 
 
-def test_pilot_needs_two_differing_states_before_training(monkeypatch):
-    from types import SimpleNamespace as N
-    comparer = object.__new__(crr.Comparer)
-    comparer.options, comparer.source, comparer.delta = N(parallel=2), None, .01
-    comparer.states = lambda *a, **k: [dict(case=N(case_id=f"c{i}", seed=i), turn=1, signals={}) for i in range(4)]
-    comparer.incumbent = lambda state: ()
-    key = lambda lr: (("lr", lr),)
-    comparer.reference_answers = lambda state, parent: [dict(key=key(1), tool="t", invalid=None)] * 3
-    comparer.ask = lambda state, policy, count: [
-        dict(key=key(2 if state["case"].seed == 3 else 1), tool="t", invalid=None)] * 3
-    comparer.score = lambda *a: pytest.fail("nothing may be trained")
-    result = comparer.pilot(None, N(changes=None))
-    assert result["status"] == "few_differences" and len(result["states"]) == 4
-    assert [s["gain"] for s in crr.feedback_states(result["states"])].count(None) == 1
-
-
 def test_unconfirmed_candidate_is_remembered_and_weights_are_removed(study):
     def reply(payload, context):
         if context["round"] == 1 and context["slot"] < 3:
@@ -342,5 +349,69 @@ def test_unconfirmed_candidate_is_remembered_and_weights_are_removed(study):
     assert code == 0 and summary["rounds"][0]["acceptance_status"] == "accepted"
     ledger = study.proposals[-1]["sim_evolution_ledger"]
     assert [e["observed_outcome"]["acceptance_status"] for e in ledger] == ["not_confirmed", "accepted"]
-    assert ledger[0]["state_comparisons"]
+    assert ledger[0]["full_search"]["complete"]
     assert not list((study.root / "out").rglob("weights.pt"))
+
+def test_all_three_compete_and_independent_rc_is_stored(study):
+    def reply(payload, context):
+        if context["round"] == 1:
+            return {"system_guidance": ["Try a change.", GOOD, "Explore cautiously."][context["slot"] - 1]}
+        return "KEEP_POLICY"
+
+    code, path, summary = study(reply, "--rounds", "2")
+    assert code == 0
+    decision, = summary["rounds"]
+    assert len(decision["competition"]) == 3
+    assert decision["acceptance_status"] == "accepted"
+    assert summary["max_evaluated_candidates_per_round"] == 3
+    assert decision["train_calls"] <= 78
+    assert all(not pair["same_search"]
+               for pair in decision["full_search"]["pairs"])
+    diagnosis = json.loads((path.parent / "trajectory_diagnosis_round_2.json").read_text(encoding="utf8"))
+    info = diagnosis["summary"]
+    assert info["retrieval"]["available"] == 27 and info["retrieval"]["selected"] == 18
+    rows = info["trajectory_contrasts"]
+    assert len({r["policy"] for r in rows if r["role"] == "candidate"}) == 3
+    for seed in (2000, 2001, 2002):
+        arms = {r["role"]: r for r in rows if r["seed"] == seed}
+        assert set(arms) == {"recheck_reference", "recheck_candidate"}
+        item = arms["recheck_candidate"]
+        assert item["llm_seed"] == arms["recheck_reference"]["llm_seed"] == seed
+        assert item["rank"] == 1 and item["same_search"] is False
+        assert item["cr_gain"] == item["paired_gain"]
+        assert "rr_noise" not in item
+    result = info["round_results"][0]["rc_summary"]
+    assert result["wins"] == 3 and result["behavior_changed"]
+    assert result["mean_gain"] > result["standard_error"]
+
+
+def test_truncated_proposal_retries_same_slot_with_complete_evidence(study):
+    calls = []
+    def reply(payload, context):
+        calls.append(context)
+        return "KEEP_POLICY"
+    import traj_rsi.proposer as proposer
+    previous = proposer.call_proposer_llm
+    def truncate_once(messages, **kwargs):
+        if not calls:
+            calls.append(kwargs["context"])
+            first.append(messages[1]["content"])
+            return "Truncated response (finish_reason=length)."
+        assert messages[1]["content"] == first[0]
+        assert "Output limit reached" in messages[-1]["content"]
+        return previous(messages, **kwargs)
+    first = []
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(proposer, "call_proposer_llm", truncate_once)
+        code, _, summary = study(reply, "--rounds", "1", "--proposer-input-target", "100",
+                                 "--diagnosis-input-target", "100", "--proposer-max-tokens", "27000")
+    assert code == 0 and summary["proposer_max_tokens"] == 27000
+    assert calls[1]["retry_reason"] == "Output truncated" and calls[0]["slot"] == calls[1]["slot"]
+    payload = study.proposals[0]["trajectory_diagnosis"]
+    assert "evidence" not in payload
+    diagnostics = json.loads(study.diagnoses[0])
+    assert len(diagnostics["trajectory_contrasts"]) == 9
+    for data in (diagnostics, payload["summary"]):
+        columns = data["decision_columns"]
+        assert {"reason", "effective_changes", "inner_feedback", "outer_feedback"} <= set(columns)
+        assert sum(len(t["decisions"]) for t in data["trajectory_contrasts"]) == 36

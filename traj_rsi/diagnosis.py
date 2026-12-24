@@ -86,6 +86,8 @@ def extract_run(root, case_id, version=None, provider_model=None, protocol=None,
                        if event["event"] == "decision_policy" and event.get("model")}
         if len(seen_models) == 1:
             provider_model = next(iter(seen_models))
+    contexts = {e["step_id"]: e["resolved"] for e in read_jsonl(root / "trace.jsonl")
+                if e["event"] == "policy_context" and e.get("resolved") and e.get("step_id")}
     for step in replay_run(root, case_id, None):
         recorded_before = step["recorded_state_before"] or {}
         before = {**step["state_before"], **recorded_before}
@@ -110,7 +112,7 @@ def extract_run(root, case_id, version=None, provider_model=None, protocol=None,
             outcome = trial.status
         elif status == "validation_error":
             outcome = "invalid_params"
-        elif status in ("po_no_change", "po_change_limit", "policy_configuration_missing", "po_duplicate",
+        elif status in ("po_no_change", "po_rule_violation", "po_change_limit", "policy_configuration_missing", "po_duplicate",
                         "da_operator_disallowed", "da_duplicate"):
             outcome = status
         elif step["training_started"] and status:
@@ -148,7 +150,9 @@ def extract_run(root, case_id, version=None, provider_model=None, protocol=None,
                     feedback_consistent=inner_outcome == outcome)
         recorded = step["recorded_retrieval"] or {}
         feedback = step["recorded_feedback"] or {}
+        resolved = contexts.get(step["step_id"], {})
         rows.append({
+            **{k: resolved[k] for k in ("rule_id", "skipped_rules") if k in resolved},
             "run_id": saved["run_id"], "case_id": case_id, "run_dir": str(root), "version": version,
             **{key: saved.get(key) for key in ("policy_version", "patch_id", "evaluation_id")},
             "training_profile": saved.get("data", {}).get("preprocess", {}).get("training_profile"),
@@ -166,11 +170,13 @@ def extract_run(root, case_id, version=None, provider_model=None, protocol=None,
             "arguments": decision["arguments"], "arguments_origin": decision["arguments_origin"],
             "injected_experience_ids": [item["experience_id"] for item in recorded.get("injected", [])
                                         if "experience_id" in item] if "injected" in recorded else None,
+            "reason": decision.get("reason"),
             "agent_report": decision.get("agent_report"), "experience_feedback": feedback.get("links"),
             "online_experience_id": feedback.get("learned_experience_id"),
             "tool_result": step["tool_result"], "training_started": step["training_started"],
             "exp_id": trial.exp_id if trial else None, "parent_exp_id": parent_id,
             "parent_config_sha256": digest_json(parent_config) if parent_config is not None else None,
+            "config_sha256": digest_json(chosen) if chosen is not None else None,
             "augmentation": trial.augmentation if trial else None,
             "parent_augmentation": parent.augmentation if parent else None,
             "still_learning": learning,

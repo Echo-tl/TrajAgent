@@ -5,6 +5,7 @@ import ast
 import json
 import math
 import operator
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -271,11 +272,99 @@ def validate_selection(catalog, payload, overrides=None):
     return result
 
 
+TASK_NAMES = {
+    "Trajectory_User_Linkage": ("轨迹用户关联", "轨迹用户链接", "TUL"),
+    "Next_Location_Prediction": ("下一地点预测", "下一位置预测", "下一跳预测"),
+    "Travel_Time_Estimation": ("行程时间估计", "旅行时间估计", "出行时间估计"),
+    "Trajectory_Recovery": ("轨迹恢复", "轨迹补全"),
+    "Trajectory_Retrieval": ("轨迹检索",),
+    "Trajectory_Generation": ("轨迹生成",),
+}
+CITY_NAMES = {"NewYork": ("New York", "NYC", "纽约"), "Tokyo": ("东京",),
+              "Beijing": ("北京",), "Chengdu": ("成都",), "Porto": ("波尔图",)}
+MODE_NAMES = {"po": ("仅调参", "仅优化参数", "参数优化", "optimize parameters only"),
+              "joint": ("联合优化",), "baseline": ("基线模式",), "da": ("仅数据增强",)}
+
+
+def mentioned(query, names, aliases=None):
+    """Match whole catalog identifiers, including Chinese text adjacent to Latin names."""
+    found = set()
+    for name in names:
+        for term in (name, *(aliases or {}).get(name, ())):
+            pattern = re.escape(term).replace("_", r"[\s_-]+")
+            if re.search(r"(?<![a-z0-9])" + pattern + r"(?![a-z0-9])", query, re.I):
+                found.add(name)
+                break
+    return found
+
+
+def catalog_selection(catalog, *, model, dataset, task=None, city=None, mode=None, metric=None, query=""):
+    """Resolve explicit fields using the same validation as an LLM selection."""
+    def resolve(value, names, field, aliases=None):
+        for name in names:
+            if any(value.casefold() == term.casefold() for term in
+                   (name, name.replace("_", " "), *(aliases or {}).get(name, ()))):
+                return name
+        raise ValueError(f"Unknown {field}: {value}")
+
+    model = resolve(model, catalog["models"], "model")
+    dataset = resolve(dataset, catalog["datasets"], "dataset")
+    entry = catalog["models"][model]
+    route = entry.get("harness")
+    if not route or dataset not in route["datasets"]:
+        raise ValueError(f"No executable route for {model} on {dataset}.")
+    if task:
+        resolve(task, [entry["task"]], f"task for {model}", TASK_NAMES)
+    cities = catalog["datasets"][dataset]["cities"]
+    if city:
+        city = resolve(city, cities, "city", CITY_NAMES)
+    elif len(cities) == 1:
+        city = cities[0]
+    elif model == "S2TUL" and dataset == "foursquare":
+        city = "NewYork"
+    else:
+        raise ValueError(f"Specify a city for {dataset}: {cities}")
+    if metric and metric.casefold() != route["metric_name"].casefold():
+        raise ValueError(f"{model} requires {route['metric_name']}, got {metric}.")
+    selection = dict(model=model, dataset=dataset, task=entry["task"], city=city,
+                     mode=mode or ("joint" if "joint" in route["modes"] else "po"),
+                     metric_name=route["metric_name"], higher_is_better=route["higher_is_better"],
+                     request=query)
+    return validate_selection(catalog, dict(status="runnable", selection=selection))
+
+
+def explicit_query(query, catalog):
+    models = mentioned(query, catalog["models"])
+    datasets = mentioned(query, catalog["datasets"])
+    tasks = mentioned(query, {entry["task"] for entry in catalog["models"].values()}, TASK_NAMES)
+    if any(len(items) != 1 for items in (models, datasets, tasks)):
+        return None
+    if re.search(r"\b(?:not|except|exclude|instead of)\b|不要|排除|不使用", query, re.I):
+        return None
+    model, dataset, task = models.pop(), datasets.pop(), tasks.pop()
+    cities = mentioned(query, {c for d in catalog["datasets"].values() for c in d["cities"]}, CITY_NAMES)
+    modes = mentioned(query, MODE_NAMES, MODE_NAMES)
+    metrics = set(re.findall(r"(?<![a-z0-9])(?:[a-z]+@\d+|mae|rmse|mse|mape|accuracy)(?![a-z0-9])",
+                             query.casefold()))
+    if any(len(items) > 1 for items in (cities, modes, metrics)):
+        return None
+    if not cities and len(catalog["datasets"][dataset]["cities"]) > 1 and model != "S2TUL":
+        return None
+    return catalog_selection(catalog, model=model, dataset=dataset, task=task, query=query,
+                             city=next(iter(cities), None), mode=next(iter(modes), None),
+                             metric=next(iter(metrics), None))
+
+
 def select_from_query(query: str, provider: ModelProvider, catalog, timeout=None, log=None):
-    """Ask the configured model for one selection, with no data or training tools."""
+    """Resolve an unambiguous request locally before building the full selection prompt."""
     if not query or not query.strip() or len(query) > 4000:
         raise ValueError("Supply a non-empty --query of at most 4000 characters.")
     validate_catalog(catalog)
+    direct = explicit_query(query, catalog)
+    if direct is not None:
+        return direct
+    if provider is None:
+        raise ValueError("Automatic selection requires --llm-model.")
     routes = {}
     for name, entry in catalog["models"].items():
         if not entry.get("skill_enabled", True):

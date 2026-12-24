@@ -139,7 +139,7 @@ def test_sequence_evolve_without_test_archive(sequence_dir, model, dataset, city
         assert [c.seed for c in screen.cases] == [20, 21]
         assert len({c.partition.sha256 for c in evolve.cases + screen.cases}) == 1
     if model in ("TrajBERT", "TrajGPT"):
-        assert evolve.budget.stage_turns == final.budget.stage_turns == 6
+        assert evolve.budget.stage_turns == final.budget.stage_turns == 4
         assert screen.budget.stage_turns == 4
         assert screen.budget.epochs == min(evolve.budget.epochs, 30 if model == "TrajBERT" else 20)
         assert screen.budget.early_stopping_patience == evolve.budget.early_stopping_patience

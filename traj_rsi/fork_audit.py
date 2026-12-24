@@ -7,6 +7,7 @@ from statistics import mean
 from eval_harness.report import read_jsonl
 from eval_harness.runner import run_case
 from harness.conditional_policy import memory_trigger, resolve
+from harness.search_rules import apply_rules
 from harness.policy_registry import read_json
 from harness.schemas import ExperimentRecord
 from harness.state import write_json
@@ -14,15 +15,22 @@ from harness.state import write_json
 
 # Decisions the policy itself got wrong. They end the turn with the incumbent unchanged.
 # Training failures and timeouts are not listed, so those states stay excluded.
-INVALID_ACTIONS = {"validation_error", "no_tool_call", "po_no_change", "po_change_limit", "po_duplicate"}
+INVALID_ACTIONS = {"validation_error", "no_tool_call", "po_no_change", "po_change_limit", "po_duplicate", "po_rule_violation"}
 
 
 def active(parent, candidate, ctx):
     signals = ctx["signals"]
-    if resolve(parent, **signals) != resolve(candidate, **signals):
+    def decision(policy):
+        base = resolve(policy, **signals)
+        if not policy.rules or "rule_state" not in ctx:
+            return base
+        resolved = apply_rules(policy, base, ctx["rule_state"], ctx["fixed_parent_id"], ctx["best_parent_id"])
+        return {k: v for k, v in resolved.items() if k not in ("rule_id", "skipped_rules")}
+
+    if decision(parent) != decision(candidate):
         return True
     for field in ("system_guidance", "tool_description_hint", "experience_top_k",
-                  "experience_selection_mode", "recent_trials_window"):
+                  "experience_selection_mode"):
         if getattr(parent, field) != getattr(candidate, field):
             return True
 

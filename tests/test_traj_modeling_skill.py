@@ -284,6 +284,37 @@ def test_upstream_reference_defaults_and_shared_latent_dimension(catalog):
         validate_selection(catalog, candidate, {"hidden_size": 128, "latent_size": 64})
 
 
+@pytest.mark.parametrize("routing", [
+    ["--query", "Run PO-only S2TUL trajectory user linkage on Foursquare NYC (NewYork); "
+     "model S2TUL; dataset foursquare; optimize parameters only; metric Acc@5."],
+    ["--query", "使用S2TUL在纽约Foursquare做轨迹用户关联，仅调参，指标Acc@5"],
+    ["--model", "S2TUL", "--dataset", "foursquare", "--task", "Trajectory_User_Linkage",
+     "--city", "NYC", "--mode", "po", "--metric", "Acc@5"],
+])
+def test_evolve_explicit_selection_skips_provider(monkeypatch, tmp_path, routing):
+    from traj_rsi import workflow
+
+    def check_suite(args, task):
+        assert (task.task, task.dataset, task.city, task.model, task.mode, task.metric_name,
+                task.higher_is_better) == ("Trajectory_User_Linkage", "foursquare", "NewYork",
+                                           "S2TUL", "po", "Acc@5", True)
+        raise StopIteration
+
+    monkeypatch.setattr(cli.OpenAICompatibleProvider, "complete", lambda *a, **kw: pytest.fail("LLM selection"))
+    monkeypatch.setattr(workflow, "prepare_suites", check_suite)
+    with pytest.raises(StopIteration):
+        cli.main(["evolve", "--llm-model", "offline", "--data-root", str(tmp_path), *routing])
+
+
+def test_local_selection_checks_conflicts():
+    from harness.selection import select_from_query
+    catalog = cli.load_catalog()
+    for query in ("S2TUL Foursquare NYC trajectory recovery", "S2TUL Foursquare Tokyo trajectory user linkage",
+                  "S2TUL Foursquare NYC trajectory user linkage MAE"):
+        with pytest.raises(ValueError, match="task for|requires"):
+            select_from_query(query, None, catalog)
+
+
 @pytest.mark.parametrize("execute", [True, False])
 def test_cli_skill_selection_and_dispatch(monkeypatch, capsys, selection, execute):
     query = "纽约 Foursquare 做下一地点预测，联合优化"

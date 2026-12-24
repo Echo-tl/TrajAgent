@@ -50,7 +50,7 @@ def test_porto_protocol(tmp_path):
     assert pilot_suite(diagnosis, 1).budget.epochs == 20
     assert selection.budget.sample_sequences == 20000
     assert {c.seed for c in selection.cases} == {10, 11, 12}
-    assert selection.budget.stage_turns == final.budget.stage_turns == 6
+    assert selection.budget.stage_turns == final.budget.stage_turns == 4
     assert final.budget.sample_sequences is None and final.budget.epochs == 50
     assert [c.seed for c in final.cases] == [100, 101, 102]
     args.pilot = True

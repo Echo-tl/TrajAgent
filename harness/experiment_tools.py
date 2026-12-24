@@ -3,6 +3,7 @@ from time import monotonic
 from pydantic import create_model
 
 from .conditional_policy import resolve
+from .search_rules import valid_edit
 from .backend import TrainingBackend, config_diff, read_model_config
 from .env_runner import ExecutionError
 from .profile import parameter_schema, parameter_groups
@@ -99,6 +100,8 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
         else:
             ranked = [record for record in state.ranked() if record.stage in (Stage.BASELINE, Stage.OPTIMIZE_DA)]
         parent = ranked[0]
+        if "rule_parent_id" in decision:
+            parent = next(r for r in ranked if r.exp_id == decision["rule_parent_id"])
         effective_overrides = {**(parent.overrides or {}), **values} if parent_mode == "best_overall" else dict(values)
         before = read_model_config(state.root, parent)
         if before is None:
@@ -109,6 +112,10 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
         error = None
         if not changes:
             error = "po_no_change"
+        elif "allowed" in decision and not valid_edit(decision["allowed"], changes):
+            state.trace("rule_violation", rule_id=decision["rule_id"], effective_changes=changes)
+            return ToolResult(ok=False, error_type="po_rule_violation",
+                              summary="The proposal violates po_decision.allowed. Follow the listed parameters and values.")
         elif limit is not None and len(changes) > limit:
             error = "po_change_limit"
         state.trace("po_proposal_check", parent_exp_id=parent.exp_id, effective_changes=changes,

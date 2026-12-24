@@ -59,12 +59,14 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
         provider = args.provider
     else:
         provider = OpenAICompatibleProvider(llm_model, suite.llm_tool_mode, args.llm_base_url,
-                                            {**suite.llm_extra_body, "seed": case.seed})
+                                            {**suite.llm_extra_body, "seed": getattr(args, "llm_seed", case.seed)})
     harness = HarnessOrchestrator(task, config, profile, model_profile, provider)
     if args.backend == "real" and suite.purpose in ("diagnosis", "policy_selection") and (
             suite.model == "MulT-TTE" or sequence.nested_validation(suite)):
         harness.state.baseline_pool = getattr(args, "baseline_pool", None)
     harness.loop.fork = getattr(args, "fork", None)
+    harness.loop.initial_overrides = getattr(args, "initial_overrides", None)
+    harness.loop.initial_reason = getattr(args, "initial_reason", None)
     harness.state.dry_run = bool(getattr(harness.loop.fork, "samples", 0))
     print(f"{case.case_id} seed={case.seed} run={harness.state.root}", flush=True)
     start = monotonic()
@@ -147,6 +149,8 @@ def evaluate_suite(args, policy=None):
         "policy": policy.model_dump(mode="json") if policy else None,
     }
     report_metadata["effective_mode"] = effective_mode(suite.mode, policy)
+    if getattr(args, "initial_overrides", None) is not None:
+        report_metadata.update(initial_branch=args.initial_branch, initial_overrides=args.initial_overrides)
     if suite.mode in ("da", "joint"):
         report_metadata["da_operators"] = list(da_operator_names(policy))
     if args.compare_to:

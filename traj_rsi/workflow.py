@@ -9,11 +9,12 @@ from eval_harness.suite import Suite, digest_json, harness_source
 from harness.llm_provider import OpenAICompatibleProvider, append_llm_call
 from harness.policy_registry import active_policy, read_json
 from harness.profile import load_catalog
-from harness.selection import RunnableSelection, select_from_query
+from harness.selection import RunnableSelection, catalog_selection, select_from_query
 from harness.state import write_json
 from .__main__ import agent_report
 from .diagnosis import identify_patterns, report_runs
-from .crr import settings as same_state_settings
+from .initial_exploration import first_edit, propose_starts
+from .crr import MAX_ROUNDS, settings as competition_settings
 from harness.shared_baseline import BaselinePool
 from .evolution import DEFAULT_CANDIDATES_PER_ROUND, cycle, parse_args, save_suite_paths
 from .strategy import Gate, check_suite_roles
@@ -48,7 +49,7 @@ def split_suites(args, evolve, final):
     from eval_harness.sequence import nested_validation, outer_groups
     legacy = getattr(args, "shared_evolve", False)
     if not args.pilot and evolve.mode == "po":
-        turns = getattr(args, "search_turns", None) or (evolve.budget.stage_turns if legacy else 6)
+        turns = getattr(args, "search_turns", None) or (evolve.budget.stage_turns if legacy else 4)
         screen = getattr(args, "screen_turns", None)
         if screen is None and not legacy:
             screen = min(4, turns)
@@ -139,7 +140,7 @@ def prepare_suites(args, task):
 
 
 def comparison_mode(args, suites):
-    """Same-state comparison is the default for nested PO studies that share one outer partition."""
+    """Full-search competition is the default for nested PO studies that share one outer partition."""
     from eval_harness.sequence import nested_validation
     supported = (suites[0] == suites[1] and suites[1].mode == "po" and not args.pilot
                  and not getattr(args, "shared_evolve", False)
@@ -153,7 +154,7 @@ def comparison_mode(args, suites):
     return chosen
 
 
-def diagnose(report, directory, suite, output):
+def diagnose(report, directory, suite, output, branches=()):
     if (report["suite_purpose"] != "diagnosis" or report["llm_model"] != suite.llm_model
             or report["suite_config_sha256"] != digest_json(suite.model_dump(mode="json"))
             or {c["case_id"] for c in report["cases"]} != {c.case_id for c in suite.cases}
@@ -164,6 +165,10 @@ def diagnose(report, directory, suite, output):
     if not rows or any(r["suite_purpose"] != "diagnosis" or r["partition_sha256"] != partitions[r["case_id"]]
                        or r["evaluation_id"] != report["evaluation_id"] for r in rows):
         raise ValueError("Diagnosis evidence does not match its suite.")
+    for path in branches:
+        branch = read_json(path)["initial_branch"]
+        for row in report_runs([path], []):
+            rows.append(dict(row, initial_branch=branch))
     hints = agent_report(identify_patterns(rows))
     path = output / "optimizer_diagnosis.json"
     write_json(path, hints.model_dump(mode="json"))
@@ -183,7 +188,14 @@ def run_workflow(args):
         raise ValueError("Supply --llm-model, --data-root and a valid LLM configuration.")
     provider = OpenAICompatibleProvider(args.llm_model, args.llm_tool_mode, args.llm_base_url, args.llm_extra_body)
     selection_calls = []
-    result = select_from_query(args.query, provider, load_catalog(), log=selection_calls)
+    catalog = load_catalog()
+    fields = {key: getattr(args, key, None) for key in ("model", "dataset", "task", "city", "mode", "metric")}
+    if any(fields.values()):
+        if not fields["model"] or not fields["dataset"] or args.query:
+            raise ValueError("Use either --query or structured selection with --model and --dataset.")
+        result = catalog_selection(catalog, **fields)
+    else:
+        result = select_from_query(args.query, provider, catalog, log=selection_calls)
     print(result.model_dump_json(), flush=True)
     if not isinstance(result, RunnableSelection):
         return 1
@@ -192,8 +204,10 @@ def run_workflow(args):
     comparison = comparison_mode(args, suites)
     controls = read_json(args.controls) if getattr(args, "controls", None) else None
     if controls and comparison != "crr":
-        raise ValueError("--controls requires the same-state comparison.")
-    rounds_requested = args.rounds if args.rounds is not None else 6 if comparison == "crr" else 2
+        raise ValueError("--controls requires the full-search competition.")
+    rounds_requested = args.rounds or 2
+    if comparison == "crr":
+        rounds_requested = min(args.rounds or MAX_ROUNDS, MAX_ROUNDS)
     parallel = getattr(args, "parallel", None)
     if parallel is None:
         parallel = 3 if comparison == "crr" and args.gpu_id is not None else 1
@@ -204,9 +218,12 @@ def run_workflow(args):
                 "device": args.gpu_id, "endpoint_hash": digest_json(provider.base_url)}
     isolated = suites[0] != suites[1]
     targeted = not getattr(args, "shared_evolve", False)
+    explore = comparison == "crr" and not controls and len(suites[0].cases) == 3
+    if explore:
+        identity["initial_branches"] = ["initial", "explore_a", "explore_b"]
     identity["targeted"] = targeted
     if comparison == "crr":
-        identity["comparison"] = {"kind": "crr", **same_state_settings()}
+        identity["comparison"] = {"kind": "crr", **competition_settings()}
     if isolated:
         identity["diagnosis"] = suites[0].model_dump(mode="json")
     if porto or sequence.nested_validation(suites[0]):
@@ -273,7 +290,28 @@ def run_workflow(args):
         compare_to=None, output_dir=output / "diagnosis", save_weights=args.save_weights,
         baseline_pool=BaselinePool() if comparison == "crr" else None, parallel=parallel)
     report, directory = evaluate_suite(options, parent)
-    diagnosis = diagnose(report, directory, suites[0], output)
+    branches = []
+    if explore:
+        if any(c["status"] != "done" or c["training_failures"] for c in report["cases"]):
+            raise ValueError(f"Incomplete initial reference. See {directory}/report.json")
+        starts = propose_starts(provider, suites[0], parent, report["cases"], output / "llm_calls.jsonl")
+        write_json(output / "initial_branches.json", {
+            "reference": {c["case_id"]: first_edit(c) for c in report["cases"]}, **{
+                branch: plan["overrides"] for branch, plan in starts.items()}})
+        for branch, plan in starts.items():
+            edit = plan["overrides"]
+            branch_options = argparse.Namespace(**vars(options))
+            branch_options.output_dir = output / branch
+            branch_options.initial_branch = branch
+            branch_options.initial_overrides = edit
+            branch_options.initial_reason = plan["reason"]
+            extra, folder = evaluate_suite(branch_options, parent)
+            for case in extra["cases"]:
+                if (case["status"] != "done" or case["training_failures"]
+                        or not case["baseline_reused"] or first_edit(case) != edit):
+                    raise ValueError(f"Invalid initial branch {branch}. See {folder}/report.json")
+            branches.append(folder / "report.json")
+    diagnosis = diagnose(report, directory, suites[0], output, branches)
     resolved = gate.resolve(report["cases"])
     write_json(output / "protocol.json", {**identity, "resolved_criteria": resolved.model_dump()})
     config = parse_args([*paths, "--diagnosis-report", str(diagnosis), "--backend", "real",
@@ -286,6 +324,7 @@ def run_workflow(args):
         config.baseline_pool = options.baseline_pool
     config.evidence_archive = registry / "gated.evidence.json"
     config.initial_evaluation = directory / "report.json"
+    config.initial_branches = branches
     config.resolved_criteria = resolved
     config.data_root, config.gpu_id = args.data_root, args.gpu_id
     config.llm_base_url, config.save_weights = args.llm_base_url, args.save_weights

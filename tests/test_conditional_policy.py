@@ -23,6 +23,37 @@ def policy(**kwargs):
     return OptimizerPolicy(policy_version="v2", **kwargs)
 
 
+def test_s2tul_rule_priority_boundary_and_fallback():
+    from harness.search_rules import apply_rules, valid_edit
+    from harness.profile import load_catalog, parameter_groups
+    entry = load_catalog()["models"]["S2TUL"]
+    space = {k: v for k, v in entry["parameters"].items() if v.get("tunable", True)}
+    groups = {k: group for group, keys in parameter_groups(entry).items() for k in keys}
+    start = {k: v["default"] for k, v in space.items()}
+    data = dict(facts={"turn": 3, "last_parameter_at_boundary": True},
+                configs={"base": start, "best": dict(start, hidden_size=128)},
+                previous="best", last={"hidden_size": (64, 128)}, touched=["hidden_size"],
+                successful=["hidden_size"], categories=groups, space=space)
+    turn = dict(field="turn", operator=">=", value=3)
+    boundary = dict(field="last_parameter_at_boundary", operator="==", value=True)
+    switch = dict(id="switch", priority=2, condition={"all": [turn, boundary]},
+                  action=dict(parameter_selection="untried_categories", category="optimization",
+                              direction="increase", step_size="adjacent", max_changes=1))
+    extend = dict(id="extend", priority=3, condition={"any": [turn, boundary]},
+                  action=dict(parameter_selection="last_changed", direction="continue"))
+    candidate = policy(rules=[switch, extend])
+    outcome = apply_rules(candidate, resolve(candidate, "improving", False, 0), data, "base", "best")
+    assert outcome["skipped_rules"] == ["extend"]
+    assert outcome["rule_id"] == "switch" and outcome["rule_parent_id"] == "best"
+    assert outcome["allowed"] == {"lr": {"choices": [.01]}}
+    assert not valid_edit(outcome["allowed"], [dict(parameter="lr", before=.001, after=.0001)])
+    assert not valid_edit(outcome["allowed"], [dict(parameter="dropout", before=.1, after=.15)])
+    with pytest.raises(ValidationError):
+        policy(rules=[switch, switch])
+    with pytest.raises(ValidationError):
+        policy(rules=[dict(switch, condition={"all": [dict(turn, value=True)]})])
+
+
 def test_neutral_and_priority():
     assert resolve(policy(), "initial", False, 0)["limit"] is None
     assert policy_fingerprint(policy(max_effective_changes=2)) == policy_fingerprint(
@@ -38,6 +69,26 @@ def test_neutral_and_priority():
                 {"search_strategy": {"final": "invalid"}}, {"retrieval_triggers": ["repeat", "repeat"]}]:
         with pytest.raises(ValidationError):
             policy(**bad)
+
+
+def test_rule_blocks_out_of_scope_training_and_inherits_previous(tmp_path, monkeypatch):
+    suite = Suite.model_validate_json(DEFAULT_SUITE.read_text(encoding="utf8"))
+    profile, model = load_profile(suite.task, suite.dataset, suite.model)
+    task = TaskSpec(task=suite.task, dataset=suite.dataset, city=suite.city, model=suite.model,
+                    mode="po", metric_name=suite.metric_name, higher_is_better=True)
+    monkeypatch.setitem(BACKENDS, "fixture", lambda state, *_: Scores(state, None, model))
+    rule = dict(id="recover", priority=1, condition={"all": [
+        dict(field="gain_from_best", operator="<", value=0)]},
+        action=dict(parent="previous_config", category="optimization", max_changes=1))
+    config = RunConfig(python=Path(sys.executable), formatted_input=tmp_path / "mock.csv", runs_dir=tmp_path,
+                       stage_turns=4, policy=policy(rules=[rule]), fixed_partition=suite.cases[0].partition)
+    provider = Provider()
+    root = HarnessOrchestrator(task, config, {**profile, "backend":"fixture"}, model, provider).run()
+    third = provider.prompts[2]
+    assert third["po_parent_exp_id"] == "exp-003"
+    assert third["po_decision"]["rule_id"] == "recover"
+    assert provider.prompts[3]["observations"][-1]["error_type"] == "po_rule_violation"
+    assert len((root / "ledger.jsonl").read_text(encoding="utf8").splitlines()) == 3
 
 
 def test_outer_partial_edit_and_leaf_limit():

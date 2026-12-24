@@ -5,12 +5,13 @@ from typing import Tuple
 from .skill_manager import stage_knowledge
 
 from .conditional_policy import resolve, signals
+from .search_rules import apply_rules, snapshot
 from .context import build_context
 from .diagnostic_context import DiagnosticReport
 from .env_runner import ExecutionError
 from .backend import config_diff, read_model_config
 from .experience import ExperienceMemory, cited_ids, distilled_trigger, experience_feedback
-from .llm_provider import ModelProvider
+from .llm_provider import ModelProvider, ToolCall, pop_edit_reason, require_edit_reason
 from .memory import working_memory
 from .schemas import Stage, ToolResult
 from .state import write_json
@@ -24,6 +25,8 @@ class UnifiedAgentLoop:
         self.provider = provider
         self.experiences = None
         self.fork = None
+        self.initial_overrides = None
+        self.initial_reason = None
         path = self.state.config.diagnosis_report
         self.diagnostics = DiagnosticReport.model_validate_json(path.read_text(encoding="utf-8")) if path else None
 
@@ -73,6 +76,7 @@ class UnifiedAgentLoop:
         for index in range(1, self.fork.samples + 1):
             call = self.provider.complete(messages, tools, turn, remaining)
             arguments = dict(call.arguments) if call.arguments is not None else None
+            reason = pop_edit_reason(call.name, arguments)
             if arguments is not None and injected:
                 arguments.pop("experience_ids", None)
             if call.exchange is not None:
@@ -80,7 +84,7 @@ class UnifiedAgentLoop:
                                         decision_snapshot_id=snapshot_id, **call.exchange)
             result = (self.registry.invoke(allowed, call.name, arguments) if call.name else
                       ToolResult(ok=False, error_type="no_tool_call", summary="No tool call found."))
-            self.state.trace("decision_sample", turn=turn, sample=index, tool=call.name, arguments=arguments,
+            self.state.trace("decision_sample", turn=turn, sample=index, tool=call.name, arguments=arguments, reason=reason,
                              ok=result.ok, error_type=result.error_type, overrides=result.data.get("overrides"),
                              fallback_model=call.fallback_model)
         return ToolResult(summary="Decision samples recorded.", data={"finish": True}), None
@@ -97,16 +101,20 @@ class UnifiedAgentLoop:
         if before.stage == Stage.OPTIMIZE_PO:
             inputs = signals(before)
             decision = resolve(policy, **inputs)
-            self.state.po_decision = decision
             fixed_id = before.parent_exp_id
-            parent_id = before.best_exp_id if decision["parent_mode"] == "best_overall" else before.parent_exp_id
+            rule_state = snapshot(self.state, before)
+            if policy and policy.rules and not (turn == 1 and self.initial_overrides is not None):
+                decision = apply_rules(policy, decision, rule_state, fixed_id, before.best_exp_id)
+            self.state.po_decision = decision
+            parent_id = decision.get("rule_parent_id") or (
+                before.best_exp_id if decision["parent_mode"] == "best_overall" else fixed_id)
             parent = next((r for r in self.state.records if r.exp_id == parent_id), None)
             parent_config = read_model_config(self.state.root, parent)
             if parent:
                 before = before.model_copy(update={"parent_exp_id": parent_id, "parent_augmentation": parent.augmentation})
             if policy:
                 triggers, mode = policy.retrieval_triggers, policy.experience_selection_mode
-            context = dict(signals=inputs, resolved=decision, parent_id=parent_id,
+            context = dict(signals=inputs, resolved=decision, parent_id=parent_id, rule_state=rule_state,
                            fixed_parent_id=fixed_id, best_parent_id=before.best_exp_id)
         active = enabled and top_k > 0
         retrieved = self.experiences.retrieve(before, triggers=triggers, mode=mode, parent_config=parent_config,
@@ -142,9 +150,17 @@ class UnifiedAgentLoop:
         if context:
             for tool in tools:
                 if tool["name"] == "try_parameters":
+                    require_edit_reason(tool)
                     if decision["limit"] is not None:
                         tool["description"] += f' Submit between 1 and {decision["limit"]} effective changes.'
-                    if decision["parent_mode"] == "best_overall":
+                    if "allowed" in decision:
+                        fields = tool["parameters"]["$defs"]["ModelOverrides"]["properties"]
+                        for key in list(fields):
+                            if key not in decision["allowed"]:
+                                del fields[key]
+                            elif "choices" in decision["allowed"][key]:
+                                fields[key] = {"enum": decision["allowed"][key]["choices"]}
+                    elif decision["parent_mode"] == "best_overall":
                         tool["description"] += " Apply overrides on top of the best configuration."
         if injected:
             for tool in tools:
@@ -163,12 +179,17 @@ class UnifiedAgentLoop:
         if self.fork and getattr(self.fork, "samples", 0):
             return self._sample(allowed, messages, tools, turn, remaining, injected, before.snapshot_id)
         # The provider splits the remaining budget across its endpoints (INNER_WAITS).
-        call = self.provider.complete(messages, tools, turn, remaining)
+        if turn == 1 and before.stage == Stage.OPTIMIZE_PO and self.initial_overrides is not None:
+            call = ToolCall("try_parameters", {"overrides": self.initial_overrides, "reason": self.initial_reason},
+                            source="initial_exploration")
+        else:
+            call = self.provider.complete(messages, tools, turn, remaining)
         arguments = dict(call.arguments) if call.arguments is not None else None
+        reason = pop_edit_reason(call.name, arguments)
         raw_citations = arguments.pop("experience_ids", None) if arguments is not None and injected else None
         reported = cited_ids(raw_citations, injected)
         self.state.trace("decision", turn=turn, snapshot_id=before.snapshot_id, tool=call.name,
-                         arguments=arguments, source=call.source,
+                         arguments=arguments, source=call.source, reason=reason,
                          agent_report={"cited_experience_ids": reported, "raw_citations": raw_citations},
                          response_model=call.response_model, system_fingerprint=call.system_fingerprint,
                          finish_reason=call.finish_reason, fallback_model=call.fallback_model,
@@ -195,6 +216,11 @@ class UnifiedAgentLoop:
             records = {r.exp_id: r for r in self.state.records}
             changes = config_diff(read_model_config(self.state.root, records.get(trial.parent_exp_id)),
                                   read_model_config(self.state.root, records.get(exp_id)))
+        if context:
+            observation.update(turn=turn, reason=reason, exp_id=exp_id,
+                               parent_exp_id=parent_id, effective_changes=changes)
+            if not result.ok:
+                observation["attempted_overrides"] = (arguments or {}).get("overrides")
         if context and changes is not None:
             changed = {c["parameter"] for c in changes}
             categories = [name for name, params in context["parameter_groups"].items()

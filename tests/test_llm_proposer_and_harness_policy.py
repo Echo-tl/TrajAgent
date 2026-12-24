@@ -341,7 +341,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
             {"experience_top_k": 3},
             {"max_effective_changes": 3},
             {"po_parent_mode": "best_overall"},
-            {"recent_trials_window": 1},
+            {"experience_top_k": 5},
         ]
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()):
             root = Path(folder)

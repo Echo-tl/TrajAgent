@@ -24,14 +24,14 @@ ActSTD 是基于**生成对抗模仿学习（GAIL）与神经微分方程（Neur
 
 ## 三、可调超参数与含义说明
 
-默认值参照作者的 [app.py 参数定义](https://github.com/tsinghua-fib-lab/Activity-Trajectory-Generation/blob/main/src/app.py#L59-L135)。目录将通用学习率映射到[预训练](https://github.com/tsinghua-fib-lab/Activity-Trajectory-Generation/blob/main/src/PreTrainer.py#L120)的 `lr`。[GAIL 阶段](https://github.com/tsinghua-fib-lab/Activity-Trajectory-Generation/blob/main/src/Trainer_GAIL.py#L60-L65)另设策略、价值和判别器学习率。表中范围为本目录的候选搜索范围。
+默认值参照作者的 [app.py 参数定义](https://github.com/tsinghua-fib-lab/Activity-Trajectory-Generation/blob/main/src/app.py#L59-L135)。目录将通用学习率映射到[预训练](https://github.com/tsinghua-fib-lab/Activity-Trajectory-Generation/blob/main/src/PreTrainer.py#L120)的 `lr`。[GAIL 阶段](https://github.com/tsinghua-fib-lab/Activity-Trajectory-Generation/blob/main/src/Trainer_GAIL.py#L60-L65)另设策略、价值和判别器学习率。
 
-| 参数名 | 类型 | 默认值 | 搜索范围 | 作用、可能收益与风险 |
-|---|---|---|---|---|
-| `hidden_size` | `int` | `32` | `[32, 512]` | 上游 hidden_size，ODE 各层宽度由 hdims 单独配置。加宽可容纳更多特征，但增加计算量和过拟合风险。缩窄可节省资源，但可能限制复杂模式的表达。 |
-| `embedding_size` | `int` | `256` | `[32, 512]` | 旧调参接口的候选字段。上游分别定义活动类型、周和小时维度，没有同名统一开关。 |
-| `batch_size` | `int` | `32` | `[8, 256]` | 预训练批大小，对应 pretrain_batch。较大批次可降低梯度噪声，但占用更多显存且每轮更新较少。较小批次可增加更新次数，但波动可能更大。 |
-| `learning_rate` | `float` | `0.001` | `(0, 0.05]` | 预训练基础学习率，对应 lr，GAIL 优化器单独配置。步长较大时可能更快降低损失，也可能越过较优解而震荡。较小步长有利于细调，但有限轮数内可能收敛不足。 |
+| 参数名 | 类型 | 默认值 | 作用、可能收益与风险 |
+|---|---|---|---|
+| `hidden_size` | `int` | `32` | 上游 hidden_size，ODE 各层宽度由 hdims 单独配置。加宽可容纳更多特征，但增加计算量和过拟合风险。缩窄可节省资源，但可能限制复杂模式的表达。 |
+| `embedding_size` | `int` | `256` | 旧调参接口的候选字段。上游分别定义活动类型、周和小时维度，没有同名统一开关。 |
+| `batch_size` | `int` | `32` | 预训练批大小，对应 pretrain_batch。较大批次可降低梯度噪声，但占用更多显存且每轮更新较少。较小批次可增加更新次数，但波动可能更大。 |
+| `learning_rate` | `float` | `0.001` | 预训练基础学习率，对应 lr，GAIL 优化器单独配置。步长较大时可能更快降低损失，也可能越过较优解而震荡。较小步长有利于细调，但有限轮数内可能收敛不足。 |
 
 ---
 

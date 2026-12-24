@@ -71,7 +71,7 @@ def search_evidence(state, working, parent):
 
 
 def build_context(state, stage_instruction, observations, working=None, retrieval=None, diagnostics=None):
-    """Preserve the task and tool policy; bound only the experiment and dialogue history."""
+    """Expose the current trajectory prefix, including unsuccessful decisions."""
     metric = state.task.metric_name
 
     def memory(record):
@@ -84,7 +84,6 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
         }
 
     policy = state.config.policy
-    window = policy.recent_trials_window if policy else 3
     system = (
         "You optimize TrajAgent experiments through registered tools. "
         "Use validation scores to decide. Call one available tool per turn. "
@@ -100,8 +99,8 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
         "da_enabled": state.task.mode in ("da", "joint") and (policy is None or policy.da_enabled),
         "baseline": next((memory(r) for r in state.records if r.stage.value == "baseline"), None),
         "best": [memory(r) for r in state.ranked()[:3]],
-        "recent": [memory(r) for r in state.records[-window:]],
-        "observations": observations[-2:],
+        "recent": [memory(r) for r in state.records],
+        "observations": observations,
     }
     if working is not None:
         snapshot = working.model_dump(mode="json")
@@ -110,7 +109,6 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
         snapshot.pop("snapshot_id")
         snapshot.pop("seconds_remaining")
         snapshot["attempt_count"] = len(snapshot["attempts"])
-        snapshot["attempts"] = snapshot["attempts"][-5:]
         for attempt in snapshot["attempts"]:
             attempt.pop("run_id")
         payload["working_memory"] = snapshot
@@ -134,18 +132,23 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
         if state.stage == Stage.OPTIMIZE_PO:
             decision = getattr(state, "po_decision", None) or resolve(policy, **signals(working))
             best = decision["parent_mode"] == "best_overall"
-            parent_id = working.best_exp_id if best else working.parent_exp_id
+            parent_id = decision.get("rule_parent_id") or (working.best_exp_id if best else working.parent_exp_id)
             parent = next((r for r in state.records if r.exp_id == parent_id), None)
             payload["po_parent_exp_id"] = parent_id
             payload["po_parent_configuration"] = read_model_config(state.root, parent)
             payload["po_decision"] = {**signals(working), **decision}
             system += " Follow po_decision and the effective change limit relative to po_parent_configuration. "
             system += GUIDANCE.get(decision["action"], "")
+            if "allowed" in decision:
+                system += (" Only change parameters in po_decision.allowed. Follow each listed choice set or"
+                           " direction relative to po_parent_configuration. These restrictions take priority.")
             groups = getattr(state, "parameter_groups", {})
             payload["po_search"] = search_evidence(state, working, parent)
             payload["parameter_groups"] = groups
             system += (
-                " Use po_search for the remaining budget and inner validation evidence. Each change shows "
+                " The observations list covers all prior decisions in this stage. "
+                "Check each reason against actual edits and feedback. "
+                "Use po_search for the remaining budget and inner validation evidence. Each change shows "
                 "[before, after] relative to that trial's actual parent. Positive gains always mean better. "
                 "training_by_id reports available sample counts, stopping information and up to three latest "
                 "inner validation scores in epoch order. Treat short runs as uncertain. "

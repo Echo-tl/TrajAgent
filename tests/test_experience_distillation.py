@@ -168,3 +168,50 @@ def test_merge_across_policies_keeps_counterexamples():
     assert mixed.validation_status == "mixed" and mixed.counterexamples[0].run_id == "r3"
     assert len(distill([a, dict(b, epochs=2)])) == 2
     assert len(distill([a, dict(b, parent_config_sha256="other")])) == 2
+
+
+def test_behavioral_failure_gate_and_lesson(monkeypatch, tmp_path):
+    import json
+    from traj_rsi import lessons
+    from traj_rsi.writeback import merge
+
+    def trial(seed, value, gain):
+        return dict(observation(str(seed), "partition"), stage="optimize_po", seed=seed,
+                    single_outer=True, gain=gain, outcome="regressed" if gain < 0 else "improved",
+                    reason="Lower dropout to improve fit.", role="candidate",
+                    effective_changes=[dict(parameter="dropout", before=.1, after=value)])
+
+    first = trial(1, .05, -.002)
+    second = trial(2, .08, -.003)
+    exact = merge(distill([first, dict(first, run_id="reuse"), second]))
+    assert sum(len(e.supporting_evidence) for e in exact) == 2
+    pooled, = lessons.directional_rules(exact)
+    assert not list(lessons.directional_rules(merge(distill([first, trial(1, .08, -.003)]))))
+    assert not list(lessons.directional_rules(merge(distill([first, trial(2, .08, .003)]))))
+    assert not list(lessons.directional_rules(merge(distill(
+        [first, second, dict(trial(3, .06, 0), outcome="tied")], keep_ties=True))))
+    accepted, rejected = gate([*exact, pooled], llm_model=None, adaptive=True)
+    assert accepted == [pooled] and len(rejected) == 2
+
+    def respond(messages, **kwargs):
+        assert first["reason"] in messages[1]["content"]
+        return json.dumps({"lessons": [dict(id=0, direction="regressed", behavior="Avoid reducing dropout",
+                            when="Starting at 0.1", boundary="Only two tested values")]})
+    monkeypatch.setattr(lessons, "call_proposer_llm", respond)
+    lessons.summarize(accepted, "offline", None, {}, tmp_path, 1)
+    assert pooled.prompt_item()["direction"] == "negative"
+    assert pooled.prompt_item()["independent_count"] == 2
+    assert pooled.prompt_item()["independent_unit"] == "seed"
+    assert abs(pooled.prompt_item()["standard_error"] - 0.0005) < 1e-12
+    assert exact[0].prompt_item()["standard_error"] is None
+    assert pooled.prompt_item()["lesson"]["when"] == "Starting at 0.1"
+
+
+def test_default_writeback_uses_evidence_independently_of_labels():
+    sufficient, = distill([observation("a", "p"), observation("b", "q")])
+    for quality in ("helpful", "unverified", "neutral", "harmful"):
+        entry = sufficient.model_copy(update=dict(quality=quality, validation_status="provisional"))
+        assert gate([entry], llm_model=None)[0] == [entry]
+    limited, = distill([observation("a", "p")])
+    limited = limited.model_copy(update=dict(validation_status="corroborated", quality="helpful"))
+    assert not gate([limited], llm_model=None)[0]

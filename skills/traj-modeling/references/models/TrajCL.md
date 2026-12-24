@@ -49,12 +49,12 @@ TrajCL（Contrastive Trajectory Learning）是面向**GPS 轨迹相似度计算�
 
 > 对齐 `UniEnv/etc/model_config/TrajCL.json` 与 `param_optimize/utils/params.py`。
 
-| 参数名 | 类型 | 默认值 | 合法枚举 | 作用、可能收益与风险 |
-|---|---|---|---|---|
-| `trans_attention_head` | `int` | `2` | `[2, 4]` | 双特征注意力头数，必须整除 embedding_dim。总宽度固定时，增加头数可并行建模更多关系，但每头维度变小。减少头数可保留更宽的单头表示，但关系分工可能减少。 |
-| `trans_attention_dropout` | `float` | `0.1` | `[0.05, 0.1, 0.15]` | Transformer 注意力 Dropout 率。提高丢弃率可能缓解过拟合，也可能削弱有效信号。降低丢弃率保留更多特征，但可能增加对训练样本的依赖。 |
-| `trans_attention_layer` | `int` | `2` | `[1, 2, 3, 4]` | Transformer 编码器层数。增加层数可组合更复杂的特征，但训练更慢，短预算下可能收敛不足。减少层数可降低开销，但可能遗漏高阶关系。 |
-| `embedding_dim` | `int` | `128` | `[32, 64, 128, 256]` | 空间与结构特征的联合嵌入维度，也是检索向量宽度。必须能被 trans_attention_head 整除。增大维度可能保留更多轨迹细节，但也增加检索存储、计算和过拟合风险。减小维度可能过滤噪声、降低成本，也可能混淆形状相近的轨迹。 |
+| 参数名 | 类型 | 默认值 | 作用、可能收益与风险 |
+|---|---|---|---|
+| `trans_attention_head` | `int` | `2` | 双特征注意力头数，必须整除 embedding_dim。总宽度固定时，增加头数可并行建模更多关系，但每头维度变小。减少头数可保留更宽的单头表示，但关系分工可能减少。 |
+| `trans_attention_dropout` | `float` | `0.1` | Transformer 注意力 Dropout 率。提高丢弃率可能缓解过拟合，也可能削弱有效信号。降低丢弃率保留更多特征，但可能增加对训练样本的依赖。 |
+| `trans_attention_layer` | `int` | `2` | Transformer 编码器层数。增加层数可组合更复杂的特征，但训练更慢，短预算下可能收敛不足。减少层数可降低开销，但可能遗漏高阶关系。 |
+| `embedding_dim` | `int` | `128` | 空间与结构特征的联合嵌入维度，也是检索向量宽度。必须能被 trans_attention_head 整除。增大维度可能保留更多轨迹细节，但也增加检索存储、计算和过拟合风险。减小维度可能过滤噪声、降低成本，也可能混淆形状相近的轨迹。 |
 
 官方 `config.py` 的默认值与上表（本地 UniEnv 配置）不同：`trans_attention_head` 为 4、`seq_embedding_dim` 为 256、`trans_attention_dropout` 为 0.1、`trans_attention_layer` 为 2。复现论文数字以官方值为准。
 
@@ -62,6 +62,6 @@ TrajCL（Contrastive Trajectory Learning）是面向**GPS 轨迹相似度计算�
 
 ## 五、约束条件
 
-1. **硬结构约束**：`embedding_dim % trans_attention_head == 0`。当前候选维度均不能被 3 整除，故搜索枚举保留 2、4。 [TrajCL 实现](https://github.com/changyanchuan/TrajCL/blob/HEAD/model/dual_attention.py#L23-L33)
+1. **硬结构约束**：`embedding_dim % trans_attention_head == 0`。 [TrajCL 实现](https://github.com/changyanchuan/TrajCL/blob/HEAD/model/dual_attention.py#L23-L33)
 2. 仅适用于 `gps` 轨迹相似度检索与向量表征任务；PO 属于接入候选。
 3. 按检索实验设置选指标并保留其方向。 [TrajCL 论文 §V](https://people.eng.unimelb.edu.au/jianzhongq/papers/ICDE2023_TrajCL.pdf#page=7)

@@ -18,6 +18,12 @@ ACTIONS = {
     **GUIDANCE,
 }
 FIELDS = {
+    "rules": ("hard", "Replace the complete ordered PO rule list (0..8); [] removes all rules. "
+              "Highest priority matching feasible rule wins. Empty domain skips to next rule, then legacy policy. "
+              "Rules select parent and constrain effective edits; the stricter change cap wins. "
+              "Absent observations never match. remaining_budget includes this turn. last_category requires "
+              "a single category, boundary requires one discrete numeric change, successful_parameters uses "
+              "single edits improving the parent. continue/reverse use last edit direction; adjacent requires discrete choices."),
     "parameter_priority": ("soft", "Ordered unique category lists for default, initial, improving, non_improving, regressing, tool_error and final. Empty child inherits default; empty default leaves selection autonomous. Explicit final takes precedence unless recovering; tool errors use tool_error then default. Categories absent from the model are ignored. The list is advice, never a parameter whitelist. Use model_parameter_groups in task_context."),
     "search_strategy": ("mixed", "Choose a phase action. Direction and magnitude are advice, parent choice is enforced."),
     "failure_recovery": ("mixed", "Set trigger_after=1..3 consecutive successful trials missing the historical best and action together. Threshold must be lower than stage_turns. Disable with null and llm_decide."),
@@ -27,7 +33,6 @@ FIELDS = {
     "retrieval_triggers": ("hard", "Unique list of PO events for gated memory. Requires enabled retrieval, positive experience_top_k and matching gated examples. Independent of action guidance."),
     "experience_selection_mode": ("hard", "legacy preserves catalog order. similarity_first prefers the fraction of matching before-values in the selected parent. reliability_first prefers no counterexamples, then more supporting partitions, distinct seeds and evidence. Requires two or more eligible memories. Only gated examples are ranked."),
     "experience_top_k": ("hard", "0..5 injected examples per turn, 0 disables retrieval. Gated entries precede online ones."),
-    "recent_trials_window": ("hard", "1..10 recent experiment records visible to the inner LLM. A larger window matters only when more records exist."),
     "system_guidance": ("soft", "Reusable inner search instructions up to 1200 characters. Do not prescribe fixed model parameters."),
     "tool_description_hint": ("soft", "Extra try_parameters guidance up to 400 characters. Cannot override a cap."),
     "da_enabled": ("hard", "Toggle alone only in joint mode when da_toggle_allowed. Never adds PO turns."),

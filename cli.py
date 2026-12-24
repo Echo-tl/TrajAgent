@@ -59,7 +59,17 @@ def main(argv=None):
     policy_args.add_argument("--policy", type=Path, help="Saved optimizer policy version JSON.")
     policy_args.add_argument("--policy-registry", type=Path, help="Directory containing the published policy registry.")
     evolve = commands.add_parser("evolve", parents=[llm], help="Evolve a supported PO or joint policy on fixed cohorts with a sealed final set.")
-    evolve.add_argument("--query", required=True)
+    from harness.token_budget import TokenBudget
+    for field, spec in TokenBudget.model_fields.items():
+        evolve.add_argument("--" + field.replace("_", "-"), type=int,
+                            help=f"Token budget for {field} (default {spec.default}).")
+    evolve.add_argument("--query", help="Describe the task, or specify --model and --dataset directly.")
+    evolve.add_argument("--model")
+    evolve.add_argument("--dataset", "--source")
+    evolve.add_argument("--task", help="Checked against the model catalog.")
+    evolve.add_argument("--city")
+    evolve.add_argument("--mode", choices=("po", "joint"))
+    evolve.add_argument("--metric", "--metric-name")
     evolve.add_argument("--data-root", type=Path, default=os.environ.get("AUGMOVE_DATA_ROOT"))
     evolve.add_argument("--gpu-id", type=int)
     evolve.add_argument("--output-dir", type=Path, default=Path("eval_runs/workflows"))
@@ -74,7 +84,7 @@ def main(argv=None):
                            help="Replay legacy shared data, candidate-only screening and original turn defaults.")
     evolve.add_argument("--fork-audit", action="store_true", help="Audit active PO decisions with an independent R repeat and candidate fork.")
     evolve.add_argument("--comparison", choices=("crr", "full"),
-                        help="crr compares policies at the same search states (default for nested PO studies). "
+                        help="crr runs full searches and independent RC validation (default for nested PO studies). "
                         "full runs separate complete searches.")
     evolve.add_argument("--parallel", type=int, choices=range(1, 9),
                         help="Trainings that share the GPU at the same time. Default: 3 for crr on a GPU, otherwise 1.")
@@ -82,10 +92,10 @@ def main(argv=None):
                         help="Keep model weights after a crr study. By default they are deleted once everything is scored.")
     evolve.add_argument("--controls", type=Path,
                         help="JSON list of control policies. Tests the comparison itself, then exits without evolving.")
-    evolve.add_argument("--rounds", type=int, choices=range(1, 21), help="Default: 6 with crr, otherwise 2.")
+    evolve.add_argument("--rounds", type=int, choices=range(1, 21), help="CRR defaults to and caps at 3 rounds. Other modes default to 2.")
     evolve.add_argument("--pilot", action="store_true", help="One epoch for user, recovery and event tasks. MulT-TTE Porto uses 1024 training rows for two epochs.")
     evolve.add_argument("--search-turns", type=int, choices=range(1, 21),
-                        help="Formal PO turns per case for sequence models and MulT-TTE (default 6).")
+                        help="Formal PO turns per case for sequence models and MulT-TTE (default 4).")
     evolve.add_argument("--screen-turns", type=int, choices=range(1, 21),
                         help="PO turns per screening arm (default min(4, search turns)).")
     evolve.add_argument("--comparison-max-epochs", type=int,
@@ -98,12 +108,17 @@ def main(argv=None):
     try:
         if args.command == "evolve":
             from traj_rsi.workflow import run_workflow
+            if isinstance(args.llm_extra_body, dict):
+                custom = {key: getattr(args, key) for key in TokenBudget.model_fields if getattr(args, key) is not None}
+                if custom:
+                    if not isinstance(args.llm_extra_body.get("token_budget", {}), dict):
+                        raise ValueError("token_budget must be a JSON object.")
+                    args.llm_extra_body.setdefault("token_budget", {}).update(custom)
+                TokenBudget.from_options(args.llm_extra_body)
             return run_workflow(args)
         if not isinstance(args.llm_extra_body, dict):
             raise ValueError("--llm-extra-body must be a JSON object.")
         automatic = args.command == "select" or args.auto_select
-        if automatic and not args.llm_model:
-            raise ValueError("Automatic selection requires --llm-model.")
         if args.command == "run" and (automatic or args.selection is not None):
             if any(field is not None for field in (args.task, args.dataset, args.city, args.model, args.mode)):
                 raise ValueError("Automatic selection or --selection supplies task, dataset, city, model, and mode.")

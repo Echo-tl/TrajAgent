@@ -59,7 +59,7 @@ def test_citation_must_touch_related_fields_and_edit_count_is_capped():
     suite, report, parent, criteria = setup()
     replies = [
         reply({"experience_top_k": 1}, "da_operator_regression-y"),
-        reply({"max_effective_changes": 3, "recent_trials_window": 7, "experience_top_k": 4}),
+        reply({"max_effective_changes": 3, "po_parent_mode": "best_overall", "experience_top_k": 4}),
         reply({"da_guidance": "Avoid Ti-crop on short sessions."}, "da_operator_regression-y"),
     ]
     seen = []
@@ -128,7 +128,7 @@ def test_workflow_early_stop_after_completed_rounds_counts_as_success(legacy_cat
     def propose(messages, **kwargs):
         slot = len(json.loads(messages[1]["content"]).get("other_candidates_in_this_round", []))
         changes = [{"skip_repeated_da": True}, {"max_effective_changes": 3}, {"include_previous_overrides": True},
-                   {"po_parent_mode": "best_overall"}, {"recent_trials_window": 1}][slot]
+                   {"po_parent_mode": "best_overall"}, {"experience_top_k": 5}][slot]
         return reply(changes)
 
     def stopped_cycle(config):
@@ -234,7 +234,7 @@ def test_default_allows_three_edits():
     suite, report, parent, criteria = setup()
     def propose(messages, attempt):
         assert json.loads(messages[1]["content"])["max_changed_fields"] is None
-        return reply({"max_effective_changes": 3, "recent_trials_window": 7, "experience_top_k": 4})
+        return reply({"max_effective_changes": 3, "po_parent_mode": "best_overall", "experience_top_k": 4})
     patch = propose_with_llm(report, suite, parent, criteria, llm_callable=propose)
     assert len(patch.feedback["policy_diff"]) == 3
 

@@ -8,7 +8,7 @@ import argparse
 import json
 from pathlib import Path
 
-from harness.experience import DistilledExperience
+from harness.experience import DistilledExperience, independent_gains, unique_observations
 from harness.state import write_json
 
 GATED_STATUS = "gated_online"
@@ -29,31 +29,38 @@ def evidence_passes(entry, min_mean_abs_gain):
     return abs(sum(gains) / len(gains)) >= min_mean_abs_gain
 
 
-def gate(entries, *, llm_model, allowed_quality=("helpful",), min_mean_abs_gain=None):
-    """Split distilled rules into accepted and rejected lists, with a reason for each rejection.
+def consistency_failure(entry):
+    gains = independent_gains(entry)
+    if len(gains) < 2:
+        return "Fewer than two independent seeds or partitions."
+    if entry.counterexamples or not evidence_passes(entry, 0):
+        return "Conflicting or tied observations."
+    return None
 
-    Retrieval quality labels need a separate retrieval A/B comparison, so freshly distilled
-    rules are ``unverified``. When ``min_mean_abs_gain`` is set, an unverified rule is still
-    admitted if its own supporting evidence passes ``evidence_passes``. Measured ``neutral``
-    or ``harmful`` labels are never overridden.
-    """
+
+def gate(entries, *, llm_model, allowed_quality=None, min_mean_abs_gain=None, adaptive=None):
+    """Use measured evidence by default. Explicit quality filters support legacy experiments."""
+    if adaptive is None:
+        adaptive = allowed_quality is None and min_mean_abs_gain is None
     accepted, rejected = [], []
     for raw in entries:
         entry = raw if isinstance(raw, DistilledExperience) else DistilledExperience.model_validate(raw)
+        entry.require_diagnosis()
         reasons = []
         if entry.conditions.get("llm_model") != llm_model:
             reasons.append(f"Recorded under LLM {entry.conditions.get('llm_model')!r}, not {llm_model!r}.")
-        if entry.validation_status != "corroborated":
-            reasons.append(f"Validation status is {entry.validation_status}, not corroborated.")
-        if entry.quality not in allowed_quality:
-            if (entry.quality == "unverified" and min_mean_abs_gain is not None
-                    and evidence_passes(entry, min_mean_abs_gain)):
-                pass
-            elif entry.quality == "unverified" and min_mean_abs_gain is not None:
-                reasons.append(f"Quality is unverified and its evidence does not reach a consistent mean "
-                               f"validation change of {min_mean_abs_gain}.")
+        failure = consistency_failure(entry)
+        if failure:
+            reasons.append(failure)
+        if allowed_quality is not None and entry.quality not in allowed_quality:
+            if entry.quality == "unverified" and min_mean_abs_gain is not None:
+                if not evidence_passes(entry, min_mean_abs_gain):
+                    reasons.append(f"Evidence does not reach a consistent mean change of {min_mean_abs_gain}.")
             else:
-                reasons.append(f"Quality is {entry.quality}; allowed: {', '.join(allowed_quality)}.")
+                reasons.append(f"Explicit quality filter excludes {entry.quality}.")
+        elif not adaptive and allowed_quality is None and min_mean_abs_gain is not None:
+            if not evidence_passes(entry, min_mean_abs_gain):
+                reasons.append(f"Evidence does not reach a consistent mean change of {min_mean_abs_gain}.")
         if reasons:
             rejected.append({"experience_id": entry.experience_id, "reasons": reasons})
         else:
@@ -86,13 +93,13 @@ def merge(*groups):
             single = single or old.conditions.get("single_outer", False)
             trials = {(e.run_id, e.step_id): e for rule in (old, entry)
                       for e in rule.supporting_evidence + rule.counterexamples}
-            direction = old.supporting_evidence[0].outcome
+            direction = next((item.outcome for item in trials.values() if item.outcome != "tied"), "tied")
             support = [e for e in trials.values() if e.outcome == direction]
             counter = [e for e in trials.values() if e.outcome != direction]
             partitions = {e.partition_sha256 for e in support if e.partition_sha256}
             seeds = {e.seed for e in support if e.seed is not None}
             repeated = len(partitions) >= 2 or (single and len(partitions) == 1 and len(seeds) >= 2)
-            status = "mixed" if counter else "corroborated" if repeated else "provisional"
+            status = "mixed" if counter else "corroborated" if repeated and direction != "tied" else "provisional"
             labels = {old.quality, entry.quality}
             merged[key] = old.model_copy(update=dict(
                 conditions=dict(conditions, policy_versions=sorted(versions - {None}), single_outer=single),
@@ -101,7 +108,10 @@ def merge(*groups):
                 validation_status=status, confidence="moderate" if status == "corroborated" else "low",
                 quality=next(q for q in ("harmful", "neutral", "helpful", "unverified") if q in labels),
                 quality_evidence=list({digest_json(q): q for q in old.quality_evidence + entry.quality_evidence}.values())))
-    return list(merged.values())
+    return [entry.model_copy(update={
+        "supporting_evidence": unique_observations(entry.supporting_evidence),
+        "counterexamples": unique_observations(entry.counterexamples),
+    }) for entry in merged.values()]
 
 
 def read_gated(path):
@@ -123,7 +133,7 @@ def main(argv=None):
     parser.add_argument("--input", type=Path, action="append", required=True,
                         help="distilled_experiences.json produced by traj_rsi.distill (repeatable).")
     parser.add_argument("--llm-model", required=True, help="Only rules recorded under this LLM are admitted.")
-    parser.add_argument("--quality", nargs="+", choices=QUALITY_LABELS, default=["helpful"])
+    parser.add_argument("--quality", nargs="+", choices=QUALITY_LABELS, help="Optional explicit quality filter.")
     parser.add_argument("--min-mean-abs-gain", type=float, default=None,
                         help="Also admit unverified rules whose own evidence is consistent with at least this mean change.")
     parser.add_argument("--output", type=Path, required=True)
@@ -139,7 +149,7 @@ def main(argv=None):
                   "min_mean_abs_gain": args.min_mean_abs_gain}
         accepted, rejected = gate(merge(DistilledExperience.model_validate(e).require_diagnosis() for e in entries),
                                   llm_model=args.llm_model,
-                                  allowed_quality=tuple(args.quality), min_mean_abs_gain=args.min_mean_abs_gain)
+                                  allowed_quality=args.quality, min_mean_abs_gain=args.min_mean_abs_gain)
         write_gated(args.output, accepted, rejected, config, args.input)
     except (OSError, ValueError) as error:
         parser.exit(1, f"Experience gating failed: {error}\n")

@@ -2,7 +2,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Annotated, Union, Any, Dict, Literal, Optional, Tuple
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, model_validator
 
 
 class CheckedModel(BaseModel):
@@ -105,11 +105,50 @@ class FailureRecovery(CheckedModel):
     action: Literal["llm_decide", "revert_best", "switch_parameter", "reduce_step"] = "llm_decide"
 
 
+class RuleCondition(CheckedModel):
+    field: Literal["turn", "remaining_budget", "gain_from_parent", "gain_from_best",
+                   "best_gain_over_baseline", "stagnation_count", "same_category_streak",
+                   "last_parameter_at_boundary", "untried_count", "last_category", "last_change_count"]
+    operator: Literal["==", "!=", ">", ">=", "<", "<="]
+    value: Union[StrictBool, StrictInt, StrictFloat, ParameterCategory]
+
+    @model_validator(mode="after")
+    def check_type(self):
+        if self.field in ("last_category", "last_parameter_at_boundary"):
+            expected = str if self.field == "last_category" else bool
+            if type(self.value) is not expected or self.operator not in ("==", "!="):
+                raise ValueError("Category and boundary conditions require equality with a matching type.")
+        elif type(self.value) not in (float, int):
+            raise ValueError("Numeric condition requires a number.")
+        return self
+
+
+class RuleAction(CheckedModel):
+    parent: Literal["fixed_baseline", "best_config", "previous_config"] = "best_config"
+    parameter_selection: Literal["any", "untried_parameters", "last_changed", "exclude_last_changed",
+                                 "untried_categories", "successful_parameters"] = "any"
+    category: Optional[ParameterCategory] = None
+    direction: Literal["llm_decide", "increase", "decrease", "continue", "reverse"] = "llm_decide"
+    step_size: Literal["llm_decide", "adjacent"] = "llm_decide"
+    max_changes: Optional[ChangeCount] = None
+
+
+RuleTests = Annotated[Tuple[RuleCondition, ...], Field(min_length=1, max_length=8)]
+
+
+class SearchRule(CheckedModel):
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,48}$")
+    priority: int = Field(strict=True, ge=0, le=100)
+    condition: Dict[Literal["all", "any"], RuleTests] = Field(min_length=1, max_length=1)
+    action: RuleAction
+
+
 class OptimizerPolicy(CheckedModel):
     policy_version: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     parent_policy_version: Optional[str] = None
     patch_id: Optional[str] = None
     # PO guardrails
+    rules: Tuple[SearchRule, ...] = Field(default=(), max_length=8)
     max_effective_changes: Optional[Union[ChangeCount, ChangeLimits]] = None
     parameter_priority: ParameterPriority = Field(default_factory=ParameterPriority)
     parent_overrides: ParentOverrides = Field(default_factory=ParentOverrides)
@@ -120,6 +159,9 @@ class OptimizerPolicy(CheckedModel):
 
     @model_validator(mode="after")
     def check_conditional_policy(self):
+        for key in ("id", "priority"):
+            if len({getattr(rule, key) for rule in self.rules}) != len(self.rules):
+                raise ValueError(f"Duplicate rule {key}.")
         if len(set(self.retrieval_triggers)) != len(self.retrieval_triggers):
             raise ValueError("Repeated retrieval trigger.")
         self.retrieval_triggers = tuple(sorted(self.retrieval_triggers))
@@ -152,7 +194,8 @@ class OptimizerPolicy(CheckedModel):
     tool_description_hint: str = Field(default="", max_length=400)
     include_parent_config: Literal[True] = Field(default=True, frozen=True)
     include_previous_overrides: bool = False
-    recent_trials_window: int = Field(default=3, ge=1, le=10)
+    # Read old policy snapshots without exposing a window in new policies.
+    recent_trials_window: Optional[int] = Field(default=None, ge=1, le=10, exclude_if=lambda v: v is None)
     # Orchestration & experience memory
     po_parent_mode: Literal["fixed_baseline", "best_overall"] = "fixed_baseline"
     experience_top_k: int = Field(default=2, ge=0, le=5)

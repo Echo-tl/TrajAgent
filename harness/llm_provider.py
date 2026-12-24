@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Protocol
 
+from .token_budget import TokenBudget, request_budget
+
 
 DEFAULT_ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 
@@ -212,10 +214,31 @@ def parse_text_call(text):
             arguments = value.get("arguments", value.get("parameters", {}))
             if "arguments" not in value and "parameters" not in value and "overrides" in value:
                 # Some replies omit the wrapper and put the tool fields next to the tool name.
-                arguments = {k: value[k] for k in ("overrides", "experience_ids") if k in value}
+                arguments = {k: value[k] for k in ("overrides", "experience_ids", "reason") if k in value}
             if isinstance(name, str) and name:
                 return name, arguments if isinstance(arguments, dict) else None
         start = text.find("{", start + 1)
+    return None
+
+
+def require_edit_reason(tool):
+    """Request decision metadata separately from executable model overrides."""
+    params = tool["parameters"]
+    params["properties"]["reason"] = {
+        "type": "string", "minLength": 1, "maxLength": 300,
+        "description": "In one short sentence, cite available evidence for this edit and its intended effect.",
+    }
+    params.setdefault("required", []).append("reason")
+    tool["description"] += " Include reason alongside overrides before training."
+
+
+def pop_edit_reason(name, arguments):
+    """Keep missing or invalid annotations from changing experiment execution."""
+    if name != "try_parameters" or arguments is None:
+        return None
+    value = arguments.pop("reason", None)
+    if isinstance(value, str):
+        return " ".join(value.split())[:300] or None
     return None
 
 
@@ -262,7 +285,10 @@ class OpenAICompatibleProvider:
         self.tool_mode = tool_mode
         self.base_url = base_url or os.environ.get("TRAJAGENT_LLM_BASE_URL")
         self.extra_body = dict(extra_body or {})
-        self.max_tokens = self.extra_body.pop("max_tokens", 800)
+        self.limits = TokenBudget.from_options(self.extra_body)
+        self.max_tokens = self.limits.inner_max_tokens
+        self.extra_body.pop("token_budget", None)
+        self.extra_body.pop("max_tokens", None)
         self.clients = {}
 
     def complete(self, messages, tools, turn, timeout):
@@ -278,6 +304,8 @@ class OpenAICompatibleProvider:
             # "required" is ignored by several hosted open models, so it is not relied on.
             request["tools"] = [{"type": "function", "function": tool} for tool in tools]
             request["tool_choice"] = "auto"
+        budget = request_budget(request["messages"], self.limits, "inner", request.get("tools"))
+        request["max_tokens"] = budget["requested_output_tokens"]
         try:
             reply, latency, route = create_with_fallback(request, self.base_url, timeout, self.clients)
         except OpenAIError as error:
@@ -290,7 +318,7 @@ class OpenAICompatibleProvider:
                     "fallback_model": route["fallback_model"] if route else None}
         tokens = ((usage.prompt_tokens or 0) if usage else 0, (usage.completion_tokens or 0) if usage else 0)
         sent = {**request, "model": route["fallback_model"]} if route else request
-        identity["exchange"] = {"request": sent, "response": reply_record(reply), "latency_seconds": latency,
+        identity["exchange"] = {"token_budget": budget, "request": sent, "response": reply_record(reply), "latency_seconds": latency,
                                 **({"fallback_from": self.model, "primary_error": route["primary_error"]} if route else {})}
         message = reply.choices[0].message if reply.choices else None
         calls = (message.tool_calls or []) if message else []

@@ -1,4 +1,7 @@
 import hashlib
+from collections import defaultdict
+from math import sqrt
+from statistics import mean, stdev
 import json
 from typing import Any, Dict, List, Literal, Optional
 
@@ -48,11 +51,46 @@ class Experience(CheckedModel):
 
 
 class RuleEvidence(EvidenceRef):
+    reason: Optional[str] = None
+    config_sha256: Optional[str] = None
+    role: Optional[str] = None
+    inner_gain: Optional[float] = None
     suite_purpose: Optional[Literal["diagnosis", "policy_selection"]] = None
     partition_sha256: Optional[str]
     seed: Optional[int]
     outcome: Literal["improved", "regressed", "tied"]
     validation_gain: float
+
+
+def unique_observations(items):
+    # Called within one parent/action/protocol. Retain conflicting measurements.
+    chosen = {}
+    # Prefer an actual model fingerprint over legacy observations lacking one.
+    for item in sorted(items, key=lambda item: item.config_sha256 is None):
+        identity = (item.partition_sha256, item.seed, item.outcome, item.validation_gain)
+        key = (*identity, item.config_sha256)
+        if item.seed is None or not item.partition_sha256:
+            key = (item.run_id, item.step_id)
+        elif not item.config_sha256 and any(existing[:-1] == identity for existing in chosen):
+            continue
+        if key not in chosen or (item.reason and not chosen[key].reason):
+            chosen[key] = item
+    return list(chosen.values())
+
+
+def independent_gains(entry):
+    groups = defaultdict(list)
+    for item in unique_observations(entry.supporting_evidence):
+        if not item.partition_sha256:
+            continue
+        if entry.conditions.get("single_outer"):
+            if item.seed is None:
+                continue
+            key = (item.partition_sha256, item.seed)
+        else:
+            key = item.partition_sha256
+        groups[key].append(item.validation_gain)
+    return [mean(group) for group in groups.values()]
 
 
 class DistilledExperience(CheckedModel):
@@ -69,6 +107,8 @@ class DistilledExperience(CheckedModel):
     validation_status: Literal["provisional", "corroborated", "mixed"]
     confidence: Literal["low", "moderate"]
     quality: Literal["helpful", "neutral", "harmful", "unverified"] = "unverified"
+    lesson: Optional[Dict[str, Any]] = None
+    usage: Dict[str, Any] = Field(default_factory=dict)
     quality_evidence: List[Dict[str, Any]] = Field(default_factory=list)
 
     def require_diagnosis(self):
@@ -77,6 +117,16 @@ class DistilledExperience(CheckedModel):
                 or any(item.get("suite_purpose") != "diagnosis" for item in self.quality_evidence)):
             raise ValueError("Only diagnosis evidence can supply online experiences.")
         return self
+
+    def support_statistics(self):
+        gains = independent_gains(self)
+        count = len(gains)
+        return {
+            "independent_count": count,
+            "independent_unit": "seed" if self.conditions.get("single_outer") else "partition",
+            "mean_support_gain": mean(gains) if gains else None,
+            "standard_error": stdev(gains) / sqrt(count) if count >= 2 else None,
+        }
 
     def prompt_item(self):
         gains = [item.validation_gain for item in self.supporting_evidence]
@@ -88,7 +138,9 @@ class DistilledExperience(CheckedModel):
                 direction = "negative"
         return {
             "experience_id": self.experience_id, "source": "distilled", "rule": self.rule,
-            "direction": direction, "mean_support_gain": sum(gains) / len(gains) if gains else None,
+            **({"usage": self.usage} if self.usage else {}),
+            **({"lesson": {k: v for k, v in self.lesson.items() if k != "fingerprint"}} if self.lesson else {}),
+            "direction": direction, **self.support_statistics(),
             "epochs": self.conditions.get("epochs"),
             "action": self.action, "validation_status": self.validation_status, "quality": self.quality,
             "supporting_partitions": self.supporting_partitions,
@@ -247,7 +299,7 @@ class ExperienceMemory:
                     len(entry.supporting_evidence), -len(entry.counterexamples))
 
         def similarity(entry):
-            changes = entry.action.get("changes") or []
+            changes = entry.action.get("changes") or entry.action.get("directions") or []
             known = [c for c in changes if c.get("parameter") in (parent_config or {}) and "before" in c]
             matches = sum(parent_config[c["parameter"]] == c["before"] for c in known)
             return (matches / max(1, len(changes)), matches, reliability(entry))
@@ -289,7 +341,14 @@ def experience_feedback(entry, trial, cited, changes=None):
                         {"parameter", "before", "after"} <= i.keys() for i in items):
                     return None
                 return {i["parameter"]: (i["before"], i["after"]) for i in items}
-            expected, actual = edits(expected.get("changes")), edits(changes)
+            directions = expected.get("directions")
+            if directions:
+                expected = {d["parameter"]: (d["before"], d["direction"]) for d in directions}
+                actual = {name: (before, "increase" if after > before else "decrease")
+                          for name, (before, after) in (edits(changes) or {}).items()
+                          if type(before) in (int, float) and type(after) in (int, float)}
+            else:
+                expected, actual = edits(expected.get("changes")), edits(changes)
         if expected and actual:
             if actual == expected:
                 match = "exact"
