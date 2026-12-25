@@ -1,6 +1,6 @@
 # 项目结构
 
-[返回 README 英文版项目结构](../README.md#-project-structure)
+[返回 README 英文版项目结构](usage.md#-project-structure)
 
 `harness/` 管理一次实验中的数据准备、记忆、决策和训练调用。`eval_harness/` 用固定配置运行和对比多次实验。`traj_rsi/` 从历史实验中诊断问题，在多轮实验之间更新参数优化（PO）策略。原版 TrajAgent 的入口是 `plan_agent_run.py`。
 
