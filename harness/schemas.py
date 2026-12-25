@@ -154,8 +154,9 @@ class OptimizerPolicy(CheckedModel):
     parent_overrides: ParentOverrides = Field(default_factory=ParentOverrides)
     search_strategy: SearchStrategy = Field(default_factory=SearchStrategy)
     failure_recovery: FailureRecovery = Field(default_factory=FailureRecovery)
-    retrieval_triggers: Tuple[Trigger, ...] = ("initial", "regressing", "repeat", "stagnating")
-    experience_selection_mode: Literal["legacy", "similarity_first", "reliability_first"] = "legacy"
+    retrieval_triggers: Tuple[Trigger, ...] = (
+        "initial", "improving", "non_improving", "regressing", "repeat", "stagnating")
+    experience_selection_mode: Literal["legacy", "similarity_first", "reliability_first", "best_config_first"] = "best_config_first"
 
     @model_validator(mode="after")
     def check_conditional_policy(self):
@@ -197,7 +198,9 @@ class OptimizerPolicy(CheckedModel):
     # Read old policy snapshots without exposing a window in new policies.
     recent_trials_window: Optional[int] = Field(default=None, ge=1, le=10, exclude_if=lambda v: v is None)
     # Orchestration & experience memory
-    po_parent_mode: Literal["fixed_baseline", "best_overall"] = "fixed_baseline"
+    # Memories, rules and the optimizer's own reasoning all refer to the best configuration so far. With a fixed
+    # baseline each call must repeat every edit that worked, and forgotten edits silently undo the progress.
+    po_parent_mode: Literal["fixed_baseline", "best_overall"] = "best_overall"
     experience_top_k: int = Field(default=2, ge=0, le=5)
 
     @model_validator(mode="after")

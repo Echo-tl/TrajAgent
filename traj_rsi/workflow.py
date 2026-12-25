@@ -306,10 +306,11 @@ def run_workflow(args):
             branch_options.initial_overrides = edit
             branch_options.initial_reason = plan["reason"]
             extra, folder = evaluate_suite(branch_options, parent)
-            for case in extra["cases"]:
-                if (case["status"] != "done" or case["training_failures"]
-                        or not case["baseline_reused"] or first_edit(case) != edit):
-                    raise ValueError(f"Invalid initial branch {branch}. See {folder}/report.json")
+            if any(case["status"] != "done" or case["training_failures"]
+                   or not case["baseline_reused"] or first_edit(case) != edit for case in extra["cases"]):
+                # Exploration only adds evidence. One failed training must not discard the study.
+                print(f"Skipped invalid initial branch {branch}. See {folder}/report.json", flush=True)
+                continue
             branches.append(folder / "report.json")
     diagnosis = diagnose(report, directory, suites[0], output, branches)
     resolved = gate.resolve(report["cases"])
@@ -364,7 +365,8 @@ def run_workflow(args):
     success = bool(rounds) and summary["stop_reason"] not in ("evaluation_failed", "interrupted") and all(
         complete_round(r) for r in rounds)
     if success:
-        last = Path(rounds[-1]["experience_writeback"]["path"])
+        # Set only when a later round without candidates updated the memory.
+        last = Path((summary.get("experience_writeback") or rounds[-1]["experience_writeback"])["path"])
         read_gated(last)
         write_json(memory, read_json(last))
     if not rounds and summary["stop_reason"] in (

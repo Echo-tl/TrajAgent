@@ -106,7 +106,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
             ledger = [json.loads(line) for line in (run_dir / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
             events = [json.loads(line) for line in (run_dir / "trace.jsonl").read_text(encoding="utf-8").splitlines()]
             checks = [e for e in events if e["event"] == "po_proposal_check"]
-            self.assertEqual([c["error_type"] for c in checks], [None, "po_change_limit", None])
+            self.assertEqual([c["error_type"] for c in checks], [None, "po_change_limit", "po_change_limit", None])
             # exp-001 (baseline), exp-002 (lr=0.0005), exp-003 (accumulates lr=0.0005 + batch_size=64 + dropout_p=0.25)
             self.assertEqual(len(ledger), 3)
             self.assertEqual(ledger[1]["parent_exp_id"], "exp-001")

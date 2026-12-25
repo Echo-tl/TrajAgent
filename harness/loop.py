@@ -16,6 +16,9 @@ from .memory import working_memory
 from .schemas import Stage, ToolResult
 from .state import write_json
 
+# Rejections that trained nothing and that the optimizer can repair from the error text.
+CORRECTABLE = {"po_duplicate", "po_no_change", "po_change_limit", "po_rule_violation", "validation_error"}
+
 
 class UnifiedAgentLoop:
     def __init__(self, state, registry, runner, provider: ModelProvider):
@@ -25,6 +28,7 @@ class UnifiedAgentLoop:
         self.provider = provider
         self.experiences = None
         self.fork = None
+        self.shared_prefix = None
         self.initial_overrides = None
         self.initial_reason = None
         path = self.state.config.diagnosis_report
@@ -89,6 +93,29 @@ class UnifiedAgentLoop:
                              fallback_model=call.fallback_model)
         return ToolResult(summary="Decision samples recorded.", data={"finish": True}), None
 
+    @staticmethod
+    def _unpack(call, injected):
+        arguments = dict(call.arguments) if call.arguments is not None else None
+        reason = pop_edit_reason(call.name, arguments)
+        return arguments, reason, arguments.pop("experience_ids", None) if arguments is not None and injected else None
+
+    def _invoke(self, allowed, call, arguments):
+        if call.name:
+            return self.registry.invoke(allowed, call.name, arguments)
+        return ToolResult(ok=False, error_type="no_tool_call",
+                          summary="No tool call found. Reply with one JSON tool call.")
+
+    def _trace_decision(self, call, arguments, reason, reported, raw_citations, turn, before):
+        self.state.trace("decision", turn=turn, snapshot_id=before.snapshot_id, tool=call.name,
+                         arguments=arguments, source=call.source, reason=reason,
+                         agent_report={"cited_experience_ids": reported, "raw_citations": raw_citations},
+                         response_model=call.response_model, system_fingerprint=call.system_fingerprint,
+                         finish_reason=call.finish_reason, fallback_model=call.fallback_model,
+                         input_tokens=call.input_tokens, output_tokens=call.output_tokens)
+        if call.exchange is not None:
+            self.state.log_llm_call(kind="inner_decision", turn=turn, decision_snapshot_id=before.snapshot_id,
+                                    **call.exchange)
+
     def _step(self, allowed, instruction, observations, turn, remaining):
         before = self._memory(turn, remaining, observations[-1]["error_type"] if observations else None)
         self.state.snapshot_id = before.snapshot_id
@@ -97,12 +124,15 @@ class UnifiedAgentLoop:
         top_k = policy.experience_top_k if policy else 2
         context, audit = {}, {}
         triggers, mode, parent_config = None, "legacy", None
+        best_config, tested = None, []
         self.state.po_decision = None
         if before.stage == Stage.OPTIMIZE_PO:
+            rule_state = snapshot(self.state, before)
+            # The progress signals judge the newest edit itself, also when the configured parent is the baseline.
+            before = before.model_copy(update={"gain_from_parent": rule_state["facts"]["gain_from_parent"]})
             inputs = signals(before)
             decision = resolve(policy, **inputs)
             fixed_id = before.parent_exp_id
-            rule_state = snapshot(self.state, before)
             if policy and policy.rules and not (turn == 1 and self.initial_overrides is not None):
                 decision = apply_rules(policy, decision, rule_state, fixed_id, before.best_exp_id)
             self.state.po_decision = decision
@@ -112,13 +142,18 @@ class UnifiedAgentLoop:
             parent_config = read_model_config(self.state.root, parent)
             if parent:
                 before = before.model_copy(update={"parent_exp_id": parent_id, "parent_augmentation": parent.augmentation})
+            configs = {r.exp_id: read_model_config(self.state.root, r) for r in self.state.records
+                       if r.status == "success"}
+            best_config = configs.get(before.best_exp_id)
+            tested = [c for c in configs.values() if c is not None]
             if policy:
                 triggers, mode = policy.retrieval_triggers, policy.experience_selection_mode
             context = dict(signals=inputs, resolved=decision, parent_id=parent_id, rule_state=rule_state,
                            fixed_parent_id=fixed_id, best_parent_id=before.best_exp_id)
         active = enabled and top_k > 0
         retrieved = self.experiences.retrieve(before, triggers=triggers, mode=mode, parent_config=parent_config,
-                                              audit=audit if context else None) if active else []
+                                              audit=audit if context else None,
+                                              best_config=best_config, tested=tested) if active else []
         injected = retrieved[:top_k]
         matched = distilled_trigger(before, triggers) if active else None
         trigger = (matched or before.problem_type) if active else None
@@ -130,6 +165,8 @@ class UnifiedAgentLoop:
                            repeated=before.repeated_action, error=before.last_error_type)
         retrieval = {"trigger": trigger if injected else None,
                      "items": [entry.prompt_item() for entry in injected]}
+        if mode == "best_config_first" and any(i.get("source") == "distilled" for i in retrieval["items"]):
+            retrieval["actions_edit_exp_id"] = before.best_exp_id
         # Keep local evidence references stable between equivalent runs.
         for item in retrieval["items"]:
             for evidence in item.get("evidence", []):
@@ -183,25 +220,27 @@ class UnifiedAgentLoop:
             call = ToolCall("try_parameters", {"overrides": self.initial_overrides, "reason": self.initial_reason},
                             source="initial_exploration")
         else:
-            call = self.provider.complete(messages, tools, turn, remaining)
-        arguments = dict(call.arguments) if call.arguments is not None else None
-        reason = pop_edit_reason(call.name, arguments)
-        raw_citations = arguments.pop("experience_ids", None) if arguments is not None and injected else None
+            call = self.shared_prefix.call(turn, context) if self.shared_prefix and context else None
+            if call is None:
+                call = self.provider.complete(messages, tools, turn, remaining)
+        arguments, reason, raw_citations = self._unpack(call, injected)
         reported = cited_ids(raw_citations, injected)
-        self.state.trace("decision", turn=turn, snapshot_id=before.snapshot_id, tool=call.name,
-                         arguments=arguments, source=call.source, reason=reason,
-                         agent_report={"cited_experience_ids": reported, "raw_citations": raw_citations},
-                         response_model=call.response_model, system_fingerprint=call.system_fingerprint,
-                         finish_reason=call.finish_reason, fallback_model=call.fallback_model,
-                         input_tokens=call.input_tokens, output_tokens=call.output_tokens)
-        if call.exchange is not None:
-            self.state.log_llm_call(kind="inner_decision", turn=turn, decision_snapshot_id=before.snapshot_id,
-                                    **call.exchange)
-        if call.name:
-            result = self.registry.invoke(allowed, call.name, arguments)
-        else:
-            result = ToolResult(ok=False, error_type="no_tool_call",
-                                summary="No tool call found. Reply with one JSON tool call.")
+        self._trace_decision(call, arguments, reason, reported, raw_citations, turn, before)
+        result = self._invoke(allowed, call, arguments)
+        if context and result.error_type in CORRECTABLE and call.source not in ("shared_prefix", "initial_exploration"):
+            # Nothing was trained. Return the error once instead of losing one of very few turns to a slip.
+            self.state.trace("decision_rejected", turn=turn, tool=call.name, arguments=arguments, reason=reason,
+                             error_type=result.error_type)
+            call = self.provider.complete(messages + [
+                {"role": "assistant", "content": json.dumps(dict(tool=call.name, arguments=call.arguments))},
+                {"role": "user", "content": f"Rejected before training: {result.summary[:450]} Overrides replace values "
+                 f"of {parent_id} (po_parent_configuration). To return a parameter to its value there, omit it or "
+                 "submit that value. Check that the overrides match your reason. Correct the call, or finish the "
+                 "stage if no useful edit remains."}], tools, turn, self.runner.remaining())
+            arguments, reason, raw_citations = self._unpack(call, injected)
+            reported = cited_ids(raw_citations, injected)
+            self._trace_decision(call, arguments, reason, reported, raw_citations, turn, before)
+            result = self._invoke(allowed, call, arguments)
         observation = {
             "tool": call.name, "ok": result.ok, "summary": result.summary[:450],
             "validation": result.data.get("validation"), "error_type": result.error_type,
@@ -230,6 +269,9 @@ class UnifiedAgentLoop:
                              prioritized_categories=ranked, changed_categories=categories,
                              top_category_used=bool(ranked and ranked[0] in categories),
                              validation=trial.validation_score)
+        if changes is not None and mode == "best_config_first":
+            # These memories describe edits of the best configuration, not of the decision parent.
+            changes = config_diff(best_config, read_model_config(self.state.root, records.get(exp_id)))
         links = [experience_feedback(entry, trial, entry.experience_id in reported, changes)
                  for entry in injected]
         self.state.trace("experience_feedback", turn=turn, snapshot_id=before.snapshot_id, exp_id=exp_id,

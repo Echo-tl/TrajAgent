@@ -51,12 +51,9 @@ class MulT_TTE(nn.Module):
         self.hid2out = nn.Linear(self.seq_hidden_dim, 1)
 
     def pooling_sum(self, hiddens, lens):
-        lens = lens.to(hiddens.device)
-        lens = torch.autograd.Variable(torch.unsqueeze(lens, dim=1), requires_grad=False)
-        batch_size = range(hiddens.shape[0])
-        for i in batch_size:
-            hiddens[i, 0] = torch.sum(hiddens[i, :lens[i]], dim=0)
-        return hiddens[list(batch_size), 0]
+        steps = torch.arange(hiddens.shape[1], device=hiddens.device)
+        mask = steps[None] < lens.to(hiddens.device)[:, None]
+        return (hiddens * mask.unsqueeze(-1)).sum(dim=1)
 
     def seg_embedding(self, x):
         bert_output = self.seg_embedding_learning(input_ids=x[0], encoder_attention_mask=x[1],  labels=x[2], output_hidden_states=True)
@@ -141,13 +138,11 @@ class MultiHeadAttention(nn.Module):
         self.k_linear = nn.Linear(d_model, d_model)
         self.attn_1 = nn.MultiheadAttention(embed_dim=d_model, dropout=dropout, num_heads=self.h)
 
-    def forward(self, q, k, v, len):
+    def forward(self, q, k, v, mask):
         # perform linear operation and split into N heads
         k = self.k_linear(k)
         q = self.q_linear(q)
         v = self.v_linear(v)
-        S = q.shape[0]
-        mask = torch.stack([torch.cat((torch.zeros(i), torch.ones(S - i)), 0) for i in len]).bool().to(k.device)
         attn_output, attn_output_weights = self.attn_1(q, k, v, key_padding_mask=mask)
         return attn_output
 
@@ -185,9 +180,9 @@ class DecoderLayer(nn.Module):
         self.ff = FeedForward(d_model, dropout=dropout)
 
 
-    def forward(self, x, len):
+    def forward(self, x, mask):
         x2 = self.norm_2(x)
-        x = x + self.dropout_2(self.attn_2(x2, x2, x2, len))
+        x = x + self.dropout_2(self.attn_2(x2, x2, x2, mask))
         x2 = self.norm_3(x)
         x = x + self.dropout_3(self.ff(x2))
         return x
@@ -203,8 +198,10 @@ class Decoder(nn.Module):
         self.norm = Norm(d_model)
 
     def forward(self, x, lens):
+        steps = torch.arange(x.shape[0], device=x.device)
+        mask = steps[None] >= lens.to(x.device)[:, None]
         for i in range(self.N):
-            x = self.layers[i](x, lens)
+            x = self.layers[i](x, mask)
         return self.norm(x)
 
 

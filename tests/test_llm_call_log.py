@@ -69,9 +69,10 @@ def test_inner_decisions_are_written_next_to_the_trace():
                            stage_turns=2, fixed_partition=suite.cases[0].partition)
         runs = HarnessOrchestrator(task, config, {**profile, "backend": "fixture"}, model, LoggedDecisions()).run()
         rows = [json.loads(line) for line in (runs / "llm_calls.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [row["turn"] for row in rows] == [1, 2]
+    # Turn 1 repeats the baseline value, so its rejected call and the correction are both kept.
+    assert [row["turn"] for row in rows] == [1, 1, 2]
     assert all(row["kind"] == "inner_decision" and row["stage"] == "optimize_po" for row in rows)
-    assert rows[1]["response"]["content"] == "turn 2"
+    assert rows[-1]["response"]["content"] == "turn 2"
     assert rows[0]["request"]["messages"] and rows[0]["decision_snapshot_id"].endswith("optimize_po:1/before")
 
 
@@ -239,3 +240,31 @@ def test_proposer_uses_outer_waits_across_three_endpoints():
         call_proposer_llm(MESSAGES, "self-hosted/model", base_url="http://primary")
     assert [(url, request["timeout"]) for url, request in sent] == [
         ("http://primary", 100), ("http://hosted", 100), ("http://official", 150)]
+
+
+def test_exhausted_balance_waits_for_a_top_up():
+    from harness import llm_provider
+    module, sent = fake_openai("{}")
+    states, sleeps = [402, 402, None], []
+
+    class Balance(module.OpenAIError):
+        status_code = 402
+
+    def create(**request):
+        if states.pop(0):
+            raise Balance()
+        sent.append(request)
+        return "reply"
+
+    class Client:
+        def __init__(self, **_):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=create))
+
+    module.OpenAI = Client
+    request = {"model": "m", "messages": []}
+    with patch.dict(sys.modules, {"openai": module}), patch.object(llm_provider.time, "sleep", sleeps.append):
+        reply, _, route = llm_provider.create_with_fallback(request, "http://local", 30)
+        assert reply == "reply" and route is None and sleeps == [llm_provider.BALANCE_RETRY] * 2
+        states[:] = [402] * 3
+        with patch.object(llm_provider, "BALANCE_LIMIT", llm_provider.BALANCE_RETRY), pytest.raises(Balance):
+            llm_provider.create_with_fallback(request, "http://local", 30)

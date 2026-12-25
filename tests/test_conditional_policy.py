@@ -120,7 +120,8 @@ class Provider:
         self.prompts = []
 
     def complete(self, messages, tools, turn, timeout):
-        self.prompts.append(json.loads(messages[1]["content"]))
+        if len(messages) == 2:  # A longer conversation is the correction request of the same turn.
+            self.prompts.append(json.loads(messages[1]["content"]))
         changes = [{"learning_rate": .0005}, {"batch_size": 64}, {"batch_size": 64, "dropout_p": .25},
                    {"dropout_p": .25}]
         return ToolCall("try_parameters", {"overrides": changes[turn-1]})
@@ -193,9 +194,9 @@ def test_four_turn_run(tmp_path, monkeypatch):
     contexts = [e for e in events if e["event"] == "policy_context"]
     assert contexts[0]["ranking_ids"]["similarity_first"][0] == "rule-0"
     stats = policy_activation(policy(), p, [{"case_id":"a", "policy_contexts":contexts}])
-    # Both retrieve on entry. Only regression changes.
+    # Both retrieve on entry. The default also retrieves after an improvement and after a regression.
     assert "initial" in policy().retrieval_triggers
-    assert stats["retrieval_triggers"]["events"] == 1
+    assert stats["retrieval_triggers"]["events"] == 2
     for field in ("experience_selection_mode", "failure_recovery.action",
                   "search_strategy.improving", "max_effective_changes.regressing"):
         assert stats[field]["events"] == 1, field
@@ -280,7 +281,7 @@ def test_priority_exposure_requires_available_category_and_changed_order():
 
 def test_regression_error_and_parent_overrides():
     from traj_rsi.evolution import conditional_hit, audit_activation
-    parent = policy(search_strategy={"non_improving": "adjust_direction"})
+    parent = policy(search_strategy={"non_improving": "adjust_direction"}, po_parent_mode="fixed_baseline")
     assert resolve(parent, "regressing", False, 1)["action"] == "adjust_direction"
     candidate = policy(search_strategy={"regressing": "switch_parameter", "tool_error": "conservative"},
                        parent_overrides={"regressing": "best_overall", "final": "fixed_baseline"},
@@ -297,7 +298,7 @@ def test_regression_error_and_parent_overrides():
     ctx["best_parent_id"] = "a"
     assert not conditional_hit("parent_overrides.regressing", parent, candidate, ctx)
     result = dict(acceptance_status="accepted", reasons=[])
-    audit_activation(result, policy(), policy(parent_overrides={"regressing":"best_overall"}), [])
+    audit_activation(result, policy(), policy(parent_overrides={"regressing":"fixed_baseline"}), [])
     assert result["acceptance_status"] == "rejected"
 
 

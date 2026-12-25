@@ -22,7 +22,7 @@ from . import crr
 from .diagnosis import identify_patterns, report_runs
 from .distill import distill
 from harness.token_budget import TokenBudget, outer_usage
-from .proposer import DEFAULT_MAX_POLICY_EDITS, append_sim_entry, normalize_edits, policy_diff, propose_with_llm, proposer_memory, read_sim_ledger
+from .proposer import DEFAULT_MAX_POLICY_EDITS, append_sim_entry, normalize_edits, policy_diff, propose_with_llm, proposer_memory, read_sim_ledger, slot_role
 from .strategy import Gate, PolicyPatch, check_suite_roles, count_repeated_trials, propose, select
 from .trajectory_memory import TrajectoryMemory, behavior_metrics, diagnose_rollouts
 from .writeback import gate, merge, read_gated, write_gated
@@ -244,12 +244,15 @@ def competition_round(comparer, registry, study_id, index, parent, candidates, s
         score = result["competition"].get(key)
         if score is None:
             continue
-        status = "selected" if key == winner else "not_confirmed" if score["complete"] else "invalid"
+        # A runner-up may be proposed again. An idea that did not beat the reference may not.
+        status = ("selected" if key == winner else "invalid" if not score["complete"]
+                  else "not_confirmed" if score["mean_gain"] > 0 else "not_improved")
         records[key].update(status=status, competition=score)
         if key != winner:
             append_sim_entry(registry, candidate, dict(
                 study_id=study_id, round_index=index, acceptance_status=status,
-                reasons=score["errors"] or ["Another policy ranked first in complete searches."],
+                reasons=score["errors"] or ["Another policy ranked first in complete searches."
+                                            if status == "not_confirmed" else "No mean gain over the reference."],
                 mean_validation_gain=score["mean_gain"], full_search=score,
                 cases=[dict(validation_gain=p["gain"]) for p in score["pairs"]]), suite)
     if not winner:
@@ -366,8 +369,8 @@ def write_back(initial, rows, args, llm_model, output, index, trajectories=None,
     exact = [e for e in initial if "directions" not in e.action]
     combined = merge(exact, distill(rows, keep_ties=trajectories is not None))
     if trajectories is not None:
-        from .lessons import directional_rules
-        combined.extend(list(directional_rules(combined)))
+        from .lessons import directional_rules, general_rules
+        combined.extend([*directional_rules(combined), *general_rules(combined)])
         usage = trajectories.experience_usage()
         for entry in combined:
             entry.usage = usage.get(entry.experience_id, {})
@@ -578,7 +581,9 @@ def cycle(args):
                 or getattr(args, "initial_evaluation", None) is None or getattr(args, "baseline_pool", None) is None):
             raise ValueError("Full-search competition requires a real nested PO study with its diagnosis evaluation.")
         args.rounds = min(args.rounds, crr.MAX_ROUNDS)
-        pilot_budget, per_round = 0, crr.ROUND_BUDGET
+        turns = selection.budget.stage_turns
+        # One search of the kept policy with the new memory, the competition and its recheck.
+        pilot_budget, per_round = 0, crr.competition_cost(turns, 0) + crr.round_budget(turns, candidate_count)
     per_round += pilot_budget
     limit = args.max_train_calls if args.max_train_calls is not None else args.rounds * (per_round + per_evidence)
     max_edits = getattr(args, "max_policy_edits", DEFAULT_MAX_POLICY_EDITS)
@@ -633,6 +638,7 @@ def cycle(args):
         options = selection.llm_extra_body if proposer_model == selection.llm_model else {"token_budget": limits.model_dump()}
         synthesis = (proposer_model, proposer_base_url, options)
     latest_trace_rows = list(initial_trace_rows)
+    failure_rows = None
     evidence_dirs = []
     rejection_history = []
     summary = {"targeted": targeted, "study_id": study_id, "backend": args.backend, "max_rounds": args.rounds,
@@ -658,6 +664,26 @@ def cycle(args):
                        active_policy_version=active_policy(registry).policy_version)
         write_json(output / "study.json", summary)
         return output, summary
+    searched_memory = distilled
+
+    def observe(policy, index, audit, first):
+        """Refresh the evidence with searches of the kept policy and the current memory."""
+        nonlocal latest_trace_rows, failure_rows, report, active_evaluation, searched_memory
+        done, used = comparer.observe(policy, distilled, index, first)
+        summary["remaining_train_calls"] -= used
+        _, directory, evaluation = comparer.completed_rollouts[0]
+        audit.update(observation_train_calls=used, observation=str(directory / "report.json"))
+        if not done:
+            return False
+        trajectories.record_rollouts(comparer.completed_rollouts, study_id, index, None, False, [])
+        active_evaluation, searched_memory = evaluation["evaluation_id"], distilled
+        evidence_dirs.append(directory)
+        rows = evidence_rows(evidence_dirs)
+        latest_trace_rows, failure_rows = [*rows, *initial_trace_rows], evidence_rows([directory])
+        if refresh:
+            report, audit["refresh"] = refresh_diagnosis(initial_report, rows, output, index)
+        return True
+
     for index in range(1, args.rounds + 1):
         if comparer and stalls >= crr.PATIENCE:
             summary["stop_reason"] = "no_progress"
@@ -673,6 +699,14 @@ def cycle(args):
         summary["candidate_audits"].append(audit_path.name)
         write_json(output / "study.json", summary)
         audit["max_policy_edits"] = max_edits
+        turns = selection.budget.stage_turns
+        if (comparer and trajectories and collect_evidence and distilled != searched_memory
+                and summary["remaining_train_calls"] >= crr.competition_cost(turns, 0) + crr.round_budget(turns, candidate_count)):
+            # The memory was rewritten after the last searches. Decisions recorded before that may no longer occur.
+            if not observe(parent, index, audit, crr.PREVIEW_SEED):
+                summary["stop_reason"] = "evaluation_failed"
+                write_json(audit_path, audit)
+                break
         candidates = []
         memory = None
         if selection.model == "MulT-TTE" and use_feedback:
@@ -701,19 +735,22 @@ def cycle(args):
                                e.get("observed_outcome", {}).get("acceptance_status")}} for e in sim_ledger]
             gated_memory = proposer_memory(read_gated(distilled) if distilled else (), selection)
             audit["gated_long_term_memory"] = gated_memory
+            states = crr.search_states(evidence_dirs[-1] if evidence_dirs else Path(initial_path).parent) if comparer else ()
             for slot in range(1, candidate_count + 1):
                 record = {"slot": slot, "status": "proposing", "attempts": []}
                 audit["candidates"].append(record)
                 try:
                     proposal = propose_with_llm(
                         report, selection, parent, criteria, history,
-                        sim_ledger=sim_ledger, trace_rows=latest_trace_rows, study_memory=memory,
+                        sim_ledger=sim_ledger, trace_rows=latest_trace_rows, failure_rows=failure_rows,
+                        search_states=states, study_memory=memory,
                         trajectory_diagnosis=diagnosis, gated_memory=gated_memory,
                         targeted=targeted, full_turns=comparer is not None, inherited_task=getattr(args, "inherited_task", False),
                         proposer_model=proposer_model, proposer_base_url=proposer_base_url,
                         round_candidates=candidates, audit=record["attempts"],
                         max_policy_edits=max_edits, llm_log=output / "llm_calls.jsonl",
                         llm_context={"round": index, "slot": slot},
+                        role=slot_role(slot) if comparer else "repair",
                     )
                 finally:
                     summary["outer_token_usage"] = outer_usage(output / "llm_calls.jsonl")
@@ -721,6 +758,9 @@ def cycle(args):
                     write_json(audit_path, audit)
                 if isinstance(proposal, str):
                     record.update(status=proposal)
+                    if comparer:
+                        # The slots have different tasks. One without an idea does not speak for the others.
+                        continue
                     audit["action"] = proposal
                     break
                 if proposal is None:
@@ -728,6 +768,9 @@ def cycle(args):
                     continue
                 record.update(patch_id=proposal.patch_id, patch=proposal.model_dump(mode="json"))
                 candidates.append(proposal)
+            abstained = {c["status"] for c in audit["candidates"]} & {"COLLECT_EVIDENCE", "KEEP_POLICY"}
+            if comparer and abstained and not candidates:
+                audit["action"] = min(abstained)
         else:
             proposal = propose(report, selection, parent, criteria, history)
             if proposal is not None:
@@ -737,6 +780,16 @@ def cycle(args):
         if comparer and not candidates and audit.get("action") != "COLLECT_EVIDENCE":
             stalls += 1
             audit.update(valid_candidates=0, selected_patch_id=None)
+            # Without a search the next round would ask the same question with the same evidence and memory.
+            if (trajectories and collect_evidence and "observation" not in audit and index < args.rounds
+                    and summary["remaining_train_calls"] >= crr.competition_cost(turns, 0)
+                    and not observe(parent, index, audit, crr.ROLLOUT_SEED)):
+                summary["stop_reason"] = "evaluation_failed"
+                write_json(audit_path, audit)
+                break
+            if "observation" in audit and auto_writeback:
+                distilled, summary["experience_writeback"] = write_back(
+                    initial_experiences, latest_trace_rows, args, selection.llm_model, output, index, trajectories, synthesis)
             write_json(audit_path, audit)
             continue
         if audit.get("action") and not candidates:
@@ -849,6 +902,13 @@ def cycle(args):
                         active_evaluation = evidence["evaluation_id"]
                         entry["evidence_run"] = dict(status="done", source="recheck_candidate",
                                                      train_calls=0, report=str(evidence_dir / "report.json"))
+                    else:
+                        # The kept policy just searched with the current memory. Its old failures may be gone.
+                        role, evidence_dir, evidence = comparer.completed_rollouts[0]
+                        if role == "reference" and all(c["status"] == "done" for c in evidence["cases"]):
+                            evidence_dirs.append(evidence_dir)
+                            entry["evidence_run"] = dict(status="done", source="reference",
+                                                         train_calls=0, report=str(evidence_dir / "report.json"))
                 elif shared_evolve:
                     if decision["acceptance_status"] == "accepted":
                         candidate_report = root / decision["candidate_report"]
@@ -876,6 +936,8 @@ def cycle(args):
                 rows, failure = None, {"status": "failed", "error": str(error)[:500]}
             if rows is not None:
                 latest_trace_rows = [*rows, *initial_trace_rows]
+                if comparer and evidence_dirs:
+                    failure_rows = evidence_rows(evidence_dirs[-1:])
             if refresh:
                 if rows is None:
                     entry["diagnosis_refresh"] = failure
@@ -892,6 +954,7 @@ def cycle(args):
             write_json(output / f"study_memory_after_{index}.json", snapshot)
             entry["study_memory_counts"] = {k: len(v) for k, v in snapshot.items()}
         summary["rounds"].append(entry)
+        summary.pop("experience_writeback", None)
         write_json(output / "study.json", summary)
         if getattr(args, "checkpoint", None):
             args.checkpoint(entry, index)

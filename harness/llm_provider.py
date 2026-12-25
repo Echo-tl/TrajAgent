@@ -54,6 +54,9 @@ FALLBACK_ERRORS = ("APIConnectionError", "InternalServerError")
 # Inner decisions are short; outer proposals think for thousands of tokens.
 INNER_WAITS = (30, 30, 100)
 OUTER_WAITS = (100, 100, 150)
+# An exhausted account balance (HTTP 402) pauses the run until it is topped up instead of losing all its trainings.
+BALANCE_RETRY = 60
+BALANCE_LIMIT = 24 * 3600
 # Fallback endpoints in the order they are tried, by environment variable prefix.
 FALLBACK_PREFIXES = ("TRAJAGENT_LLM_FALLBACK", "TRAJAGENT_LLM_FALLBACK2")
 
@@ -89,6 +92,21 @@ def inference_request(request, endpoint, *, thinking):
 
 
 def create_with_fallback(request, base_url, budget=None, clients=None, waits=INNER_WAITS, *, thinking=False):
+    """Send a chat request and wait for a top-up while the account has no balance. Waiting does not use the budget."""
+    waited = 0
+    while True:
+        try:
+            return _send_with_fallback(request, base_url, budget, clients, waits, thinking=thinking)
+        except Exception as error:
+            if getattr(error, "status_code", None) != 402 or waited >= BALANCE_LIMIT:
+                raise
+            if not waited:
+                print("API balance exhausted. Waiting for a top-up.", flush=True)
+            time.sleep(BALANCE_RETRY)
+            waited += BALANCE_RETRY
+
+
+def _send_with_fallback(request, base_url, budget, clients, waits, *, thinking):
     """Send a chat request to the primary endpoint, then to each fallback in turn while none has answered.
 
     Endpoint i waits waits[i] seconds and the last endpoint waits[-1], all within the caller's remaining

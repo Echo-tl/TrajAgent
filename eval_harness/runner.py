@@ -65,6 +65,7 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
             suite.model == "MulT-TTE" or sequence.nested_validation(suite)):
         harness.state.baseline_pool = getattr(args, "baseline_pool", None)
     harness.loop.fork = getattr(args, "fork", None)
+    harness.loop.shared_prefix = getattr(args, "shared_prefix", None)
     harness.loop.initial_overrides = getattr(args, "initial_overrides", None)
     harness.loop.initial_reason = getattr(args, "initial_reason", None)
     harness.state.dry_run = bool(getattr(harness.loop.fork, "samples", 0))

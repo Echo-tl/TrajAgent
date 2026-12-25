@@ -61,7 +61,8 @@ class FeedbackProvider:
         self.contexts = []
 
     def complete(self, messages, tools, turn, timeout):
-        self.contexts.append(json.loads(messages[-1]["content"]))
+        if len(messages) == 2:  # A longer conversation is the correction request of the same turn.
+            self.contexts.append(json.loads(messages[-1]["content"]))
         if turn == 1:
             return ToolCall("try_parameters", {"overrides": {"learning_rate": -1}})
         return ToolCall("try_parameters", {"overrides": {"learning_rate": 0.0005}})

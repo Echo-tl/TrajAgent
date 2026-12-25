@@ -96,7 +96,7 @@ def test_evolve_two_rounds(legacy_catalog, monkeypatch, toggle):
         slot = len(payload.get("other_candidates_in_this_round", []))
         changes = [{"skip_repeated_da": True} if feedback[-1] == 0 else {"experience_top_k": 3},
                    {"max_effective_changes": 3}, {"include_previous_overrides": True},
-                   {"po_parent_mode": "best_overall"}, {"experience_top_k": 5}][slot]
+                   {"po_parent_mode": "fixed_baseline"}, {"experience_top_k": 5}][slot]
         if toggle and len(feedback) == 1:
             payload = json.loads(messages[1]["content"])
             assert payload["da_toggle_allowed"]

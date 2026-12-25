@@ -1,5 +1,6 @@
 import hashlib
 from collections import defaultdict
+from itertools import zip_longest
 from math import sqrt
 from statistics import mean, stdev
 import json
@@ -60,6 +61,12 @@ class RuleEvidence(EvidenceRef):
     seed: Optional[int]
     outcome: Literal["improved", "regressed", "tied"]
     validation_gain: float
+
+
+def digest(value):
+    """The same encoding as eval_harness.suite.digest_json, which recorded the parent configurations."""
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def unique_observations(items):
@@ -266,7 +273,8 @@ class ExperienceMemory:
         state, task, records = read_run(root)
         self.ingest(task, state["run_id"], records, state["config"])
 
-    def retrieve(self, memory, *, triggers=None, mode="legacy", parent_config=None, audit=None):
+    def retrieve(self, memory, *, triggers=None, mode="legacy", parent_config=None, audit=None,
+                 best_config=None, tested=()):
         trigger = distilled_trigger(memory, triggers)
         if memory.problem_type == "continue" and not trigger and audit is None:
             return []
@@ -275,7 +283,10 @@ class ExperienceMemory:
                    if (entry.conditions.task, entry.conditions.dataset, entry.conditions.city, entry.conditions.model,
                        entry.conditions.metric, entry.conditions.higher_is_better) == scope
                    and entry.conditions.stage == memory.stage
-                   and entry.conditions.parent_augmentation == memory.parent_augmentation]
+                   and entry.conditions.parent_augmentation == memory.parent_augmentation
+                   # The prompt already lists this run's own trials. Sealed runs record none, so repeating
+                   # them only here would show the same policy different prompts in evolution and in the final test.
+                   and any(item.trial.run_id != memory.run_id for item in entry.evidence)]
 
         def priority(entry):
             outcomes = {item.outcome for item in entry.evidence}
@@ -304,7 +315,43 @@ class ExperienceMemory:
             matches = sum(parent_config[c["parameter"]] == c["before"] for c in known)
             return (matches / max(1, len(changes)), matches, reliability(entry))
 
+        def next_edits():
+            """Next edits of the best configuration: the best improvement, then the worst trap, alternating.
+
+            Edits measured from this exact configuration come first, then larger conservative effects.
+            Edits that start elsewhere or whose result was already trained in this search are omitted.
+            """
+            if best_config is None:
+                return []
+            rows, best_hash = [], digest(best_config)
+            for entry in distilled:
+                exact = entry.action.get("changes")
+                changes = exact or entry.action.get("directions") or []
+                if not changes or any(not {"after", "direction"} & c.keys() for c in changes) or any(best_config.get(c["parameter"]) != c.get("before") for c in changes):
+                    continue
+                if any({**best_config, **{c["parameter"]: c["after"] for c in edit}} in tested
+                       for edit in ([exact] if exact else entry.action.get("tested_changes", []))):
+                    continue
+                gains = independent_gains(entry) or [e.validation_gain for e in entry.supporting_evidence]
+                error = stdev(gains) / len(gains) ** .5 if len(gains) > 1 else 0
+                effect = abs(mean(gains)) - error
+                family = tuple(sorted((c["parameter"], c.get("direction") or
+                                       ("increase" if c["after"] > c["before"] else "decrease")
+                                       if type(c["before"]) in (int, float) else str(c.get("after")))
+                                      for c in changes))
+                if effect > 0 and not entry.counterexamples:
+                    same = entry.conditions.get("parent_config_sha256") == best_hash
+                    rows.append(((same, effect, bool(exact)), mean(gains) > 0, family, entry))
+            sides, families = {True: [], False: []}, set()
+            for _, positive, family, entry in sorted(rows, key=lambda r: r[0], reverse=True):
+                if family not in families:
+                    families.add(family)
+                    sides[positive].append(entry)
+            return [entry for pair in zip_longest(sides[True], sides[False]) for entry in pair if entry]
+
         orders = {"legacy": distilled}
+        if (trigger and mode == "best_config_first") or audit is not None:
+            orders["best_config_first"] = next_edits()
         if trigger or audit is not None:
             for name, key in (("similarity_first", similarity), ("reliability_first", reliability)):
                 if name == mode or audit is not None:
@@ -315,6 +362,8 @@ class ExperienceMemory:
         if memory.problem_type == "continue" and not trigger:
             return []
         distilled = orders[mode] if trigger else []
+        if trigger in ("improving", "non_improving"):
+            return distilled[:5]
         # Gated rules come first; without a gated catalog the online order is unchanged.
         return (distilled + sorted(matches, key=priority, reverse=True))[:5]
 

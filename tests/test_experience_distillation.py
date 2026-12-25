@@ -215,3 +215,45 @@ def test_default_writeback_uses_evidence_independently_of_labels():
     limited, = distill([observation("a", "p")])
     limited = limited.model_copy(update=dict(validation_status="corroborated", quality="helpful"))
     assert not gate([limited], llm_model=None)[0]
+
+
+def test_edit_that_agrees_across_parents_becomes_a_general_rule():
+    from traj_rsi.lessons import general_rules
+    from traj_rsi.writeback import gate, merge
+
+    def trial(seed, gain, parent, after=.2):
+        return dict(observation(f"{seed}-{parent}", "partition"), stage="optimize_po", seed=seed, single_outer=True,
+                    gain=gain, outcome="regressed" if gain < 0 else "improved", parent_config_sha256=parent,
+                    effective_changes=[dict(parameter="dropout", before=.1, after=after)])
+
+    rows = [trial(1, -.02, "a"), trial(2, -.03, "b"), trial(3, -.01, "c")]
+    exact = merge(distill(rows))
+    assert not gate(exact, llm_model=exact[0].conditions["llm_model"])[0]
+    rule, = general_rules(exact)
+    assert gate([rule], llm_model=rule.conditions["llm_model"])[0] == [rule]
+    assert rule.action["directions"] == [dict(parameter="dropout", before=.1, direction="increase")]
+    assert "parent_config_sha256" not in rule.conditions and len(rule.supporting_evidence) == 3
+    # Two seeds, one opposite result, one parent only, or different values are not enough.
+    assert not list(general_rules(merge(distill([*rows[:2], trial(2, -.01, "c")]))))
+    assert not list(general_rules(merge(distill([*rows, trial(4, .01, "d")]))))
+    assert not list(general_rules(merge(distill([trial(s, -.02, "a") for s in (1, 2, 3)]))))
+    assert not list(general_rules(merge(distill([*rows[:2], trial(3, -.01, "c", .3)]))))
+
+
+def test_run_does_not_retrieve_its_own_trials():
+    from harness.experience import ExperienceMemory
+    from harness.memory import working_memory
+    from harness.schemas import ExperimentRecord, Stage, TaskSpec
+    task = TaskSpec(task="t", dataset="d", model="m", city="c", mode="po", metric_name="s", higher_is_better=True)
+    records = [ExperimentRecord(exp_id="exp-001", stage="baseline", status="success", validation={"s": .5}, duration_seconds=1),
+               ExperimentRecord(exp_id="exp-002", stage="optimize_po", status="success", validation={"s": .4}, duration_seconds=1,
+                                parent_exp_id="exp-001", overrides={"lr": 1})]
+    memory = ExperienceMemory()
+    memory.ingest(task, "own", records, {"seed": 1, "epochs": 1})
+    assert memory.entries
+
+    def seen(run):
+        view = working_memory(task, run, records, Stage.OPTIMIZE_PO, 2, 4, 1)
+        return memory.retrieve(view)
+
+    assert not seen("own") and seen("other")

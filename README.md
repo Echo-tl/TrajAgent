@@ -84,8 +84,15 @@ the shared outer IDs. The final test stays sealed. Joint76 retains its predefine
 Use `--separate-evolve` to split the outer cohort in half for a separate selection set.
 Only use `--shared-evolve` to replay legacy candidate-only screening and budgets.
 
-Each round requests up to three evidence-backed proposals. A PROPOSE response cites a
-diagnostic finding or failed step and identifies a target behavior. KEEP_POLICY and
+Each round requests up to three evidence-backed proposals. In complete-search
+studies the slots have different tasks: repair one failure, design a whole search strategy, and
+test an idea of another kind. A slot that abstains does not close the others. A PROPOSE response cites a
+diagnostic finding or failed step and identifies a target behavior. In complete-search
+studies each proposal is first replayed on the recorded decisions of the latest ordinary
+searches and returned to the proposer when it would change none of them, including when its
+rule permits exactly the edits already made there. Whenever
+memory has been rewritten, the kept policy first searches three separate seeds with it, so
+proposals target what still fails. KEEP_POLICY and
 COLLECT_EVIDENCE close the pool. If empty, the former stops the study and the latter
 reruns the current policy on diagnosis data, consuming one round. Otherwise the current
 policy and all valid proposals run the same diagnosis pilot. Nested pilots use seeds
@@ -95,8 +102,14 @@ reference scores and `net_vs_reference`. Shared outer studies reuse accepted eva
 trajectories for diagnosis and experience updates. Separate selection studies rerun
 diagnosis after acceptance to keep the selection cohort out of memory.
 
-Formal sequence and MulT-TTE PO studies use up to six decisions per case and four
-per screening case. Set `--search-turns 8 --screen-turns 4` to change these limits.
+Formal sequence and MulT-TTE PO studies use up to four decisions per case. Set
+`--search-turns` to change this limit. The training budget of a round follows from the
+turns and candidates and always covers the independent recheck.
+A candidate repeats the reference decisions of the same seed until its policy first changes
+the decision context, so their difference measures the policy and not LLM sampling. Only a
+candidate that beats the reference in the competition is rechecked on new seeds. It is accepted
+when it also gains there on average and its mean gain over all six paired searches exceeds two
+standard errors.
 Both arms share the limits. Invalid calls and duplicate configurations consume turns
 without starting training. Pilot runs, standalone training and legacy replay
 keep their original budgets. Training epochs and patience are separate settings.

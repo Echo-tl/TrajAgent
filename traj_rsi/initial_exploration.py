@@ -8,10 +8,27 @@ from harness.selection import validate_parameters
 
 
 def first_edit(case):
+    """The first effective edit, or None when that decision was rejected or its training failed."""
     trials = case["po_trials"]
     if not trials or trials[0]["step_id"] != "optimize_po:1" or trials[0]["status"] != "success":
-        raise ValueError(f"Missing successful first PO action for {case['case_id']}")
+        return None
     return {c["parameter"]: c["after"] for c in trials[0]["effective_changes"]}
+
+
+def first_results(cases, higher_is_better):
+    """Group identical first edits and report how each one changed the inner validation score."""
+    sign = 1 if higher_is_better else -1
+    results = []
+    for case in cases:
+        edit = first_edit(case)
+        if edit is None:
+            continue
+        gain = sign * (case["po_trials"][0]["validation"] - case["po_trials"][0]["parent_validation"])
+        row = next((r for r in results if r["edit"] == edit), None)
+        if row is None:
+            results.append(row := dict(edit=edit, gains=[]))
+        row["gains"].append(gain)
+    return results
 
 
 def propose_starts(provider, suite, policy, cases, log):
@@ -21,12 +38,17 @@ def propose_starts(provider, suite, policy, cases, log):
                 parameters={"type": "object", "properties": {"overrides": schema.model_json_schema()},
                             "required": ["overrides"], "additionalProperties": False})
     require_edit_reason(tool)
-    excluded = [first_edit(case) for case in cases]
-    baseline = cases[0]["po_trials"][0]["parent_config"]
+    tried = first_results(cases, suite.higher_is_better)
+    if not tried:
+        raise ValueError("No reference search completed its first edit.")
+    excluded = [row["edit"] for row in tried]
+    trials = next(c["po_trials"] for c in cases if first_edit(c) is not None)
+    baseline = trials[0]["parent_config"]
     limit = resolve(policy, "initial", False, 0)["limit"]
     context = dict(task=suite.task, model=suite.model, dataset=suite.dataset, city=suite.city,
                    metric=suite.metric_name, maximize=suite.higher_is_better, baseline=baseline,
-                   inner_scores=[c["po_trials"][0]["parent_validation"] for c in cases],
+                   baseline_inner_scores=[c["po_trials"][0]["parent_validation"] for c in cases if c["po_trials"]],
+                   first_edit_results=tried,
                    excluded_edits=excluded, max_changes=limit, turns=suite.budget.stage_turns)
     starts = {}
     for branch in ("explore_a", "explore_b"):
@@ -34,7 +56,9 @@ def propose_starts(provider, suite, policy, cases, log):
         for attempt in range(1, 5):
             messages = [
                 {"role": "system", "content": "Call try_parameters once. Choose a promising alternative "
-                 "first move for all seeds. Prefer a different parameter or direction from excluded_edits. "
+                 "first move for all seeds. first_edit_results lists the first edits already tried and their inner "
+                 "validation gain per seed, where positive always means better. Prefer a different parameter, or "
+                 "the opposite direction of an edit that lost. "
                  "Do not repeat an effective configuration. Only propose tunable overrides."},
                 {"role": "user", "content": json.dumps(context)},
             ]

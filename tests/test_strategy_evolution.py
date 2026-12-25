@@ -53,7 +53,8 @@ class StrategyEvolutionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.dict(
                 BACKENDS, fixture=lambda state, *_: MockBackend(state, None, model)):
             root = Path(folder)
-            policy = OptimizerPolicy(policy_version="single", patch_id="patch-fixture", max_effective_changes=1)
+            policy = OptimizerPolicy(policy_version="single", patch_id="patch-fixture", max_effective_changes=1,
+                                     po_parent_mode="fixed_baseline")
             config = RunConfig(python=Path(sys.executable), formatted_input=root / "mock.csv", runs_dir=root,
                                stage_turns=4, policy=policy, evaluation_id="evaluation-fixture",
                                fixed_partition=suite.cases[0].partition)
@@ -61,11 +62,11 @@ class StrategyEvolutionTest(unittest.TestCase):
             runs = harness.run()
             events = [json.loads(line) for line in (runs / "trace.jsonl").read_text(encoding="utf-8").splitlines()]
             checks = [event for event in events if event["event"] == "po_proposal_check"]
-            self.assertEqual([event["error_type"] for event in checks], ["po_no_change", "po_change_limit", None, None])
+            self.assertEqual([event["error_type"] for event in checks], ["po_no_change"] * 2 + ["po_change_limit"] * 2 + [None, None])
             self.assertEqual(sum(event["event"] == "training_start" for event in events), 3)
             ledger = [json.loads(line) for line in (runs / "ledger.jsonl").read_text(encoding="utf-8").splitlines()][1:]
             self.assertEqual([row["overrides"] for row in ledger], [{"learning_rate": 0.0005}, {"batch_size": 64}])
-            for record, check in zip(ledger, checks[2:]):
+            for record, check in zip(ledger, checks[4:]):
                 self.assertEqual(record["parent_exp_id"], "exp-001")
                 self.assertEqual(record["policy_version"], "single")
                 self.assertEqual(record["patch_id"], "patch-fixture")
@@ -141,7 +142,8 @@ class StrategyEvolutionTest(unittest.TestCase):
                 BACKENDS, fixture=lambda state, *_: MockBackend(state, None, model)):
             root = Path(folder)
             config = RunConfig(python=Path(sys.executable), formatted_input=root / "mock.csv", runs_dir=root,
-                               stage_turns=3, policy=None,
+                               stage_turns=3,
+                               policy=OptimizerPolicy(policy_version="fixed", po_parent_mode="fixed_baseline"),
                                fixed_partition=suite.cases[0].partition)
             run = HarnessOrchestrator(task, config, {**profile, "backend": "fixture"}, model, RepeatedProvider()).run()
             trace = [json.loads(line) for line in (run / "trace.jsonl").read_text(encoding="utf-8").splitlines()]
