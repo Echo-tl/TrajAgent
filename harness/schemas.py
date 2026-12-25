@@ -154,6 +154,7 @@ class OptimizerPolicy(CheckedModel):
     parent_overrides: ParentOverrides = Field(default_factory=ParentOverrides)
     search_strategy: SearchStrategy = Field(default_factory=SearchStrategy)
     failure_recovery: FailureRecovery = Field(default_factory=FailureRecovery)
+    # Legacy snapshot metadata only. Runtime retrieval is shared by all policies.
     retrieval_triggers: Tuple[Trigger, ...] = ("initial", "regressing", "repeat", "stagnating")
     experience_selection_mode: Literal["legacy", "similarity_first", "reliability_first"] = "legacy"
 

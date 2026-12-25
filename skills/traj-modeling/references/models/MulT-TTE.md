@@ -8,7 +8,7 @@
 
 任务为 `Travel_Time_Estimation`。已匹配路网的轨迹输入模型，联合学习掩码路段预测和行程时间回归。按验证集 MAE 最小化选权重，另报告 RMSE、MAPE。内部随机掩码属于训练目标，无需签到增强。
 
-**Baseline 角色**：GPS 出行时间估计的备选模型（IEEE TITS 2024，OpenAlex 引用 18），首选为 [HierETA](HierETA.md)。它需要路网，数据已就位，所以是当前可执行的出行时间估计模型。官方仓库：[TXLiao/MulT-TTE](https://github.com/TXLiao/MulT-TTE)。
+**Baseline 角色**：GPS 出行时间估计的**备选**模型（IEEE TITS 2024，OpenAlex 引用 18），当前开放候选中的轻量首选为 [STHR](STHR.md)（历史参考 [HierETA](HierETA.md) 暂未启用）。官方仓库：[TXLiao/MulT-TTE](https://github.com/TXLiao/MulT-TTE)。
 
 **是否需要数据增强**：**不需要**。`mask_rate`（默认 0.4）的路段随机掩码是训练目标的一部分，不是外部增强。对路线做裁剪或删点会改变行程时间标签，不建议。
 

@@ -1,0 +1,376 @@
+import csv
+import json
+import pickle
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from eval_harness import sequence
+from harness.mhsa_data import build_vocabularies, encode_sessions, read_sessions, read_validation_users
+from harness.mhsa_train import train as train_mhsa
+from harness.profile import load_catalog, load_profile
+from harness.schemas import TaskSpec
+from harness.selection import validate_catalog, validate_selection
+from harness.sequence_backend import MHSABackend, STHRBackend
+from harness.sequence_train import score_saved
+from harness.sthr_data import build_road_and_traffic_state, encode_journeys, read_journeys
+from harness.sthr_train import train as train_sthr
+from traj_rsi.workflow import prepare_suites
+
+
+def _write_checkin_csv(path: Path, rows):
+    with path.open("w", encoding="utf8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["user_id", "session_id", "utc_time", "poi_id", "longitude", "latitude", "category"])
+        writer.writerows(rows)
+
+
+def _synthetic_checkin_dir(tmp_path: Path) -> Path:
+    root = tmp_path / "foursquare/NYC"
+    root.mkdir(parents=True)
+    train_rows, val_rows, test_rows = [], [], []
+    pois = [
+        ("p0", -73.99, 40.73, "Cafe"),
+        ("p1", -73.98, 40.74, "Park"),
+        ("p2", -73.97, 40.75, "Office"),
+        ("p3", -73.96, 40.76, "Gym"),
+        ("p4", -73.95, 40.77, "Shop"),
+        ("p5", -73.94, 40.78, "Food"),
+    ]
+    for user in range(1, 11):
+        for day in range(1, 4):
+            sid = f"{user}_2012-04-0{day}"
+            for step in range(4):
+                poi, lon, lat, cat = pois[(user + day + step) % len(pois)]
+                train_rows.append([user, sid, f"2012-04-0{day}T{step + 8:02d}:00:00Z", poi, lon, lat, cat])
+        val_sid = f"{user}_2012-04-04"
+        for step in range(3):
+            poi, lon, lat, cat = pois[(user + step) % len(pois)]
+            val_rows.append([user, val_sid, f"2012-04-04T1{step}:00:00Z", poi, lon, lat, cat])
+        # Unseen POI in val must never enter training vocab
+        val_rows.append([user, val_sid, "2012-04-04T15:00:00Z", "p_unseen_val", -73.90, 40.70, "UnseenCat"])
+        test_sid = f"{user}_2012-04-05"
+        for step in range(3):
+            poi, lon, lat, cat = pois[(user + step + 1) % len(pois)]
+            test_rows.append([user, test_sid, f"2012-04-05T1{step}:00:00Z", poi, lon, lat, cat])
+    _write_checkin_csv(root / "train.csv", train_rows)
+    _write_checkin_csv(root / "val.csv", val_rows)
+    _write_checkin_csv(root / "test.csv", test_rows)
+    return root
+
+
+def _synthetic_tte_dir(tmp_path: Path, city: str = "porto") -> Path:
+    root = tmp_path / f"dataset/input_format/{city}/MulTTTE"
+    net = root / f"network-{city}"
+    net.mkdir(parents=True)
+    # 12 edges forming a chain/grid of nodes
+    nodes = {str(i): (-8.65 + 0.002 * i, 41.15 + 0.001 * i, 3.0) for i in range(13)}
+    highways = ["primary", "secondary", "residential", "trunk"]
+    edges = {i: [highways[i % len(highways)], 120.0 + 30.0 * (i % 4), str(i), str(i + 1)] for i in range(12)}
+    with (net / f"{city}_edges_new_simplify.pkl").open("wb") as stream:
+        pickle.dump(edges, stream)
+    with (net / f"{city}_nodes_new.pkl").open("wb") as stream:
+        pickle.dump(nodes, stream)
+
+    def make_rows(start_id: int, count: int):
+        rows = []
+        for idx in range(count):
+            start_e = idx % 6
+            links = list(range(start_e, start_e + 5))
+            day = idx % 7
+            doy = 100 + (idx % 30)
+            minute = (idx * 17) % 1440
+            total_len = sum(edges[e][1] for e in links)
+            tt = int(round(total_len / (8.0 + (idx % 4))))
+            rows.append([start_id + idx, links, day, doy, minute, tt])
+        return np.asarray(rows, dtype=object)
+
+    np.save(root / "train.npy", make_rows(1000, 32))
+    np.save(root / "val.npy", make_rows(2000, 10))
+    np.save(root / "test.npy", make_rows(3000, 8))
+    return root
+
+
+def test_mhsa_catalog_selection_and_divisibility():
+    catalog = load_catalog()
+    validate_catalog(catalog)
+    assert catalog["models"]["MHSA"]["harness"]["datasets"][0] == "geolife"
+    for dataset, city in (("geolife", "Beijing"), ("foursquare", "NewYork")):
+        profile, model_profile = load_profile("Next_Location_Prediction", dataset, "MHSA", catalog, mode="po")
+        assert profile["backend"] == "mhsa"
+        assert profile["metric_name"] == "Acc@5"
+        assert profile["higher_is_better"] is True
+        payload = {
+            "status": "runnable",
+            "selection": {
+                "task": "Next_Location_Prediction",
+                "dataset": dataset,
+                "city": city,
+                "model": "MHSA",
+                "mode": "po",
+                "metric_name": "Acc@5",
+                "higher_is_better": True,
+            },
+        }
+        assert validate_selection(catalog, payload, {"base_emb_size": 32, "nhead": 4, "lr": 0.0005}).status == "runnable"
+        with pytest.raises(ValueError, match="divisible"):
+            validate_selection(catalog, payload, {"base_emb_size": 30, "nhead": 4})
+
+    backend = MHSABackend(
+        SimpleNamespace(
+            task=SimpleNamespace(model="MHSA", dataset="geolife"),
+            config=SimpleNamespace(epochs=2, early_stopping_patience=None),
+            root=Path("."),
+        ),
+        None,
+        profile,
+        model_profile,
+    )
+    with pytest.raises(ValueError, match="divisible"):
+        backend.model_configuration({"base_emb_size": 30, "nhead": 4})
+
+
+def _synthetic_geolife_dir(tmp_path: Path) -> Path:
+    root = tmp_path / "geolife/TrajGPT"
+    root.mkdir(parents=True)
+    regions = ["r0", "r1", "r2", "r3", "r4", "r5"]
+    for split, seq_count in (("train", 6), ("val", 10), ("test", 6)):
+        rows = [["sequence_id", "region_id", "x", "y", "arrival_time", "departure_time"]]
+        for seq_idx in range(seq_count):
+            user = f"{seq_idx % 4:03d}"
+            sid = f"{user}-{split}-{seq_idx}"
+            t = 1224755000 + seq_idx * 86400
+            for step in range(5):
+                reg = regions[(seq_idx + step) % len(regions)]
+                arr = t + step * 7200
+                dep = arr + 1800 * (1 + (step % 3))
+                rows.append([sid, reg, float(step * 100), float(seq_idx * 10), arr, dep])
+            if split == "val" and seq_idx == 0:
+                rows.append([sid, "r_unseen_val", 999.0, 999.0, t + 5 * 7200, t + 5 * 7200 + 2400])
+        with (root / f"{split}.csv").open("w", encoding="utf8", newline="") as stream:
+            csv.writer(stream).writerows(rows)
+    return root
+
+
+def test_mhsa_geolife_staypoint_train_and_score_saved_roundtrip(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    root = _synthetic_geolife_dir(tmp_path)
+    schema, train_sessions = read_sessions(root / "train.csv", window_long=True)
+    assert schema == "staypoint"
+    vocab = build_vocabularies(train_sessions, include_unknown=True)
+    assert "r_unseen_val" not in vocab["poi2idx"]
+    assert vocab["unk_loc_idx"] == 0
+
+    work = tmp_path / "exp_mhsa_geolife"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    cfg = {
+        "base_emb_size": 32,
+        "nhead": 4,
+        "num_encoder_layers": 1,
+        "dim_feedforward": 64,
+        "fc_dropout": 0.1,
+        "weight_decay": 0.0001,
+        "lr": 0.005,
+        "batch_size": 4,
+        "epochs": 2,
+        "early_stopping_patience": 2,
+    }
+    data = {
+        "model": "MHSA",
+        "dataset": "geolife",
+        "files": {"train": str(root / "train.csv"), "val": str(root / "val.csv")},
+        "validation_ids": [0, 1, 2, 3, 4, 5],
+        "sample_sequences": None,
+    }
+    train_mhsa(data, cfg, "cpu", weights=True)
+
+    val_metrics = json.loads((work / "validation.json").read_text(encoding="utf8"))
+    split_info = json.loads((work / "split_info.json").read_text(encoding="utf8"))
+    assert 0.0 <= val_metrics["Acc@5"] <= 1.0
+    assert split_info["schema"] == "staypoint"
+    assert (work / "weights.pt").is_file()
+
+    outer_data = {**data, "validation_ids": [6, 7, 8, 9]}
+    outer_metrics = score_saved(outer_data, cfg, "cpu", 0, work / "weights.pt", final=False)
+    assert 0.0 <= outer_metrics["Acc@5"] <= 1.0
+
+    final_data = {**data, "files": {**data["files"], "test": str(root / "test.csv")}}
+    test_metrics = score_saved(final_data, cfg, "cpu", 0, work / "weights.pt", final=True)
+    assert 0.0 <= test_metrics["Acc@5"] <= 1.0
+
+
+def test_mhsa_train_and_score_saved_roundtrip(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    root = _synthetic_checkin_dir(tmp_path)
+    assert read_validation_users(root / "val.csv") == list(range(1, 11))
+
+    schema, train_sessions = read_sessions(root / "train.csv")
+    assert schema == "checkin"
+    vocab = build_vocabularies(train_sessions)
+    assert "p_unseen_val" not in vocab["poi2idx"]
+    assert "UnseenCat" not in vocab["cat2idx"]
+    assert len(encode_sessions(train_sessions, vocab["user2idx"], vocab["poi2idx"], vocab["poi2cat"])) == 30
+
+    work = tmp_path / "exp_mhsa"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    cfg = {
+        "base_emb_size": 32,
+        "nhead": 4,
+        "num_encoder_layers": 1,
+        "dim_feedforward": 64,
+        "fc_dropout": 0.1,
+        "weight_decay": 0.0001,
+        "lr": 0.005,
+        "batch_size": 8,
+        "epochs": 2,
+        "early_stopping_patience": 2,
+    }
+    data = {
+        "model": "MHSA",
+        "dataset": "foursquare",
+        "files": {"train": str(root / "train.csv"), "val": str(root / "val.csv")},
+        "validation_ids": [1, 2, 3, 4, 5, 6],
+        "sample_sequences": None,
+    }
+    train_mhsa(data, cfg, "cpu", weights=True)
+
+    val_metrics = json.loads((work / "validation.json").read_text(encoding="utf8"))
+    split_info = json.loads((work / "split_info.json").read_text(encoding="utf8"))
+    assert 0.0 <= val_metrics["Acc@5"] <= 1.0
+    assert val_metrics["Recall@5"] == val_metrics["Acc@5"]
+    assert split_info["epochs_run"] == 2
+    assert (work / "weights.pt").is_file()
+
+    outer_data = {**data, "validation_ids": [7, 8, 9, 10]}
+    outer_metrics = score_saved(outer_data, cfg, "cpu", 0, work / "weights.pt", final=False)
+    assert 0.0 <= outer_metrics["Acc@5"] <= 1.0
+
+    final_data = {**data, "files": {**data["files"], "test": str(root / "test.csv")}}
+    test_metrics = score_saved(final_data, cfg, "cpu", 0, work / "weights.pt", final=True)
+    assert 0.0 <= test_metrics["Acc@5"] <= 1.0
+
+
+def test_sthr_catalog_selection_and_constraints():
+    catalog = load_catalog()
+    validate_catalog(catalog)
+    for dataset, city in (("porto", "Porto"), ("chengdu", "Chengdu")):
+        profile, model_profile = load_profile("Travel_Time_Estimation", dataset, "STHR", catalog, mode="po")
+        assert profile["backend"] == "sthr"
+        assert profile["metric_name"] == "MAE"
+        assert profile["higher_is_better"] is False
+        payload = {
+            "status": "runnable",
+            "selection": {
+                "task": "Travel_Time_Estimation",
+                "dataset": dataset,
+                "city": city,
+                "model": "STHR",
+                "mode": "po",
+                "metric_name": "MAE",
+                "higher_is_better": False,
+            },
+        }
+        assert validate_selection(catalog, payload, {"lr": 0.0005, "lamb": 0.3, "global_num_hidden": 32}).status == "runnable"
+
+    backend = STHRBackend(
+        SimpleNamespace(
+            task=SimpleNamespace(model="STHR", dataset="porto"),
+            config=SimpleNamespace(epochs=2, early_stopping_patience=None),
+            root=Path("."),
+        ),
+        None,
+        profile,
+        model_profile,
+    )
+    with pytest.raises(ValueError, match="even"):
+        backend.model_configuration({"st_total_key_depth": 11})
+
+
+def test_sthr_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    root = _synthetic_tte_dir(tmp_path, "porto")
+    edges = root / "network-porto/porto_edges_new_simplify.pkl"
+    nodes = root / "network-porto/porto_nodes_new.pkl"
+
+    train_journeys = read_journeys(root / "train.npy")
+    state = build_road_and_traffic_state(edges, nodes, train_journeys)
+    assert state["num_links"] == 12
+    assert len(encode_journeys(train_journeys, state)) == 32
+
+    work = tmp_path / "exp_sthr"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    cfg = {
+        "global_num_hidden": 32,
+        "node_feature_dim": 8,
+        "local_num_hidden": 16,
+        "st_hidden_size": 16,
+        "st_total_key_depth": 8,
+        "st_total_value_depth": 12,
+        "day_embedding_dim": 2,
+        "time_embedding_dim": 2,
+        "lamb": 0.5,
+        "train_batch_size": 16,
+        "lr": 0.005,
+        "epochs": 2,
+        "early_stopping_patience": 2,
+    }
+    files = {
+        "train": str(root / "train.npy"),
+        "val": str(root / "val.npy"),
+        "edges": str(edges),
+        "nodes": str(nodes),
+    }
+    data = {
+        "model": "STHR",
+        "dataset": "porto",
+        "files": files,
+        "validation_ids": [2000, 2001, 2002, 2003, 2004, 2005],
+        "sample_sequences": None,
+    }
+    train_sthr(data, cfg, "cpu", weights=True)
+
+    val_metrics = json.loads((work / "validation.json").read_text(encoding="utf8"))
+    split_info = json.loads((work / "split_info.json").read_text(encoding="utf8"))
+    assert val_metrics["MAE"] >= 0.0
+    assert val_metrics["RMSE"] >= 0.0
+    assert val_metrics["MAPE"] >= 0.0
+    assert split_info["epochs_run"] == 2
+    assert (work / "weights.pt").is_file()
+
+    outer_data = {**data, "validation_ids": [2006, 2007, 2008, 2009]}
+    outer_metrics = score_saved(outer_data, cfg, "cpu", 0, work / "weights.pt", final=False)
+    assert outer_metrics["MAE"] >= 0.0
+
+    final_data = {**data, "files": {**files, "test": str(root / "test.npy")}}
+    test_metrics = score_saved(final_data, cfg, "cpu", 0, work / "weights.pt", final=True)
+    assert test_metrics["MAE"] >= 0.0
+
+    # Verify nested evolution suite preparation for STHR
+    task = TaskSpec(
+        model="STHR",
+        dataset="porto",
+        city="Porto",
+        task="Travel_Time_Estimation",
+        mode="po",
+        metric_name="MAE",
+        higher_is_better=False,
+    )
+    args = SimpleNamespace(
+        data_root=tmp_path,
+        pilot=False,
+        llm_model="offline",
+        llm_tool_mode="auto",
+        llm_extra_body={},
+    )
+    evolve, selection, final = prepare_suites(args, task)
+    assert evolve == selection and len(evolve.cases) == 3
+    sequence.verify(root, evolve)
+    assert sequence.held_out_file("STHR", "porto") == "test.npy"

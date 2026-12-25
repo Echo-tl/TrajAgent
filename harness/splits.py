@@ -34,29 +34,52 @@ def resolve_source(root, model, dataset):
         if not spec:
             raise ValueError(f"No registered split for {model}/{dataset}")
         return (inputs / spec.source).resolve()
-    if model in ("GETNext", "S2TUL"):
+    if model == "MHSA" and dataset == "geolife":
+        return inputs / "geolife/TrajGPT"
+    if model in ("GETNext", "S2TUL", "MHSA"):
         return inputs / (f"{dataset}/NYC" if dataset == "foursquare" else f"{dataset}/global")
-    folder = "MulTTTE" if model == "MulT-TTE" else model
+    folder = "MulTTTE" if model in ("MulT-TTE", "STHR") else model
     return inputs / ("Earthquake" if model == "DSTPP" else f"{dataset}/{folder}")
 
 
-def identity(source):
+def _matches_for(source, model=None, dataset=None):
     inputs = inputs_at(next(p for p in source.parents if p.name == "input_format"))
     relative = source.relative_to(inputs).as_posix()
-    matches = [(m, d) for m, datasets in registry().items() for d, plan in datasets.items()
-               if plan.split and plan.split.source == relative]
+    return [
+        (m, d) for m, datasets in registry().items() for d, plan in datasets.items()
+        if plan.split and plan.split.source == relative
+        and (model is None or m == model)
+        and (dataset is None or d == dataset)
+    ]
+
+
+def identity(source, model=None, dataset=None):
+    inputs = inputs_at(next(p for p in source.parents if p.name == "input_format"))
+    matches = _matches_for(source, model=model, dataset=dataset)
     if len(matches) != 1:
         raise ValueError(f"Unregistered or ambiguous managed input: {source}. Use --data-root {inputs}")
     return matches[0]
 
 
-def manifest(source, *, final=False):
+def manifest(source, *, final=False, model=None, dataset=None):
     source = Path(source).resolve()
     inputs = next((p for p in source.parents if p.name == "input_format"), None)
     if inputs is None or not (inputs_at(inputs) / "_splits_v2").exists():
         return None
     inputs = inputs_at(inputs)
-    model, dataset = identity(source)
+    if model is not None or dataset is not None:
+        model, dataset = identity(source, model=model, dataset=dataset)
+    else:
+        matches = _matches_for(source)
+        if not matches:
+            raise ValueError(f"Unregistered or ambiguous managed input: {source}. Use --data-root {inputs}")
+        if len(matches) == 1:
+            model, dataset = matches[0]
+        else:
+            specs = {budget_for(m, d).split for m, d in matches}
+            if len(specs) != 1:
+                raise ValueError(f"Unregistered or ambiguous managed input: {source}. Use --data-root {inputs}")
+            model, dataset = matches[0]
     spec = budget_for(model, dataset).split
     if not spec or source != (inputs / spec.source).resolve():
         raise ValueError(f"Wrong split directory for {model}/{dataset}. Use --data-root {inputs}")
@@ -108,8 +131,8 @@ def manifest(source, *, final=False):
     return dict(inner=data["inner"], evolve=[outer], split_sha256=spec.sha256)
 
 
-def fingerprint(source, legacy):
-    split = manifest(source)
+def fingerprint(source, legacy, *, model=None, dataset=None):
+    split = manifest(source, model=model, dataset=dataset)
     if not split:
         return legacy
     return hashlib.sha256((legacy + split["split_sha256"]).encode()).hexdigest()
@@ -121,10 +144,10 @@ def inspect(root, model, dataset):
     if not entry.get("skill_enabled", True) or not route or dataset not in route["datasets"]:
         raise ValueError(f"Not an active Harness route: {model}/{dataset}")
     source = resolve_source(root, model, dataset)
-    part = manifest(source)
+    part = manifest(source, model=model, dataset=dataset)
     if not part:
         raise ValueError(f"No _splits_v2 for {source}")
-    if identity(source) != (model, dataset):
+    if identity(source, model=model, dataset=dataset) != (model, dataset):
         raise ValueError("Wrong model or dataset directory")
     plan = budget_for(model, dataset)
     defaults = {k: v["default"] for k, v in entry["parameters"].items()}

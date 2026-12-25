@@ -15,7 +15,7 @@ from harness.diagnostic_context import DiagnosticReport
 from harness.policy_registry import active_policy, read_json, registry_transaction
 from harness.schemas import OptimizerPolicy
 from harness.state import write_json
-from harness.conditional_policy import resolve, memory_trigger
+from harness.conditional_policy import resolve
 
 from .__main__ import agent_report
 from . import crr
@@ -53,13 +53,6 @@ def conditional_hit(field, parent, candidate, ctx):
     if field.startswith("max_effective_changes."):
         return (field.split(".")[1] in (prior["limit_key"], actual["limit_key"])
                 and actual["limit"] != prior["limit"])
-    if field == "experience_selection_mode":
-        return bool(ctx.get("selected_ids")) and ctx["selected_ids"] != ctx["ranking_ids"][parent.experience_selection_mode]
-    if field == "retrieval_triggers":
-        if not ctx.get("ranking_ids", {}).get(candidate.experience_selection_mode):
-            return False
-        was_active = bool(memory_trigger(parent.retrieval_triggers, ctx["signals"], ctx["error"], ctx["repeated"]))
-        return was_active != bool(ctx["selected_ids"])
     return False
 
 
@@ -75,11 +68,7 @@ def policy_activation(parent, candidate, cases):
             contexts = case.get("policy_contexts", [])
             po = [c for c in contexts if c["stage_name"] == "optimize_po"]
             failures = case.get("tool_failures", {})
-            if field == "experience_top_k":
-                count = sum(min(c["available"], old) != c["injected"] for c in contexts)
-                if new == 0:
-                    kind, count = "retrieval_disabled", len(contexts)
-            elif field == "include_previous_overrides":
+            if field == "include_previous_overrides":
                 count = sum(c["stage_name"] == "optimize_da" and c["turn"] > 1 for c in contexts) if not candidate.skip_repeated_da else 0
             elif field == "rules":
                 kind = "rule_changed"
@@ -96,8 +85,8 @@ def policy_activation(parent, candidate, cases):
                 count = len(active_turns)
                 adherence.extend(row for row in case.get("parameter_priority_feedback", [])
                                  if row.get("turn") in active_turns and row.get("prioritized_categories"))
-            elif "." in field or field in ("retrieval_triggers", "experience_selection_mode"):
-                kind = "injection_changed" if field in ("retrieval_triggers", "experience_selection_mode") else "decision_changed"
+            elif "." in field:
+                kind = "decision_changed"
                 count = sum(conditional_hit(field, parent, candidate, c) for c in po)
             elif field in ("system_guidance", "tool_description_hint"):
                 kind = "prompt_exposure"
@@ -119,7 +108,7 @@ def audit_activation(decision, parent, candidate, cases):
     # Avoid publishing an untested conditional mechanism on a lucky validation fluctuation.
     for field, stats in decision["policy_activation"].items():
         if (field.startswith(("parent_overrides.", "parameter_priority.", "search_strategy.", "failure_recovery.", "max_effective_changes."))
-                or field in ("rules", "retrieval_triggers", "experience_selection_mode")) and not stats["events"]:
+                or field == "rules") and not stats["events"]:
             decision["acceptance_status"] = "rejected"
             decision["reasons"] = [r for r in decision["reasons"] if not r.startswith("All predeclared")]
             decision["reasons"].append(f"{field}: no observed decision or memory injection change.")
@@ -419,7 +408,7 @@ def pilot_suite(diagnosis, index):
         from eval_harness.porto import protocol, tier_for
         updates = protocol()[tier_for(diagnosis)]["screen"]
         updates["epochs"] = min(updates["epochs"], diagnosis.budget.epochs)
-    if diagnosis.model in ("TrajBERT", "TrajGPT", "DSTPP", "GETNext", "S2TUL", "TrajCL"):
+    if diagnosis.model in ("TrajBERT", "TrajGPT", "DSTPP", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR"):
         # Use the calibrated model budget, retaining early stopping and explicit smaller caps.
         budget = diagnosis.budget
         from harness.budgets import budget_for
@@ -432,7 +421,7 @@ def pilot_suite(diagnosis, index):
         updates["stage_turns"] = diagnosis.screen_turns
     elif "stage_turns" in updates:
         updates["stage_turns"] = min(updates["stage_turns"], diagnosis.budget.stage_turns)
-    if (diagnosis.model in ("TrajBERT", "TrajGPT", "MulT-TTE", "DSTPP", "GETNext", "S2TUL", "TrajCL")
+    if (diagnosis.model in ("TrajBERT", "TrajGPT", "MulT-TTE", "DSTPP", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR")
             and len({c.partition.sha256 for c in cases}) == 1):
         return diagnosis.model_copy(update={
             "cases": [cases[0].model_copy(update={"seed": seed, "case_id": f"screen-0-{seed}"})

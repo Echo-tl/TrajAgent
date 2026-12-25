@@ -203,6 +203,12 @@ def score_saved(data, cfg, device, seed, checkpoint, final):
     if data["model"] == "TrajCL":
         from .trajcl_train import train
         return train(data, cfg, device, False, checkpoint=checkpoint, final=final)
+    if data["model"] == "MHSA":
+        from .mhsa_train import train
+        return train(data, cfg, device, False, checkpoint=checkpoint, final=final)
+    if data["model"] == "STHR":
+        from .sthr_train import train
+        return train(data, cfg, device, False, checkpoint=checkpoint, final=final)
     build = {"TrajBERT": recovery, "DSTPP": generation}[data["model"]]
     model, _, val, test_loader, run, _ = build(
         data["files"], cfg, data["sample_sequences"], device, data.get("validation_ids"))
@@ -233,6 +239,12 @@ def main(manifest, device, seed, weights):
         return train(data, cfg, device, weights)
     if data["model"] == "TrajCL":
         from .trajcl_train import train
+        return train(data, cfg, device, weights)
+    if data["model"] == "MHSA":
+        from .mhsa_train import train
+        return train(data, cfg, device, weights)
+    if data["model"] == "STHR":
+        from .sthr_train import train
         return train(data, cfg, device, weights)
     build = {"TrajBERT": recovery, "DSTPP": generation}[data["model"]]
     model, train, val, test_loader, run, info = build(

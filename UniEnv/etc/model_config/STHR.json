@@ -1,0 +1,13 @@
+{
+  "global_num_hidden": 64,
+  "node_feature_dim": 16,
+  "local_num_hidden": 32,
+  "st_hidden_size": 32,
+  "st_total_key_depth": 12,
+  "st_total_value_depth": 24,
+  "day_embedding_dim": 4,
+  "time_embedding_dim": 2,
+  "lamb": 0.5,
+  "train_batch_size": 256,
+  "lr": 0.001
+}

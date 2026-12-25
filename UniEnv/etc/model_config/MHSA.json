@@ -1,0 +1,10 @@
+{
+  "base_emb_size": 64,
+  "nhead": 4,
+  "num_encoder_layers": 2,
+  "dim_feedforward": 256,
+  "fc_dropout": 0.2,
+  "weight_decay": 0.0001,
+  "lr": 0.001,
+  "batch_size": 64
+}

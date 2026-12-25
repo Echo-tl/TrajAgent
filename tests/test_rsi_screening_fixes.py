@@ -44,10 +44,10 @@ def reply(changes, diagnostic_id=None):
 def test_uncited_patch_carries_no_support_and_ranks_below_cited():
     suite, report, parent, criteria = setup()
     uncited = propose_with_llm(report, suite, parent, criteria,
-                               llm_callable=lambda m, a: reply({"experience_top_k": 1}))
+                               llm_callable=lambda m, a: reply({"max_effective_changes": 1}))
     assert uncited.diagnostic is None
     cited = propose_with_llm(report, suite, parent, criteria, round_candidates=[uncited],
-                             llm_callable=lambda m, a: reply({"max_effective_changes": 2, "experience_top_k": 3},
+                             llm_callable=lambda m, a: reply({"max_effective_changes": 2, "tool_description_hint": "Compare prior trials."},
                                                              "multi_parameter_regression-x"))
     assert cited.diagnostic.diagnostic_id == "multi_parameter_regression-x"
     records = [{"patch_id": uncited.patch_id}, {"patch_id": cited.patch_id}]
@@ -58,8 +58,8 @@ def test_uncited_patch_carries_no_support_and_ranks_below_cited():
 def test_citation_must_touch_related_fields_and_edit_count_is_capped():
     suite, report, parent, criteria = setup()
     replies = [
-        reply({"experience_top_k": 1}, "da_operator_regression-y"),
-        reply({"max_effective_changes": 3, "po_parent_mode": "best_overall", "experience_top_k": 4}),
+        reply({"max_effective_changes": 1}, "da_operator_regression-y"),
+        reply({"max_effective_changes": 3, "po_parent_mode": "best_overall", "system_guidance": "Prefer small edits."}),
         reply({"da_guidance": "Avoid Ti-crop on short sessions."}, "da_operator_regression-y"),
     ]
     seen = []
@@ -83,7 +83,7 @@ def test_proposer_states_metric_direction_for_lower_is_better_metrics():
 
     def llm(messages, attempt):
         seen.append(messages)
-        return reply({"experience_top_k": 1})
+        return reply({"max_effective_changes": 1})
 
     propose_with_llm(report, suite, parent, criteria, llm_callable=llm)
     system, user = seen[0][0]["content"], json.loads(seen[0][1]["content"])
@@ -128,7 +128,7 @@ def test_workflow_early_stop_after_completed_rounds_counts_as_success(legacy_cat
     def propose(messages, **kwargs):
         slot = len(json.loads(messages[1]["content"]).get("other_candidates_in_this_round", []))
         changes = [{"skip_repeated_da": True}, {"max_effective_changes": 3}, {"include_previous_overrides": True},
-                   {"po_parent_mode": "best_overall"}, {"experience_top_k": 5}][slot]
+                   {"po_parent_mode": "best_overall"}, {"max_effective_changes": 1}][slot]
         return reply(changes)
 
     def stopped_cycle(config):
@@ -226,7 +226,7 @@ def test_po_guards_are_fixed_even_for_legacy_policies():
         for value in (True, False):
             def invalid(messages, attempt):
                 assert key not in messages[0]["content"]
-                return reply({key: value, "experience_top_k": 3})
+                return reply({key: value, "tool_description_hint": "Compare prior trials."})
             assert propose_with_llm(report, suite, parent, criteria, llm_callable=invalid) is None
 
 
@@ -234,7 +234,7 @@ def test_default_allows_three_edits():
     suite, report, parent, criteria = setup()
     def propose(messages, attempt):
         assert json.loads(messages[1]["content"])["max_changed_fields"] is None
-        return reply({"max_effective_changes": 3, "po_parent_mode": "best_overall", "experience_top_k": 4})
+        return reply({"max_effective_changes": 3, "po_parent_mode": "best_overall", "system_guidance": "Prefer small edits."})
     patch = propose_with_llm(report, suite, parent, criteria, llm_callable=propose)
     assert len(patch.feedback["policy_diff"]) == 3
 

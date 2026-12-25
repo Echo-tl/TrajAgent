@@ -3,7 +3,7 @@ import json
 from typing import get_args
 
 from harness.conditional_policy import BEST_ACTIONS, GUIDANCE, NEUTRAL
-from harness.schemas import FailureRecovery, SearchStrategy, Trigger, ParameterCategory
+from harness.schemas import FailureRecovery, SearchStrategy, ParameterCategory
 
 PHASE = {
     "initial": "First PO decision, including a one-turn budget.",
@@ -30,9 +30,6 @@ FIELDS = {
     "max_effective_changes": ("hard", "Limit effective differences from the selected parent. Use null (uncapped), integer 1..5 or partial map default/initial/improving/non_improving/regressing/tool_error/final. Null child inherits default. A final cap overrides progress unless recovering. Errors use tool_error then default."),
     "parent_overrides": ("hard", "Per-phase parent mode best_overall or fixed_baseline for improving, regressing, non_improving, tool_error and final. Null inherits po_parent_mode. Final takes precedence over progress except during errors or recovery. Actions enforcing best_overall win."),
     "po_parent_mode": ("hard", "fixed_baseline resets to the best baseline/DA parent. best_overall accumulates changes on the validation winner. Certain actions override this setting."),
-    "retrieval_triggers": ("hard", "Unique list of PO events for gated memory. Requires enabled retrieval, positive experience_top_k and matching gated examples. Independent of action guidance."),
-    "experience_selection_mode": ("hard", "legacy preserves catalog order. similarity_first prefers the fraction of matching before-values in the selected parent. reliability_first prefers no counterexamples, then more supporting partitions, distinct seeds and evidence. Requires two or more eligible memories. Only gated examples are ranked."),
-    "experience_top_k": ("hard", "0..5 injected examples per turn, 0 disables retrieval. Gated entries precede online ones."),
     "system_guidance": ("soft", "Reusable inner search instructions up to 1200 characters. Do not prescribe fixed model parameters."),
     "tool_description_hint": ("soft", "Extra try_parameters guidance up to 400 characters. Cannot override a cap."),
     "da_enabled": ("hard", "Toggle alone only in joint mode when da_toggle_allowed. Never adds PO turns."),
@@ -55,8 +52,6 @@ def semantics():
         "actions": {k: dict(advice_only=v, enforced_parent="best_overall" if k in BEST_ACTIONS else "configured")
                     for k, v in ACTIONS.items()},
         "parameter_categories": get_args(ParameterCategory),
-        "trigger_events": get_args(Trigger),
-        "events": "initial and improving as above. regressing means worse than actual parent. non_improving trigger means missed best without regression. stagnating means at least two consecutive misses. repeat covers a repeated proposal or duplicate/no-change tool feedback.",
         "precedence": "Tool error, recovery, explicit final action, progress. Recovery actions do not rerun a known configuration. experience_guided never enables retrieval by itself.",
         "execution_boundary": "Only parent selection is enforced by an action. switch_parameter, conservative, adjust_direction and explore do not reject any legal proposal. reduce_step selects the best parent but never enforces a numeric step size. llm_decide does not select another action by itself. Caps independently constrain the count of actual changes.",
         "distinctions": "continue_direction extends the successful direction; local_refine permits either direction nearby. adjust_direction can keep the parameter; switch_parameter asks for another. exploit_best aims for score; verify_best probes sensitivity.",

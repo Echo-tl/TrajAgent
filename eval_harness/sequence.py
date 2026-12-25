@@ -22,6 +22,8 @@ def source_dir(root, task):
 def fingerprint(root):
     if root.name == "TrajCL" or (root / "val_queries.jsonl").is_file():
         files = [root / "train.csv", root / "val_queries.jsonl", root / "val_gallery.jsonl", root / "val_pairs.csv"]
+    elif (root / "train.npy").is_file() and (root / "val.npy").is_file():
+        files = [root / "train.npy", root / "val.npy"]
     elif root.name == "TrajGPT" or ((root / "train.csv").is_file() and (root / "val.csv").is_file()):
         files = [root / "train.csv", root / "val.csv"]
     elif root.name == "Earthquake":
@@ -31,7 +33,7 @@ def fingerprint(root):
     return splits.fingerprint(root, digest_json({path.name: digest_file(path) for path in files}))
 
 
-NESTED_MODELS = ("TrajBERT", "TrajGPT", "GETNext", "S2TUL", "TrajCL")
+NESTED_MODELS = ("TrajBERT", "TrajGPT", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR")
 
 
 def nested_validation(suite):
@@ -42,6 +44,8 @@ def validation_indices(root, model=None):
     if root.name == "TrajCL" or (root / "val_queries.jsonl").is_file():
         from harness.trajcl_data import read_validation_query_ids
         indices = np.asarray(read_validation_query_ids(root / "val_queries.jsonl"), dtype=np.int64)
+    elif model == "STHR" or (root / "val.npy").is_file():
+        indices = np.load(root / "val.npy", allow_pickle=True)[:, 0].astype(np.int64)
     elif root.name == "TrajGPT":
         from harness.trajgpt_data import read_visits
         indices = np.arange(len(read_visits(root / "val.csv")))
@@ -53,8 +57,13 @@ def validation_indices(root, model=None):
         from harness.s2tul_data import sessions
         indices = np.arange(len(sessions(root / "val.csv")))
     elif (root / "val.csv").is_file():
-        from harness.getnext_data import read_validation_users
-        indices = np.asarray(read_validation_users(root / "val.csv"), dtype=np.int64)
+        from harness.mhsa_data import detect_format
+        if detect_format(root / "val.csv") == "staypoint":
+            from harness.trajgpt_data import read_visits
+            indices = np.arange(len(read_visits(root / "val.csv")))
+        else:
+            from harness.getnext_data import read_validation_users
+            indices = np.asarray(read_validation_users(root / "val.csv"), dtype=np.int64)
     else:
         with np.load(root / f"TrajBERT_{root.parent.name}_train.npz", allow_pickle=False) as archive:
             count = len(archive["traj"])
@@ -82,11 +91,12 @@ def outer_groups(groups, purpose):
 
 
 def partitions(root, model=None):
-    saved = splits.manifest(root)
+    saved = splits.manifest(root, model=model)
     if saved:
         return saved
     indices = validation_indices(root, model)
-    if root.name in ("TrajGPT", "TrajCL") or (root / "val.csv").is_file() or (root / "val_queries.jsonl").is_file():
+    if (root.name in ("TrajGPT", "TrajCL") or (root / "val.csv").is_file()
+            or (root / "val.npy").is_file() or (root / "val_queries.jsonl").is_file()):
         indices = np.random.default_rng(42).permutation(indices)
     cut = len(indices) * 6 // 10
     if cut < 1 or cut >= len(indices):
@@ -96,7 +106,7 @@ def partitions(root, model=None):
 
 
 def verify(root, suite):
-    saved = splits.manifest(root, final=suite.purpose == "final_test")
+    saved = splits.manifest(root, final=suite.purpose == "final_test", model=suite.model, dataset=suite.dataset)
     if saved and not nested_validation(suite):
         raise ValueError("Managed splits require a nested validation suite")
     if suite.purpose == "final_test":
@@ -125,7 +135,7 @@ def suites(args, task):
                   stage_turns=1 if args.pilot else plan.stage_turns,
                   threads=4, timeout_seconds=None, total_seconds=None)
 
-    nested = task.model in NESTED_MODELS or splits.manifest(root) is not None
+    nested = task.model in NESTED_MODELS or splits.manifest(root, model=task.model, dataset=task.dataset) is not None
     turns = getattr(args, "search_turns", None)
     if nested and not args.pilot:
         budget["stage_turns"] = plan.stage_turns if turns is None else turns
@@ -174,7 +184,14 @@ def score(harness, suite, case, source, *, skip_baseline=False):
 
 
 def held_out_file(model, dataset):
-    return {"TrajGPT": "test.csv", "GETNext": "test.csv", "S2TUL": "test.csv", "DSTPP": "data_test.pkl"}.get(model, f"TrajBERT_{dataset}_test.npz")
+    return {
+        "TrajGPT": "test.csv",
+        "GETNext": "test.csv",
+        "MHSA": "test.csv",
+        "S2TUL": "test.csv",
+        "STHR": "test.npy",
+        "DSTPP": "data_test.pkl",
+    }.get(model, f"TrajBERT_{dataset}_test.npz")
 
 
 def held_out_files(root, model, dataset):

@@ -29,9 +29,9 @@ from harness.budgets import budget_for
 def comparison_budget(args, suite):
     cap = getattr(args, "comparison_max_epochs", None)
     patience = getattr(args, "comparison_patience", None)
-    if suite.model not in ("TrajBERT", "TrajGPT", "MulT-TTE", "GETNext", "S2TUL", "TrajCL"):
+    if suite.model not in ("TrajBERT", "TrajGPT", "MulT-TTE", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR"):
         if cap is not None or patience is not None:
-            raise ValueError("Adaptive comparison training is supported for TrajBERT, TrajGPT, MulT-TTE, GETNext, S2TUL and TrajCL.")
+            raise ValueError("Adaptive comparison training is supported for TrajBERT, TrajGPT, MulT-TTE, GETNext, S2TUL, TrajCL, MHSA and STHR.")
         return suite
     if cap is None and patience is None:
         return suite
@@ -95,9 +95,9 @@ def prepare_suites(args, task):
     turns = getattr(args, "search_turns", None)
     screen = getattr(args, "screen_turns", None)
     if (turns is not None or screen is not None) and (args.pilot or task.mode != "po"
-            or route["backend"] not in ("generation", "recovery", "trajgpt", "getnext", "s2tul", "trajcl", "travel_time")):
+            or route["backend"] not in ("generation", "recovery", "trajgpt", "getnext", "s2tul", "trajcl", "mhsa", "sthr", "travel_time")):
         raise ValueError("Search budget overrides require a formal sequence or MulT-TTE PO study.")
-    if route["backend"] in ("generation", "recovery", "trajgpt", "getnext", "s2tul", "trajcl"):
+    if route["backend"] in ("generation", "recovery", "trajgpt", "getnext", "s2tul", "trajcl", "mhsa", "sthr"):
         from eval_harness.sequence import suites as sequence_suites
         evolve, _, final = sequence_suites(args, task)
         evolve = comparison_budget(args, evolve)

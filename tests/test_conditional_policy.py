@@ -97,7 +97,7 @@ def test_outer_partial_edit_and_leaf_limit():
     replies = [{"search_strategy": {"initial": "explore", "improving": "local_refine", "final": "exploit_best"}},
                {"max_effective_changes.final": 1, "search_strategy": {"improving": "local_refine"}}]
     def propose(messages, attempt):
-        assert "retrieval_triggers" in messages[0]["content"]
+        assert "retrieval_triggers" not in messages[0]["content"]
         if attempt:
             assert "at most 2" in messages[-1]["content"]
         return json.dumps(dict(changes=replies[attempt], rationale="test", expected_effect="gain"))
@@ -135,7 +135,7 @@ def test_four_turn_run(tmp_path, monkeypatch):
                     mode="po", metric_name=suite.metric_name, higher_is_better=True)
     monkeypatch.setitem(BACKENDS, "fixture", lambda state, *_: Scores(state, None, model))
     entries = []
-    for i in range(5):
+    for i in range(6):
         evidence = [dict(run_id="r", step_id="optimize_po:1", exp_id="exp-002", parent_exp_id="exp-001",
                          suite_purpose="diagnosis", seed=n, partition_sha256=str(n),
                          outcome="improved", validation_gain=.1) for n in range(i+1)]
@@ -153,13 +153,13 @@ def test_four_turn_run(tmp_path, monkeypatch):
     items = proposer_memory([wrong, augmented, *rules], suite.model_copy(update={"mode": "po"}))
     assert [item["experience_id"] for item in items] == [r.experience_id for r in rules]
     assert items[0]["action"]["changes"][0]["before"] == 32
-    assert items[-1]["support_count"] == 5 and items[-1]["direction"] == "positive"
+    assert items[-1]["support_count"] == 6 and items[-1]["direction"] == "positive"
     assert items[-1]["quality"] == "helpful" and items[-1]["mean_support_gain"] == .1
 
     p = policy(parameter_priority={"initial":["optimization"], "improving":["training"]},
                search_strategy={"improving":"local_refine"}, max_effective_changes={"regressing":1},
                failure_recovery={"trigger_after":1,"action":"revert_best"},
-               experience_top_k=5, retrieval_triggers=["initial"], experience_selection_mode="reliability_first")
+               experience_top_k=0, retrieval_triggers=[], experience_selection_mode="reliability_first")
     config = RunConfig(python=Path(sys.executable), formatted_input=tmp_path / "mock.csv", runs_dir=tmp_path,
                        stage_turns=4, policy=p, fixed_partition=suite.cases[0].partition,
                        distilled_experiences=path, experience_retrieval=True)
@@ -179,7 +179,7 @@ def test_four_turn_run(tmp_path, monkeypatch):
     assert trial["gain_vs_previous_best"] == pytest.approx(-.2)
     assert second["parameter_priority"] == ["training"]
     items = first["retrieved_experience"]["items"]
-    assert len(items) == 5 and items[0]["experience_id"] == "rule-4"
+    assert len(items) == 6 and items[0]["experience_id"] == "rule-0"
     assert second["po_parent_exp_id"] == third["po_parent_exp_id"] == "exp-002"
     assert third["po_decision"]["action"] == "revert_best"
     assert last["observations"][-1]["error_type"] == "po_change_limit"
@@ -191,12 +191,11 @@ def test_four_turn_run(tmp_path, monkeypatch):
     assert feedback[0]["top_category_used"]
     assert feedback[0]["changed_categories"] == ["optimization"]
     contexts = [e for e in events if e["event"] == "policy_context"]
-    assert contexts[0]["ranking_ids"]["similarity_first"][0] == "rule-0"
+    assert contexts[0]["ranking_ids"]["fixed"][0] == "rule-0"
     stats = policy_activation(policy(), p, [{"case_id":"a", "policy_contexts":contexts}])
-    # Both retrieve on entry. Only regression changes.
-    assert "initial" in policy().retrieval_triggers
-    assert stats["retrieval_triggers"]["events"] == 1
-    for field in ("experience_selection_mode", "failure_recovery.action",
+    assert not {"experience_top_k", "retrieval_triggers", "experience_selection_mode"} & stats.keys()
+    assert third["retrieved_experience"]["trigger"] == "regression"
+    for field in ("failure_recovery.action",
                   "search_strategy.improving", "max_effective_changes.regressing"):
         assert stats[field]["events"] == 1, field
 
@@ -231,7 +230,7 @@ def test_no_memory_candidate_is_retried():
     def propose(messages, attempt):
         assert json.loads(messages[1]["content"])["task_context"]["gated_po_count"] == 0
         if attempt:
-            assert "No matching gated" in messages[-1]["content"]
+            assert "Unsupported policy field" in messages[-1]["content"]
         edit = {"retrieval_triggers": ["initial"]} if not attempt else {"search_strategy.initial": "explore"}
         return json.dumps(dict(changes=edit, rationale="r", expected_effect="e"))
     patch = propose_with_llm(DiagnosticReport(schema_version=1, findings=[]), suite, policy(),

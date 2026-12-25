@@ -168,7 +168,7 @@ def main(argv=None):
         total = args.total_time if args.total_time is not None else budget.get("total_seconds", 7200)
         if calibration:
             timeout, total = args.timeout, args.total_time
-        sequence = profile["backend"] in ("recovery", "generation", "trajgpt", "travel_time", "getnext", "s2tul", "trajcl")
+        sequence = profile["backend"] in ("recovery", "generation", "trajgpt", "travel_time", "getnext", "s2tul", "trajcl", "mhsa", "sthr")
         if sequence and task.city not in catalog["datasets"][task.dataset]["cities"]:
             raise ValueError("City does not match the selected dataset.")
         if not sequence and args.sample_sequences is not None:
@@ -182,9 +182,9 @@ def main(argv=None):
                 source = inputs / "target" / f"target_{task.dataset}_{task.city}.csv"
         if source is None:
             raise ValueError("Supply --formatted-input, --data-root, or AUGMOVE_DATA_ROOT.")
-        if sequence and manifest(source):
+        if sequence and manifest(source, model=task.model, dataset=task.dataset):
             from harness.splits import identity
-            if identity(source.resolve()) != (task.model, task.dataset):
+            if identity(source.resolve(), model=task.model, dataset=task.dataset) != (task.model, task.dataset):
                 raise ValueError("Input does not match selected model/dataset")
             if args.sample_sequences is None:
                 args.sample_sequences = plan.formal_samples

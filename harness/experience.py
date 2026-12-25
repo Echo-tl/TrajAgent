@@ -266,7 +266,7 @@ class ExperienceMemory:
         state, task, records = read_run(root)
         self.ingest(task, state["run_id"], records, state["config"])
 
-    def retrieve(self, memory, *, triggers=None, mode="legacy", parent_config=None, audit=None):
+    def retrieve(self, memory, *, triggers=None, parent_config=None, audit=None):
         trigger = distilled_trigger(memory, triggers)
         if memory.problem_type == "continue" and not trigger and audit is None:
             return []
@@ -293,30 +293,39 @@ class ExperienceMemory:
                          entry.scope.metric, entry.scope.higher_is_better) == scope
                      and entry.stage == memory.stage
                      and entry.conditions.get("parent_augmentation") == memory.parent_augmentation]
-        def reliability(entry):
-            seeds = {e.seed for e in entry.supporting_evidence if e.seed is not None}
-            return (not entry.counterexamples, entry.supporting_partitions, len(seeds),
-                    len(entry.supporting_evidence), -len(entry.counterexamples))
 
-        def similarity(entry):
-            changes = entry.action.get("changes") or entry.action.get("directions") or []
-            known = [c for c in changes if c.get("parameter") in (parent_config or {}) and "before" in c]
-            matches = sum(parent_config[c["parameter"]] == c["before"] for c in known)
-            return (matches / max(1, len(changes)), matches, reliability(entry))
-
-        orders = {"legacy": distilled}
-        if trigger or audit is not None:
-            for name, key in (("similarity_first", similarity), ("reliability_first", reliability)):
-                if name == mode or audit is not None:
-                    orders[name] = sorted(distilled, key=key, reverse=True)
         if audit is not None:
             audit["eligible"] = len(distilled)
-            audit["ranking_ids"] = {name: [e.experience_id for e in rows[:5]] for name, rows in orders.items()}
+        if not trigger:
+            distilled = []
+        elif memory.stage == Stage.OPTIMIZE_PO:
+            tried = {name for trial in memory.attempts if trial.stage == memory.stage
+                     for name in trial.arguments}
+            latest = set(memory.last_action or {})
+
+            def relevance(entry):
+                changes = entry.action.get("changes") or entry.action.get("directions") or []
+                names = {c["parameter"] for c in changes}
+                matched = sum(c["parameter"] in (parent_config or {}) and
+                              parent_config[c["parameter"]] == c.get("before") for c in changes)
+                similarity = matched / max(1, len(changes))
+                positive = entry.supporting_evidence[0].outcome == "improved"
+                related = bool(names & latest)
+                novel = bool(names - tried)
+                if trigger == "initial":
+                    priority_key = (positive,)
+                elif trigger == "regression":
+                    priority_key = (related, not positive)
+                elif trigger == "stagnation":
+                    priority_key = (novel, positive)
+                else:
+                    priority_key = (related, novel)
+                return (*priority_key, similarity, len(independent_gains(entry)), entry.experience_id)
+
+            distilled.sort(key=relevance, reverse=True)
         if memory.problem_type == "continue" and not trigger:
             return []
-        distilled = orders[mode] if trigger else []
-        # Gated rules come first; without a gated catalog the online order is unchanged.
-        return (distilled + sorted(matches, key=priority, reverse=True))[:5]
+        return distilled + sorted(matches, key=priority, reverse=True)[:2]
 
 
 def experience_feedback(entry, trial, cited, changes=None):

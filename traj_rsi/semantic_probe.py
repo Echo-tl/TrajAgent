@@ -33,12 +33,6 @@ CASES = [
 
 # No field hints for these tasks. Answers never enter a model request.
 BLIND = [
-    ("Keep all existing memory events. Also inject gated lessons on the very first decision. Leave search behavior unchanged.",
-     {"retrieval_triggers": ["initial", "regressing", "repeat", "stagnating"]}, "initial"),
-    ("When several lessons match, rank those supported by many independent partitions and seeds above narrow findings.",
-     {"experience_selection_mode": "reliability_first"}, "regressing"),
-    ("Give precedence to lessons whose original parameter values match the current parent over those with stronger evidence.",
-     {"experience_selection_mode": "similarity_first"}, "regressing"),
     ("Recall started at .40 and peaked at .65. The last trial reached .51 from parent .40. Enforce at most one changed value only on the next turn in this progress state. No action guidance.",
      {"max_effective_changes.non_improving": 1}, "non_improving"),
     ("Recall started at .40. The last trial reached .31 from parent .40. Enforce a one-parameter ceiling only for this kind of setback. Keep actions unchanged.",
@@ -64,8 +58,7 @@ def run_case(index, model, live_call=call_proposer_llm, *, use_objective=False):
                                     "budget": suite.budget.model_copy(update={"stage_turns":4})})
     parent = OptimizerPolicy(policy_version="synthetic",
         search_strategy={"initial":"conservative"} if expected=="llm_decide" else {},
-        retrieval_triggers=["initial","regressing","repeat","stagnating"] if expected=="experience_guided"
-        else ["regressing","repeat","stagnating"])
+    )
     audit = []
     field = "failure_recovery" if phase=="recovery" else "search_strategy"
     def callback(messages, attempt):

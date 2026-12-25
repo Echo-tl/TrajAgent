@@ -4,7 +4,7 @@ from .schemas import ChangeLimits, OptimizerPolicy
 NEUTRAL = OptimizerPolicy(policy_version="neutral")
 GUIDANCE = {
     "explore": "Explore an untested direction supported by task evidence.",
-    "experience_guided": "Use relevant retrieved examples when available. Otherwise explore from the parent.",
+    "experience_guided": "Evaluate the available examples against the current evidence and decide whether to use them.",
     "conservative": "Prefer a small, low-risk adjustment to the parent.",
     "continue_direction": "Continue the most recent successful parameter direction from the best trial.",
     "local_refine": "Refine the best trial locally, preserving unrelated settings.",

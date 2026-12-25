@@ -15,6 +15,11 @@ from .llm_provider import ModelProvider, ToolCall, pop_edit_reason, require_edit
 from .memory import working_memory
 from .schemas import Stage, ToolResult
 from .state import write_json
+from .token_budget import estimate
+
+
+EXPERIENCE_TOKEN_BUDGET = 4096
+PO_MEMORY_TRIGGERS = ("initial", "regressing", "repeat", "stagnating")
 
 
 class UnifiedAgentLoop:
@@ -94,9 +99,8 @@ class UnifiedAgentLoop:
         self.state.snapshot_id = before.snapshot_id
         enabled = self.state.config.experience_retrieval
         policy = self.state.config.policy
-        top_k = policy.experience_top_k if policy else 2
         context, audit = {}, {}
-        triggers, mode, parent_config = None, "legacy", None
+        triggers, parent_config = None, None
         self.state.po_decision = None
         if before.stage == Stage.OPTIMIZE_PO:
             inputs = signals(before)
@@ -112,24 +116,30 @@ class UnifiedAgentLoop:
             parent_config = read_model_config(self.state.root, parent)
             if parent:
                 before = before.model_copy(update={"parent_exp_id": parent_id, "parent_augmentation": parent.augmentation})
-            if policy:
-                triggers, mode = policy.retrieval_triggers, policy.experience_selection_mode
+            triggers = PO_MEMORY_TRIGGERS
             context = dict(signals=inputs, resolved=decision, parent_id=parent_id, rule_state=rule_state,
                            fixed_parent_id=fixed_id, best_parent_id=before.best_exp_id)
-        active = enabled and top_k > 0
-        retrieved = self.experiences.retrieve(before, triggers=triggers, mode=mode, parent_config=parent_config,
+        assigned = turn == 1 and before.stage == Stage.OPTIMIZE_PO and self.initial_overrides is not None
+        active = enabled and not assigned
+        retrieved = self.experiences.retrieve(before, triggers=triggers, parent_config=parent_config,
                                               audit=audit if context else None) if active else []
-        injected = retrieved[:top_k]
-        matched = distilled_trigger(before, triggers) if active else None
-        trigger = (matched or before.problem_type) if active else None
+        injected, items = [], []
+        remaining_tokens = EXPERIENCE_TOKEN_BUDGET
+        for entry in retrieved:
+            item = entry.prompt_item()
+            cost = estimate([{"content": json.dumps(item, ensure_ascii=False)}])
+            if cost <= remaining_tokens:
+                injected.append(entry)
+                items.append(item)
+                remaining_tokens -= cost
+        ids = [item["experience_id"] for item in items if item.get("source") == "distilled"]
+        matched = distilled_trigger(before, triggers) if ids else None
+        trigger = (matched or before.problem_type) if injected else None
         if context:
-            rankings = {k: ids[:top_k] for k, ids in audit.get("ranking_ids", {}).items()}
-            context.update(memory_trigger=matched, memory_mode=mode, ranking_ids=rankings,
-                           selected_ids=rankings.get(mode, []) if matched else [],
-                           eligible=audit.get("eligible", 0), retrieval_enabled=active,
+            context.update(memory_trigger=matched, memory_mode="fixed", ranking_ids={"fixed": ids},
+                           selected_ids=ids, eligible=audit.get("eligible", 0), retrieval_enabled=active,
                            repeated=before.repeated_action, error=before.last_error_type)
-        retrieval = {"trigger": trigger if injected else None,
-                     "items": [entry.prompt_item() for entry in injected]}
+        retrieval = {"trigger": trigger if injected else None, "items": items}
         # Keep local evidence references stable between equivalent runs.
         for item in retrieval["items"]:
             for evidence in item.get("evidence", []):
@@ -138,7 +148,8 @@ class UnifiedAgentLoop:
                     trial["run_id"] = "current"
         self.state.trace("working_memory", turn=turn, snapshot=before.model_dump(mode="json"))
         self.state.trace("experience_retrieval", turn=turn, enabled=enabled, snapshot_id=before.snapshot_id,
-                         trigger=trigger,
+                         trigger=trigger, token_budget=EXPERIENCE_TOKEN_BUDGET,
+                         estimated_tokens=EXPERIENCE_TOKEN_BUDGET - remaining_tokens,
                          items=[entry.model_dump(mode="json") for entry in retrieved],
                          injected=retrieval["items"])
         hints = self.diagnostics.for_stage(self.state.task, self.state.stage, getattr(self.provider, "model", None)) if (

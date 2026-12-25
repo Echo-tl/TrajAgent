@@ -6,7 +6,7 @@ from statistics import mean
 
 from eval_harness.report import read_jsonl
 from eval_harness.runner import run_case
-from harness.conditional_policy import memory_trigger, resolve
+from harness.conditional_policy import resolve
 from harness.search_rules import apply_rules
 from harness.policy_registry import read_json
 from harness.schemas import ExperimentRecord
@@ -29,15 +29,8 @@ def active(parent, candidate, ctx):
 
     if decision(parent) != decision(candidate):
         return True
-    for field in ("system_guidance", "tool_description_hint", "experience_top_k",
-                  "experience_selection_mode"):
-        if getattr(parent, field) != getattr(candidate, field):
-            return True
-
-    def trigger(policy):
-        return memory_trigger(policy.retrieval_triggers, signals, ctx["error"], ctx["repeated"])
-
-    return trigger(parent) != trigger(candidate)
+    return any(getattr(parent, field) != getattr(candidate, field)
+               for field in ("system_guidance", "tool_description_hint"))
 
 
 class ReferencePrefix:

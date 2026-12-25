@@ -29,10 +29,10 @@ class SequenceBackend:
         files = self.files(self.config.formatted_input)
         nested = getattr(self.config, "sequence_outer_validation", False)
         from .splits import manifest
-        saved = manifest(self.config.formatted_input)
+        saved = manifest(self.config.formatted_input, model=self.task.model, dataset=self.task.dataset)
         if saved:
             inner_ids = saved["inner"]
-        elif nested or (getattr(self.config, "calibration", False) and self.task.model in ("TrajBERT", "TrajGPT", "GETNext", "S2TUL", "TrajCL")):
+        elif nested or (getattr(self.config, "calibration", False) and self.task.model in ("TrajBERT", "TrajGPT", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR")):
             from eval_harness.sequence import partitions
             inner_ids = partitions(self.config.formatted_input, self.task.model)["inner"]
         else:
@@ -207,4 +207,37 @@ class TrajCLBackend(SequenceBackend):
         config = super().model_configuration(overrides)
         if config["embedding_dim"] % config["trans_attention_head"] != 0:
             raise ValueError("embedding_dim must be divisible by trans_attention_head.")
+        return config
+
+
+class MHSABackend(SequenceBackend):
+    supported_datasets = ("geolife", "foursquare")
+    split = "prepared stay-point or check-in sessions in separate train/val/test CSV files"
+
+    def files(self, root):
+        return {split: root / f"{split}.csv" for split in ("train", "val", "test")}
+
+    def model_configuration(self, overrides):
+        config = super().model_configuration(overrides)
+        if config["base_emb_size"] % config["nhead"] != 0:
+            raise ValueError("base_emb_size must be divisible by nhead.")
+        return config
+
+
+class STHRBackend(SequenceBackend):
+    supported_datasets = ("porto", "chengdu")
+    split = "original train/val/test road-network journeys with leakage-free train-only speed histograms"
+
+    def files(self, root):
+        city = self.task.dataset
+        network = root / f"network-{city}"
+        return {**{s: root / f"{s}.npy" for s in ("train", "val", "test")},
+                "edges": network / f"{city}_edges_new_simplify.pkl",
+                "nodes": network / f"{city}_nodes_new.pkl"}
+
+    def model_configuration(self, overrides):
+        config = super().model_configuration(overrides)
+        for key in ("st_total_key_depth", "st_total_value_depth", "global_num_hidden"):
+            if config[key] % 2 != 0:
+                raise ValueError(f"STHR {key} must be even (divisible by 2 attention heads).")
         return config

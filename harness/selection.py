@@ -126,8 +126,9 @@ def validate_catalog(catalog):
                 raise ValueError(f"{name}: unknown paper source {route['source']}.")
             datasets.update(route["datasets"])
             modes.update(route["modes"])
+        allowed_types = {entry["data_type"], *entry.get("additional_data_types", ())}
         if modes - REFERENCE_MODES or any(
-            catalog["datasets"].get(dataset, {}).get("data_type") != entry["data_type"] for dataset in datasets
+            catalog["datasets"].get(dataset, {}).get("data_type") not in allowed_types for dataset in datasets
         ):
             raise ValueError(f"{name}: incompatible reference dataset or mode.")
 

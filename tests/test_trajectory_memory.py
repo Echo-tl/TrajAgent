@@ -147,7 +147,7 @@ def test_activation_observes_actual_context():
         po_trials=[dict(exp_id="a"), dict(exp_id="b", parent_exp_id="a")])]
     observed = policy_activation(parent, candidate, cases)
     assert "recent_trials_window" not in observed
-    assert observed["experience_top_k"]["events"] == 0
+    assert "experience_top_k" not in observed
     assert "skip_repeated_po" not in observed
     assert observed["po_parent_mode"]["events"] == 1
 
