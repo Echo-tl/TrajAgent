@@ -9,7 +9,7 @@
 - **任务大类**：轨迹生成（`Trajectory_Generation`）
 - **子任务**：自回归可控轨迹生成，含下一访问预测与轨迹填空（`Trajectory_Generation`）
 - **数据类别**：GPS 轨迹（`gps`），先转成停留点序列｜推荐数据集：`GeoLife`（官方主数据集，已接入）、`Porto`、`Chengdu`（接入候选，官方另含私有仿真集 MobilitySim）
-- **Baseline 角色**：GPS 可控轨迹生成的**首选**模型（SIGSPATIAL 2024，OpenAlex 引用 44）。POI 方向对应 [VOLUNTEER](VOLUNTEER.md)。
+- **Baseline 角色**：GPS 可控轨迹生成的**备选**模型（SIGSPATIAL 2024，OpenAlex 引用 44；路网低方差快训首选为 [MobilityGPT](MobilityGPT.md)）。POI 方向对应 [VOLUNTEER](VOLUNTEER.md)。
 - **论文模式与接入候选**：TrajAgent 论文未报告该模型，Harness 支持 `baseline` / `po` 的下一访问预测。
 - **评测指标**：区域预测 `Acc@5`（越高越好）。代码另输出 Top-1/10/20、到达时间与停留时长的 P(within t) 和 NLL。
 - **当前接入状态**：默认与主数据集为 **GeoLife**（`cli.py` 不指定数据集时取目录中第一项）。Porto 已有数据，作对照集。Chengdu 在目录中登记，但尚无预处理脚本和数据，暂不可运行。官方仓库：[ktxlh/TrajGPT](https://github.com/ktxlh/TrajGPT)，论文 [arXiv:2411.04381](https://arxiv.org/abs/2411.04381)。

@@ -29,6 +29,7 @@ class UnifiedAgentLoop:
         self.runner = runner
         self.provider = provider
         self.experiences = None
+        self.shared_prefix = None
         self.fork = None
         self.initial_overrides = None
         self.initial_reason = None
@@ -100,13 +101,15 @@ class UnifiedAgentLoop:
         enabled = self.state.config.experience_retrieval
         policy = self.state.config.policy
         context, audit = {}, {}
+        best_config, tested = None, []
         triggers, parent_config = None, None
         self.state.po_decision = None
         if before.stage == Stage.OPTIMIZE_PO:
+            rule_state = snapshot(self.state, before)
+            before = before.model_copy(update={"gain_from_parent": rule_state["facts"]["gain_from_parent"]})
             inputs = signals(before)
             decision = resolve(policy, **inputs)
             fixed_id = before.parent_exp_id
-            rule_state = snapshot(self.state, before)
             if policy and policy.rules and not (turn == 1 and self.initial_overrides is not None):
                 decision = apply_rules(policy, decision, rule_state, fixed_id, before.best_exp_id)
             self.state.po_decision = decision
@@ -116,13 +119,17 @@ class UnifiedAgentLoop:
             parent_config = read_model_config(self.state.root, parent)
             if parent:
                 before = before.model_copy(update={"parent_exp_id": parent_id, "parent_augmentation": parent.augmentation})
+            configs = {r.exp_id: read_model_config(self.state.root, r) for r in self.state.records
+                       if r.status == "success"}
+            best_config = configs.get(before.best_exp_id)
+            tested = [c for c in configs.values() if c is not None]
             triggers = PO_MEMORY_TRIGGERS
             context = dict(signals=inputs, resolved=decision, parent_id=parent_id, rule_state=rule_state,
                            fixed_parent_id=fixed_id, best_parent_id=before.best_exp_id)
         assigned = turn == 1 and before.stage == Stage.OPTIMIZE_PO and self.initial_overrides is not None
         active = enabled and not assigned
         retrieved = self.experiences.retrieve(before, triggers=triggers, parent_config=parent_config,
-                                              audit=audit if context else None) if active else []
+                                              audit=audit if context else None, best_config=best_config, tested=tested) if active else []
         injected, items = [], []
         remaining_tokens = EXPERIENCE_TOKEN_BUDGET
         for entry in retrieved:
@@ -156,6 +163,8 @@ class UnifiedAgentLoop:
             self.diagnostics is not None) else []
         if hints:
             self.state.trace("diagnosis_context", turn=turn, snapshot_id=before.snapshot_id, injected=hints)
+        if best_config is not None and any(item.get("source") == "distilled" for item in items):
+            retrieval["actions_edit_exp_id"] = before.best_exp_id
         messages = build_context(self.state, instruction, observations, before, retrieval, hints)
         tools = self.registry.definitions(allowed)
         if context:
@@ -194,25 +203,40 @@ class UnifiedAgentLoop:
             call = ToolCall("try_parameters", {"overrides": self.initial_overrides, "reason": self.initial_reason},
                             source="initial_exploration")
         else:
-            call = self.provider.complete(messages, tools, turn, remaining)
-        arguments = dict(call.arguments) if call.arguments is not None else None
-        reason = pop_edit_reason(call.name, arguments)
-        raw_citations = arguments.pop("experience_ids", None) if arguments is not None and injected else None
-        reported = cited_ids(raw_citations, injected)
-        self.state.trace("decision", turn=turn, snapshot_id=before.snapshot_id, tool=call.name,
-                         arguments=arguments, source=call.source, reason=reason,
-                         agent_report={"cited_experience_ids": reported, "raw_citations": raw_citations},
-                         response_model=call.response_model, system_fingerprint=call.system_fingerprint,
-                         finish_reason=call.finish_reason, fallback_model=call.fallback_model,
-                         input_tokens=call.input_tokens, output_tokens=call.output_tokens)
-        if call.exchange is not None:
-            self.state.log_llm_call(kind="inner_decision", turn=turn, decision_snapshot_id=before.snapshot_id,
-                                    **call.exchange)
-        if call.name:
-            result = self.registry.invoke(allowed, call.name, arguments)
-        else:
-            result = ToolResult(ok=False, error_type="no_tool_call",
-                                summary="No tool call found. Reply with one JSON tool call.")
+            call = self.shared_prefix.call(turn, context) if self.shared_prefix and context else None
+            if call is None:
+                call = self.provider.complete(messages, tools, turn, remaining)
+        record_count = len(self.state.records)
+        for attempt in range(2):
+            arguments = dict(call.arguments) if call.arguments is not None else None
+            reason = pop_edit_reason(call.name, arguments)
+            raw_citations = arguments.pop("experience_ids", None) if arguments is not None and injected else None
+            reported = cited_ids(raw_citations, injected)
+            self.state.trace("decision", turn=turn, snapshot_id=before.snapshot_id, tool=call.name,
+                             arguments=arguments, source=call.source, reason=reason,
+                             agent_report={"cited_experience_ids": reported, "raw_citations": raw_citations},
+                             response_model=call.response_model, system_fingerprint=call.system_fingerprint,
+                             finish_reason=call.finish_reason, fallback_model=call.fallback_model,
+                             input_tokens=call.input_tokens, output_tokens=call.output_tokens)
+            if call.exchange is not None:
+                self.state.log_llm_call(kind="inner_decision", turn=turn, decision_snapshot_id=before.snapshot_id,
+                                        **call.exchange)
+            if call.name:
+                result = self.registry.invoke(allowed, call.name, arguments)
+            else:
+                result = ToolResult(ok=False, error_type="no_tool_call",
+                                    summary="No tool call found. Reply with one JSON tool call.")
+            if (attempt or not context or assigned or call.source == "shared_prefix" or len(self.state.records) != record_count
+                    or result.error_type not in
+                    {"po_duplicate", "po_no_change", "po_change_limit", "po_rule_violation", "validation_error"}):
+                break
+            self.state.trace("decision_rejected", turn=turn, tool=call.name, arguments=arguments,
+                             reason=reason, error_type=result.error_type)
+            call = self.provider.complete(messages + [
+                {"role": "assistant", "content": json.dumps(dict(tool=call.name, arguments=call.arguments))},
+                {"role": "user", "content": f"Rejected before training: {result.summary[:450]} Overrides replace values "
+                 f"of {parent_id}. Check your reason and correct the call or finish the stage."}
+            ], tools, turn, self.runner.remaining())
         observation = {
             "tool": call.name, "ok": result.ok, "summary": result.summary[:450],
             "validation": result.data.get("validation"), "error_type": result.error_type,
@@ -227,6 +251,8 @@ class UnifiedAgentLoop:
             records = {r.exp_id: r for r in self.state.records}
             changes = config_diff(read_model_config(self.state.root, records.get(trial.parent_exp_id)),
                                   read_model_config(self.state.root, records.get(exp_id)))
+        if changes is not None and best_config is not None:
+            changes = config_diff(best_config, read_model_config(self.state.root, records.get(exp_id)))
         if context:
             observation.update(turn=turn, reason=reason, exp_id=exp_id,
                                parent_exp_id=parent_id, effective_changes=changes)

@@ -10,17 +10,36 @@ from harness.selection import validate_parameters
 def first_edit(case):
     trials = case["po_trials"]
     if not trials or trials[0]["step_id"] != "optimize_po:1" or trials[0]["status"] != "success":
-        raise ValueError(f"Missing successful first PO action for {case['case_id']}")
+        return None
     return {c["parameter"]: c["after"] for c in trials[0]["effective_changes"]}
 
 
-def propose_starts(provider, suite, policy, cases, log):
+def first_results(cases, higher_is_better):
+    """Group identical first edits and report how each one changed the inner validation score."""
+    sign = 1 if higher_is_better else -1
+    results = []
+    for case in cases:
+        edit = first_edit(case)
+        if edit is None:
+            continue
+        gain = sign * (case["po_trials"][0]["validation"] - case["po_trials"][0]["parent_validation"])
+        row = next((r for r in results if r["edit"] == edit), None)
+        if row is None:
+            results.append(row := dict(edit=edit, gains=[]))
+        row["gains"].append(gain)
+    return results
+
+
+def propose_start(provider, suite, policy, cases, log, branch):
     entry = load_catalog()["models"][suite.model]
     schema = parameter_schema(entry)
     tool = dict(name="try_parameters", description="Propose the first hyperparameter edit.",
                 parameters={"type": "object", "properties": {"overrides": schema.model_json_schema()},
                             "required": ["overrides"], "additionalProperties": False})
     require_edit_reason(tool)
+    cases = [case for case in cases if first_edit(case)]
+    if not cases:
+        raise ValueError("No successful initial edit to use for exploration.")
     excluded = [first_edit(case) for case in cases]
     baseline = cases[0]["po_trials"][0]["parent_config"]
     limit = resolve(policy, "initial", False, 0)["limit"]
@@ -28,35 +47,29 @@ def propose_starts(provider, suite, policy, cases, log):
                    metric=suite.metric_name, maximize=suite.higher_is_better, baseline=baseline,
                    inner_scores=[c["po_trials"][0]["parent_validation"] for c in cases],
                    excluded_edits=excluded, max_changes=limit, turns=suite.budget.stage_turns)
-    starts = {}
-    for branch in ("explore_a", "explore_b"):
-        context["branch"] = branch
-        for attempt in range(1, 5):
-            messages = [
-                {"role": "system", "content": "Call try_parameters once. Choose a promising alternative "
-                 "first move for all seeds. Prefer a different parameter or direction from excluded_edits. "
-                 "Do not repeat an effective configuration. Only propose tunable overrides."},
-                {"role": "user", "content": json.dumps(context)},
-            ]
-            call = provider.complete(messages, [tool], 1, None)
-            if call.exchange:
-                append_llm_call(log, dict(kind="initial_exploration", branch=branch,
-                                          attempt=attempt, **call.exchange))
-            try:
-                if call.name != "try_parameters" or not isinstance(call.arguments, dict):
-                    raise ValueError("Use try_parameters with overrides.")
-                values = schema.model_validate(call.arguments.get("overrides")).model_dump(exclude_unset=True)
-                validate_parameters(entry, values)
-                edit = {k: v for k, v in values.items() if baseline.get(k) != v}
-                if not edit or edit in excluded or (limit and len(edit) > limit):
-                    raise ValueError("Choose a distinct nonempty edit within max_changes.")
-            except ValueError as error:
-                context["retry"] = dict(attempt=attempt, previous=call.arguments, reason=str(error)[:400])
-                continue
-            starts[branch] = dict(overrides=edit, reason=pop_edit_reason(call.name, dict(call.arguments)))
-            excluded.append(edit)
-            context.pop("retry", None)
-            break
-        else:
-            raise ValueError(f"No valid distinct LLM first move for {branch} after four attempts.")
-    return starts
+    context["branch"] = branch
+    context["first_edit_results"] = first_results(cases, suite.higher_is_better)
+    for attempt in range(1, 5):
+        messages = [
+            {"role": "system", "content": "Call try_parameters once. Choose a promising alternative "
+             "first move for all seeds. first_edit_results gives signed inner validation gains by seed in case order; positive means better. Prefer a different parameter or reverse a losing direction. "
+             "Do not repeat an effective configuration. Only propose tunable overrides."},
+            {"role": "user", "content": json.dumps(context)},
+        ]
+        call = provider.complete(messages, [tool], 1, None)
+        if call.exchange:
+            append_llm_call(log, dict(kind="initial_exploration", branch=branch,
+                                      attempt=attempt, **call.exchange))
+        try:
+            if call.name != "try_parameters" or not isinstance(call.arguments, dict):
+                raise ValueError("Use try_parameters with overrides.")
+            values = schema.model_validate(call.arguments.get("overrides")).model_dump(exclude_unset=True)
+            validate_parameters(entry, values)
+            edit = {k: v for k, v in values.items() if baseline.get(k) != v}
+            if not edit or edit in excluded or (limit and len(edit) > limit):
+                raise ValueError("Choose a distinct nonempty edit within max_changes.")
+        except ValueError as error:
+            context["retry"] = dict(attempt=attempt, previous=call.arguments, reason=str(error)[:400])
+            continue
+        return dict(overrides=edit, reason=pop_edit_reason(call.name, dict(call.arguments)))
+    raise ValueError(f"No valid distinct LLM first move for {branch} after four attempts.")

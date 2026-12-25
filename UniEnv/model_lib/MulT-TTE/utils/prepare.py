@@ -15,9 +15,20 @@ from models.MulT_TTE import MulT_TTE
 highway = {'living_street':1, 'morotway':2, 'motorway_link':3, 'plannned':4, 'trunk':5, "secondary":6, "trunk_link":7, "tertiary_link":8, "primary":9, "residential":10, "primary_link":11, "unclassified":12, "tertiary":13, "secondary_link":14}
 node_type = {'turning_circle':1, 'traffic_signals':2, 'crossing':3, 'motorway_junction':4, "mini_roundabout":5}
 
+def edge_table(edgeinfo, nodeinfo):
+    """Per-edge highway type, length and end-node coordinates, indexed by edge ID."""
+    ids = np.fromiter(edgeinfo, dtype=np.int64, count=len(edgeinfo))
+    table = np.full((ids.max() + 1, 6), np.nan)
+    for x, info in edgeinfo.items():
+        start, end = nodeinfo.get(info[2]), nodeinfo.get(info[3])
+        if start is not None and end is not None:
+            table[x] = highway.get(info[0], 0), info[1], start[0], start[1], end[0], end[1]
+    return table
+
+
 # mlm任务的输入link index中需要预测的值不能是本身，否则产生信息泄露，TTE_edge_new_data_end2end_pre更正为TTE_edge_new_data_end2end
 def MulT_TTE_collate_func(data, args, info_all):
-    edgeinfo, nodeinfo, scaler, scaler2 = info_all
+    edges, scaler, scaler2 = info_all
 
     time = torch.Tensor([d[-1] for d in data])
     linkids = []
@@ -29,27 +40,16 @@ def MulT_TTE_collate_func(data, args, info_all):
         inds.append(l[0])
     lens = np.asarray([len(k) for k in linkids], dtype=np.int16)
 
-    def info(xs, date):
-        infos = []
-        length = 0
-        for x in xs:
-            info = edgeinfo[x]
-            infot = []
-            infot.append(highway[info[0]] if info[0] in highway.keys() else 0)
-            infot.append(info[1])
-            infot.append(length)
-            length += info[1]
-            infot += list(date)
-            try:
-                infot += [nodeinfo[info[2]][0],nodeinfo[info[2]][1],nodeinfo[info[3]][0],nodeinfo[info[3]][1]]
-            except:
-                print(info)
-            infos.append(np.asarray(infot))
-            # highway length sumoflength date3 gps4
-
-        return infos
-
-    con_links = np.concatenate([info(b, dateinfo[ind]) for ind, b in enumerate(linkids)], dtype='object')
+    tokens = np.concatenate(linkids)
+    links = edges[tokens]
+    if np.isnan(links).any():
+        raise ValueError("A trajectory uses an edge without network information.")
+    # highway, length, length travelled before the edge, date3, gps4
+    con_links = np.empty((len(tokens), 1+2+3+4))
+    con_links[:, :2] = links[:, :2]
+    con_links[:, 2] = np.concatenate([np.cumsum(np.r_[0., k[:-1]]) for k in np.split(links[:, 1], np.cumsum(lens)[:-1])])
+    con_links[:, 3:6] = np.repeat(np.asarray(dateinfo, dtype=np.float64), lens, axis=0)
+    con_links[:, 6:] = links[:, 2:]
     mask = np.arange(lens.max()) < lens[:, None]
 
     padded = np.zeros((*mask.shape, 1+2+3+4), dtype=np.float32) #最后一个数是segment embedding维度，需要依据不同的维度更换
@@ -57,31 +57,16 @@ def MulT_TTE_collate_func(data, args, info_all):
     con_links[:, 6:10] = scaler2.transform(con_links[:, 6:10])
     padded[mask] = con_links
     rawlinks = np.full(mask.shape, fill_value=args.data_config['edges'] + 1, dtype=np.int16)
-    rawlinks[mask] = np.concatenate(linkids)
+    rawlinks[mask] = tokens
 
-    def random_mask(tokens: np.array, rate: float):
-        replaces = np.where(np.random.random(len(tokens)) <= rate)[0]
-        labels = np.full(len(tokens),dtype=np.int16, fill_value=-100)
-        tokens = tokens.copy()
-
-        labels[replaces] = tokens[replaces]
-        tokens[replaces] = np.asarray([args.data_config['edges'] + 1] * len(replaces))   # 此处直接赋值会改变dataset原始值，应该考虑采用深拷贝复制一份新数组再更改
-        return labels, tokens
-
-
-    mask_label_tmp = []
-    sub_input_tmp = []
-    for k in linkids:
-        tmp1, tmp2 = random_mask(k, rate=args.mask_rate)
-        mask_label_tmp.append(tmp1)
-        sub_input_tmp.append(tmp2)
+    hidden = np.random.random(len(tokens)) <= args.mask_rate
     mask_label = np.full(mask.shape, dtype=np.int16, fill_value=-100)
-    mask_label[mask] = np.concatenate(mask_label_tmp)
+    mask_label[mask] = np.where(hidden, tokens, -100)
 
     linkindex = np.full(mask.shape, fill_value=args.data_config['edges'] + 1, dtype=np.int16)
-    linkindex[mask] = np.concatenate(sub_input_tmp)
+    linkindex[mask] = np.where(hidden, args.data_config['edges'] + 1, tokens)
     mask_encoder = np.zeros(mask.shape, dtype=np.int16)
-    mask_encoder[mask] = np.concatenate([[1]*k for k in lens])
+    mask_encoder[mask] = 1
     return {'links':torch.FloatTensor(padded), 'lens':torch.LongTensor(lens), 'inds': inds, 'mask_label': torch.LongTensor(mask_label),
             "linkindex":torch.LongTensor(linkindex), 'rawlinks': torch.LongTensor(rawlinks),'encoder_attention_mask': torch.LongTensor(mask_encoder)}, time
 
@@ -160,7 +145,7 @@ def load_datadoct_pre(args):
         transformer.mean_ = np.asarray(transformer.mean_)
         transformer.scale_ = np.asarray(transformer.scale_)
 
-    info_all = [edgeinfo, nodeinfo, scaler, scaler2]
+    info_all = [edge_table(edgeinfo, nodeinfo), scaler, scaler2]
 
 
 class Datadict(Dataset):

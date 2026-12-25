@@ -9,7 +9,7 @@
 - **任务大类**：轨迹恢复（`Trajectory_Recovery`）
 - **子任务**：稀疏轨迹恢复（`Trajectory_Recovery`）
 - **数据类别**：位置序列，目录按 `gps` 登记｜推荐数据集：仓库现有的 `Porto`、`Chengdu`（Harness 适配版直接运行）｜论文原用数据（仅作参考，仓库未包含）：`T-Drive`、`Geolife`，另有 CDR 基站记录
-- **Baseline 角色**：轨迹恢复的**首选**模型（IEEE TMC 2023/2024，OpenAlex 引用 70）。飞书基线表标注为 POI 轨迹恢复。官方模型把轨迹位置离散成词表 token（`vocab_size`、word2vec 初始化嵌入、掩码 token 预测），与 POI 序列同构，作者用 T-Drive、Geolife 和 CDR 基站记录验证。当前 Harness 里的 AugMove 实现则是对 Porto、Chengdu 连续坐标做回归，属于适配版本，目录里按 `gps` 登记，两者口径不同。GPS 自由空间补充模型为 [TERI](TERI.md)。官方仓库：[TrajResearch/TrajBERT](https://github.com/TrajResearch/TrajBERT)。
+- **Baseline 角色**：轨迹恢复的**备选**模型（IEEE TMC 2023/2024，OpenAlex 引用 70；当前低方差快训首选为 [MM-STGED](MM-STGED.md)）。飞书基线表标注为 POI 轨迹恢复。官方模型把轨迹位置离散成词表 token（`vocab_size`、word2vec 初始化嵌入、掩码 token 预测），与 POI 序列同构，作者用 T-Drive、Geolife 和 CDR 基站记录验证。当前 Harness 里的 AugMove 实现则是对 Porto、Chengdu 连续坐标做回归，属于适配版本，目录里按 `gps` 登记，两者口径不同。GPS 自由空间补充模型为 [TERI](TERI.md)。官方仓库：[TrajResearch/TrajBERT](https://github.com/TrajResearch/TrajBERT)。
 - **论文模式与接入候选**：TrajAgent 表 1 在 Porto 报告 `baseline` / `po`，表 7 在 Porto、Chengdu 另报告 `joint`。
 - **评测指标**：`MAE`（位置恢复误差，**越低越好**）
 - **当前接入状态** Porto 和 Chengdu 均支持 `baseline`、`po`。当前 AugMove 实现用连续坐标投影和双向 BERT 回归缺失坐标。仅训练集可见点参与坐标标准化，按缺失点原坐标计算 MAE（度）。

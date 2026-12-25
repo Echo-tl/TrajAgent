@@ -88,7 +88,33 @@ def inference_request(request, endpoint, *, thinking):
     return configured
 
 
+BALANCE_LIMIT = 86400
+BALANCE_RETRY = 60
+
+
 def create_with_fallback(request, base_url, budget=None, clients=None, waits=INNER_WAITS, *, thinking=False):
+    """Set TRAJAGENT_BALANCE_WAIT_SECONDS to 0 to fail immediately on HTTP 402."""
+    limit = max(0, int(os.getenv("TRAJAGENT_BALANCE_WAIT_SECONDS", BALANCE_LIMIT)))
+    waited = 0
+    while True:
+        try:
+            result = _send_with_fallback(request, base_url, budget, clients, waits, thinking=thinking)
+        except Exception as error:
+            if getattr(error, "status_code", None) != 402 or waited >= limit:
+                if waited or getattr(error, "status_code", None) == 402:
+                    print(f"API request failed after {waited}s of balance waits.", flush=True)
+                raise
+            delay = min(BALANCE_RETRY, limit - waited)
+            print(f"HTTP 402. Retrying in {delay}s. Balance wait {waited}/{limit}s.", flush=True)
+            time.sleep(delay)
+            waited += delay
+            continue
+        if waited:
+            print(f"API request recovered after {waited}s of balance waits.", flush=True)
+        return result
+
+
+def _send_with_fallback(request, base_url, budget, clients, waits, *, thinking):
     """Send a chat request to the primary endpoint, then to each fallback in turn while none has answered.
 
     Endpoint i waits waits[i] seconds and the last endpoint waits[-1], all within the caller's remaining

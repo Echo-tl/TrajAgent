@@ -62,6 +62,23 @@ class LayerNormGRUCell(torch.nn.Module):
         h_t = h_t.view( h_t.size(0), -1)
         return h_t
 
+    def sequence(self, inputs):
+        """Run all steps from a zero state. Input projections do not depend on the state and are batched."""
+        size = self.hidden_size
+        gate_inputs = self.ln_i2h(self.i2h(inputs)).unbind(0)
+        state_inputs = self.ln_cell_1(self.h_hat_W(inputs)).unbind(0)
+        weight = torch.cat([self.h2h.weight, self.h_hat_U.weight])
+        bias = None if self.h2h.bias is None else torch.cat([self.h2h.bias, self.h_hat_U.bias])
+        h = inputs.new_zeros(inputs.size(1), size)
+        outputs = []
+        for gate_input, state_input in zip(gate_inputs, state_inputs):
+            h2h, last_half = F.linear(h, weight, bias).split([2 * size, size], dim=1)
+            z_t, r_t = (gate_input + self.ln_h2h(h2h)).sigmoid().chunk(2, dim=1)
+            h_hat = torch.tanh(state_input + r_t * self.ln_cell_2(last_half))
+            h = torch.lerp(h, h_hat, z_t)
+            outputs.append(h)
+        return torch.stack(outputs)
+
 
 class LayerNormGRU(nn.Module):
     def __init__(self, input_dim, hidden_dim, num_layers = 2, bias=True):
@@ -82,70 +99,18 @@ class LayerNormGRU(nn.Module):
 
     def forward(self, input: torch.Tensor, seq_lens=None):
         seq_len, batch_size, _ = input.size()
-        hx = input.new_zeros(self.num_layers, batch_size, self.hidden_dim, requires_grad=False)
+        if seq_lens is None:
+            seq_lens = torch.full((batch_size,), seq_len)
+        seq_lens = seq_lens.to(device=input.device, dtype=torch.long)
+        mask = (torch.arange(seq_len, device=input.device)[:, None] < seq_lens[None]).unsqueeze(-1).to(input.dtype)
 
-        ht = []
-        for i in range(seq_len):
-            ht.append([None] * (self.num_layers))
+        # Padding only follows the valid steps, so the finished sequence can be masked once per layer.
+        x, finals = input, []
+        for layer in self.hidden0:
+            x = layer.sequence(x) * mask
+            finals.append(x[seq_lens - 1, torch.arange(batch_size, device=input.device)])
+        return x, torch.stack(finals)
 
-        seq_len_mask = input.new_ones(batch_size, seq_len, self.hidden_dim, requires_grad=False)
-        if seq_lens != None:
-            for i, l in enumerate(seq_lens):
-                seq_len_mask[i, l:, :] = 0
-        seq_len_mask = seq_len_mask.transpose(0, 1)
-
-        indices = (seq_lens.to(device=input.device, dtype=torch.long) - 1).unsqueeze(1).unsqueeze(0).unsqueeze(0).repeat(
-            [1, self.num_layers, 1, self.hidden_dim])
-        h = hx
-
-        for t, x in enumerate(input):
-            for l, layer in enumerate(self.hidden0):
-                ht_= layer(x, h[l])
-                ht[t][l] = ht_ * seq_len_mask[t]
-                x = ht[t][l]
-            ht[t] = torch.stack(ht[t])
-            h = ht[t]
-        y = torch.stack([h[-1] for h in ht])
-        hy = torch.stack(list(torch.stack(ht).gather(dim=0, index=indices).squeeze(0)))
-
-        return y, hy
-        # seq_len, batch_size, _ = input.size()
-        # # hidden
-        # h0 = input.new_zeros(self.num_layers, batch_size, self.hidden_size, requires_grad=False)
-        #
-        # outs = []
-        #
-        # hn_1 = h0[0, :, :]
-        # hn_2 = h0[1, :, :]
-        #
-        # for seq in range(seq_len):
-        #     hn_1 = self.gru_cell_1(input[seq, :, :], hn_1)
-        #     hn_2 = self.gru_cell_2(hn_1, hn_2)
-        #     outs.append(hn_2)
-        #
-        # out = outs[-1].squeeze()
-        # return out
-        # # Initialize hidden state with zeros
-        # #######################
-        # #  USE GPU FOR MODEL  #
-        # #######################
-        # # print(x.shape,"x.shape")100, 28, 28
-        # if torch.cuda.is_available():
-        #     h0 = Variable(torch.zeros(self.layer_dim, x.size(0), self.hidden_dim).cuda())
-        # else:
-        #     h0 = Variable(torch.zeros(self.layer_dim, x.size(0), self.hidden_dim))
-        #
-        # outs = []
-        #
-        # hn = h0[0, :, :]
-        #
-        # for seq in range(x.size(1)):
-        #     hn = self.grus(x[:, seq, :], hn)
-        #     outs.append(hn)
-        #
-        # out = outs[-1].squeeze()
-        #
-        # return out
 
 '''
 test the module

@@ -1,4 +1,5 @@
 import hashlib
+from itertools import zip_longest
 from collections import defaultdict
 from math import sqrt
 from statistics import mean, stdev
@@ -76,6 +77,12 @@ def unique_observations(items):
         if key not in chosen or (item.reason and not chosen[key].reason):
             chosen[key] = item
     return list(chosen.values())
+
+
+def digest(value):
+    """The same encoding as eval_harness.suite.digest_json, which recorded the parent configurations."""
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def independent_gains(entry):
@@ -266,7 +273,7 @@ class ExperienceMemory:
         state, task, records = read_run(root)
         self.ingest(task, state["run_id"], records, state["config"])
 
-    def retrieve(self, memory, *, triggers=None, parent_config=None, audit=None):
+    def retrieve(self, memory, *, triggers=None, parent_config=None, audit=None, best_config=None, tested=()):
         trigger = distilled_trigger(memory, triggers)
         if memory.problem_type == "continue" and not trigger and audit is None:
             return []
@@ -275,7 +282,8 @@ class ExperienceMemory:
                    if (entry.conditions.task, entry.conditions.dataset, entry.conditions.city, entry.conditions.model,
                        entry.conditions.metric, entry.conditions.higher_is_better) == scope
                    and entry.conditions.stage == memory.stage
-                   and entry.conditions.parent_augmentation == memory.parent_augmentation]
+                   and entry.conditions.parent_augmentation == memory.parent_augmentation
+                   and any(item.trial.run_id != memory.run_id for item in entry.evidence)]
 
         def priority(entry):
             outcomes = {item.outcome for item in entry.evidence}
@@ -293,6 +301,45 @@ class ExperienceMemory:
                          entry.scope.metric, entry.scope.higher_is_better) == scope
                      and entry.stage == memory.stage
                      and entry.conditions.get("parent_augmentation") == memory.parent_augmentation]
+
+        def next_edits():
+            """Next edits of the best configuration: the best improvement, then the worst trap, alternating.
+
+            Edits measured from this exact configuration come first, then larger conservative effects.
+            Edits that start elsewhere or whose result was already trained in this search are omitted.
+            """
+            if best_config is None:
+                return []
+            rows, best_hash = [], digest(best_config)
+            for entry in distilled:
+                exact = entry.action.get("changes")
+                changes = exact or entry.action.get("directions") or []
+                if not changes or any(
+                    c.get("parameter") not in best_config or best_config[c["parameter"]] != c.get("before")
+                    or ("after" if exact else "direction") not in c for c in changes
+                ):
+                    continue
+                if any({**best_config, **{c["parameter"]: c["after"] for c in edit}} in tested
+                       for edit in ([exact] if exact else entry.action.get("tested_changes", []))):
+                    continue
+                gains = independent_gains(entry) or [e.validation_gain for e in entry.supporting_evidence]
+                if not gains:
+                    continue
+                error = stdev(gains) / sqrt(len(gains)) if len(gains) > 1 else 0
+                effect = abs(mean(gains)) - error
+                family = tuple(sorted((c["parameter"], c.get("direction") or
+                                       ("increase" if c["after"] > c["before"] else "decrease")
+                                       if type(c["before"]) in (int, float) else str(c.get("after")))
+                                      for c in changes))
+                if effect > 0 and not entry.counterexamples:
+                    same = entry.conditions.get("parent_config_sha256") == best_hash
+                    rows.append(((same, effect, bool(exact)), mean(gains) > 0, family, entry))
+            sides, families = {True: [], False: []}, set()
+            for _, positive, family, entry in sorted(rows, key=lambda r: r[0], reverse=True):
+                if family not in families:
+                    families.add(family)
+                    sides[positive].append(entry)
+            return [entry for pair in zip_longest(sides[True], sides[False]) for entry in pair if entry]
 
         if audit is not None:
             audit["eligible"] = len(distilled)
@@ -323,6 +370,10 @@ class ExperienceMemory:
                 return (*priority_key, similarity, len(independent_gains(entry)), entry.experience_id)
 
             distilled.sort(key=relevance, reverse=True)
+            if best_config is not None:
+                matched = next_edits()
+                prioritized = {entry.experience_id for entry in matched}
+                distilled = matched + [entry for entry in distilled if entry.experience_id not in prioritized]
         if memory.problem_type == "continue" and not trigger:
             return []
         return distilled + sorted(matches, key=priority, reverse=True)[:2]

@@ -4,6 +4,7 @@ from .libcity_backend import LibCityTrajectoryBackend
 from .sequence_backend import (
     RecoveryBackend, GenerationBackend, TrajGPTBackend, TravelTimeBackend,
     GETNextBackend, S2TULBackend, TrajCLBackend, MHSABackend, STHRBackend,
+    MMSTGEDBackend, MobilityGPTBackend,
 )
 from .loop import UnifiedAgentLoop
 from .schemas import EmptyArgs, Stage, ToolResult, da_operator_names, effective_mode
@@ -14,7 +15,8 @@ from .tool_base import Tool, ToolRegistry
 BACKENDS = {
     "travel_time": TravelTimeBackend, "recovery": RecoveryBackend, "generation": GenerationBackend,
     "trajgpt": TrajGPTBackend, "getnext": GETNextBackend, "s2tul": S2TULBackend, "trajcl": TrajCLBackend,
-    "mhsa": MHSABackend, "sthr": STHRBackend, "libcity_trajectory": LibCityTrajectoryBackend,
+    "mhsa": MHSABackend, "sthr": STHRBackend, "mmstged": MMSTGEDBackend, "mobilitygpt": MobilityGPTBackend,
+    "libcity_trajectory": LibCityTrajectoryBackend,
 }
 
 OPTIMIZATION_STAGES = {

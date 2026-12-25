@@ -140,7 +140,7 @@ def test_activation_observes_actual_context():
 
     parent = OptimizerPolicy(policy_version="v1")
     candidate = OptimizerPolicy(policy_version="v2", recent_trials_window=6, experience_top_k=4,
-                                skip_repeated_po=True, po_parent_mode="best_overall")
+                                skip_repeated_po=True, po_parent_mode="fixed_baseline")
     cases = [dict(case_id="case1", policy_contexts=[
         dict(stage_name="optimize_po", records=4, recent=4, available=1, injected=1)],
         tool_failures={"po_duplicate": 1},

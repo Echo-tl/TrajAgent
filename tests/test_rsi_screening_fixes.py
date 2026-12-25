@@ -59,7 +59,7 @@ def test_citation_must_touch_related_fields_and_edit_count_is_capped():
     suite, report, parent, criteria = setup()
     replies = [
         reply({"max_effective_changes": 1}, "da_operator_regression-y"),
-        reply({"max_effective_changes": 3, "po_parent_mode": "best_overall", "system_guidance": "Prefer small edits."}),
+        reply({"max_effective_changes": 3, "po_parent_mode": "fixed_baseline", "system_guidance": "Prefer small edits."}),
         reply({"da_guidance": "Avoid Ti-crop on short sessions."}, "da_operator_regression-y"),
     ]
     seen = []
@@ -128,7 +128,7 @@ def test_workflow_early_stop_after_completed_rounds_counts_as_success(legacy_cat
     def propose(messages, **kwargs):
         slot = len(json.loads(messages[1]["content"]).get("other_candidates_in_this_round", []))
         changes = [{"skip_repeated_da": True}, {"max_effective_changes": 3}, {"include_previous_overrides": True},
-                   {"po_parent_mode": "best_overall"}, {"max_effective_changes": 1}][slot]
+                   {"po_parent_mode": "fixed_baseline"}, {"max_effective_changes": 1}][slot]
         return reply(changes)
 
     def stopped_cycle(config):
@@ -234,7 +234,7 @@ def test_default_allows_three_edits():
     suite, report, parent, criteria = setup()
     def propose(messages, attempt):
         assert json.loads(messages[1]["content"])["max_changed_fields"] is None
-        return reply({"max_effective_changes": 3, "po_parent_mode": "best_overall", "system_guidance": "Prefer small edits."})
+        return reply({"max_effective_changes": 3, "po_parent_mode": "fixed_baseline", "system_guidance": "Prefer small edits."})
     patch = propose_with_llm(report, suite, parent, criteria, llm_callable=propose)
     assert len(patch.feedback["policy_diff"]) == 3
 
@@ -249,7 +249,7 @@ def test_same_diagnosis_distinct_interventions():
         payload = json.loads(messages[1]["content"])
         assert payload["other_candidates_in_this_round"][0]["diagnostic_id"] == diagnostic
         assert "may support multiple solutions" in payload["diversity_requirement"]
-        return reply({"po_parent_mode": "best_overall"} if attempt else {"max_effective_changes": 2}, diagnostic)
+        return reply({"po_parent_mode": "fixed_baseline"} if attempt else {"max_effective_changes": 2}, diagnostic)
 
     other = propose_with_llm(report, suite, parent, criteria, round_candidates=[first], llm_callable=propose)
     assert other.diagnostic == first.diagnostic and other.patch_id != first.patch_id

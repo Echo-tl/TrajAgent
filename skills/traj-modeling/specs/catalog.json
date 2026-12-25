@@ -809,6 +809,79 @@
         "train_batch_size": {"category": "training", "type": "int", "choices": [64, 128, 256, 512], "default": 256, "description": "训练批大小。较大批次梯度更平滑、单轮更快，但更新步数较少；较小批次步数更多但耗时略增。"},
         "lr": {"category": "optimization", "type": "float", "gt": 0.0, "le": 0.05, "default": 0.001, "description": "初始学习率。步长较大可加速前期 MAE 下降，但也可能震荡；较小步长利于后期精调。"}
       }
+    },
+    "MM-STGED": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
+      "task_category": "Trajectory_Recovery",
+      "task": "Trajectory_Recovery",
+      "data_type": "gps",
+      "card": "references/models/MM-STGED.md",
+      "harness": {
+        "backend": "mmstged",
+        "backend_task": "Trajectory_Recovery",
+        "datasets": ["porto", "chengdu"],
+        "modes": ["baseline", "po"],
+        "metric_name": "Acc@1",
+        "higher_is_better": true,
+        "da_operators": [],
+        "default_proposals": [{"lr": 0.0005}, {"macro_weight": 0.8}]
+      },
+      "reference": {
+        "candidate_datasets": ["porto", "chengdu"],
+        "candidate_modes": ["baseline", "po"],
+        "da_family": "none",
+        "paper_routes": []
+      },
+      "metric": {"name": "Acc@1", "higher_is_better": true, "legacy_key": null},
+      "parameter_source": "UniEnv/etc/model_config/MM-STGED.json",
+      "parameters": {
+        "hidden_dim": {"category": "capacity", "type": "int", "choices": [32, 64, 128, 256], "default": 64, "description": "微观图编码器与双向序列编解码主隐层宽度，必须能被 `num_heads` 整除。加宽可增强复杂路网转移表达力，但增加计算与过拟合风险；缩窄更快且更紧凑。"},
+        "num_layers": {"category": "architecture", "type": "int", "ge": 1, "le": 4, "default": 2, "description": "双向时空编码层数。增加层数可捕获更长距离的稀疏轨迹插值依赖，但耗时增加；减少层数训练更快且方差更低。"},
+        "num_heads": {"category": "architecture", "type": "int", "choices": [2, 4, 8], "default": 4, "description": "多头自注意力头数，必须整除 `hidden_dim`。增加头数可并行关注前后文多种空间模式，但单头维度变窄；减少头数保留更宽单头表示。"},
+        "top_K": {"category": "model_specific", "type": "int", "choices": [3, 5, 10, 15], "default": 5, "description": "宏观转移候选邻域截断数（论文推荐 Porto 约 5、Chengdu 约 10）。增大可覆盖更广候选路段，过大则可能稀释近邻先验。"},
+        "macro_weight": {"category": "model_specific", "type": "float", "ge": 0.0, "le": 2.0, "default": 0.5, "description": "宏观路段转移先验融入解码打分的权重。提高权重可强化高频路网转移约束，过高则会压制微观上下文个体差异。"},
+        "coord_loss_weight": {"category": "optimization", "type": "float", "ge": 0.0, "le": 2.0, "default": 0.2, "description": "路段中点坐标回归辅助损失权重。适度权重有助于拉近空间邻近路段表征，过高可能干扰主路段分类目标。"},
+        "dropout": {"category": "regularization", "type": "float", "ge": 0.0, "lt": 1.0, "default": 0.1, "description": "图聚合与注意力的 Dropout 比例。提高可缓解稀疏路段过拟合，过高会削弱恢复精度。"},
+        "batch_size": {"category": "training", "type": "int", "choices": [64, 128, 256], "default": 128, "description": "训练批大小。较大批次梯度更稳、单轮更快，但每轮更新步数减少；较小批次更新更频繁。"},
+        "lr": {"category": "optimization", "type": "float", "gt": 0.0, "le": 0.05, "default": 0.001, "description": "初始学习率。较大步长加速前期收敛，但可能震荡；较小步长利于精调，短预算下可能收敛不足。"}
+      },
+      "divisibility": [{"dividend": "hidden_dim", "divisor": "num_heads"}]
+    },
+    "MobilityGPT": {
+      "gate": {"min_gain": 0.01, "unit": "abs"},
+      "task_category": "Trajectory_Generation",
+      "task": "Trajectory_Generation",
+      "data_type": "gps",
+      "card": "references/models/MobilityGPT.md",
+      "harness": {
+        "backend": "mobilitygpt",
+        "backend_task": "Trajectory_Generation",
+        "datasets": ["porto", "chengdu"],
+        "modes": ["baseline", "po"],
+        "metric_name": "Acc@5",
+        "higher_is_better": true,
+        "da_operators": [],
+        "default_proposals": [{"lr": 0.0005}, {"rcm_bias": 3.0}]
+      },
+      "reference": {
+        "candidate_datasets": ["porto", "chengdu"],
+        "candidate_modes": ["baseline", "po"],
+        "da_family": "none",
+        "paper_routes": []
+      },
+      "metric": {"name": "Acc@5", "higher_is_better": true, "legacy_key": null},
+      "parameter_source": "UniEnv/etc/model_config/MobilityGPT.json",
+      "parameters": {
+        "n_embd": {"category": "capacity", "type": "int", "choices": [32, 64, 128, 256], "default": 64, "description": "路段词表嵌入与因果解码器隐层宽度，必须能被 `n_head` 整除。加宽提升长序列表示容量，但也增加参数与耗时；缩窄更轻量。"},
+        "n_head": {"category": "architecture", "type": "int", "choices": [2, 4, 8], "default": 4, "description": "多头因果自注意力头数，必须整除 `n_embd`。增加头数可并行建模多种路径上下文模式，但每头维度变窄。"},
+        "n_layer": {"category": "architecture", "type": "int", "ge": 1, "le": 8, "default": 6, "description": "因果 Transformer 解码块层数（官方表 1 默认 6）。适当减层可进一步提速并防止过拟合，增层增强长程路径连贯性。"},
+        "dropout": {"category": "regularization", "type": "float", "ge": 0.0, "lt": 1.0, "default": 0.1, "description": "嵌入与注意力层的 Dropout 比例。提高可抑制高频路段死记硬背，过高会损失合法转向精度。"},
+        "rcm_bias": {"category": "model_specific", "type": "float", "ge": 0.0, "le": 10.0, "default": 2.0, "description": "路网连通矩阵（RCM）拓扑邻域的先验打分偏置。提高偏置可显著提升生成合法率与收敛稳定性，过大可能弱化上下文条件分支选择。"},
+        "weight_decay": {"category": "regularization", "type": "float", "ge": 0.0, "le": 0.1, "default": 0.01, "description": "AdamW 解耦权重衰减系数。加大衰减可缓解稀疏路段过拟合，过大则压低有效表征幅度。"},
+        "batch_size": {"category": "training", "type": "int", "choices": [32, 64, 128, 256], "default": 64, "description": "训练批大小。较大批次吞吐更高且梯度更平滑，较小批次每轮更新步数更多。"},
+        "lr": {"category": "optimization", "type": "float", "gt": 0.0, "le": 0.05, "default": 0.001, "description": "AdamW 初始学习率（配套 `ReduceLROnPlateau` 衰减）。较大步长加快前期收敛，较小步长利于精调。"}
+      },
+      "divisibility": [{"dividend": "n_embd", "divisor": "n_head"}]
     }
   }
 }

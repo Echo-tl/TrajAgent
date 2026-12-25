@@ -33,7 +33,7 @@ def fingerprint(root):
     return splits.fingerprint(root, digest_json({path.name: digest_file(path) for path in files}))
 
 
-NESTED_MODELS = ("TrajBERT", "TrajGPT", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR")
+NESTED_MODELS = ("TrajBERT", "TrajGPT", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR", "MM-STGED", "MobilityGPT")
 
 
 def nested_validation(suite):
@@ -44,7 +44,7 @@ def validation_indices(root, model=None):
     if root.name == "TrajCL" or (root / "val_queries.jsonl").is_file():
         from harness.trajcl_data import read_validation_query_ids
         indices = np.asarray(read_validation_query_ids(root / "val_queries.jsonl"), dtype=np.int64)
-    elif model == "STHR" or (root / "val.npy").is_file():
+    elif model in ("STHR", "MM-STGED", "MobilityGPT") or (root / "val.npy").is_file():
         indices = np.load(root / "val.npy", allow_pickle=True)[:, 0].astype(np.int64)
     elif root.name == "TrajGPT":
         from harness.trajgpt_data import read_visits
@@ -190,6 +190,8 @@ def held_out_file(model, dataset):
         "MHSA": "test.csv",
         "S2TUL": "test.csv",
         "STHR": "test.npy",
+        "MM-STGED": "test.npy",
+        "MobilityGPT": "test.npy",
         "DSTPP": "data_test.pkl",
     }.get(model, f"TrajBERT_{dataset}_test.npz")
 

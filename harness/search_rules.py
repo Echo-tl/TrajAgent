@@ -17,37 +17,53 @@ def matches(rule, facts):
     return (all if mode == "all" else any)(test(c) for c in conditions)
 
 
+def closest(config, trained, sign):
+    """The earlier configuration a trial edits: fewest differing parameters, then the better score.
+
+    With a fixed baseline parent every trial repeats the edits that already worked. Compared with the baseline
+    a harmful new edit looks like a large joint improvement, so rules about the last move would never see it.
+    """
+    return min(trained, key=lambda t: (sum(config.get(k) != v for k, v in t[1].items()), -sign * t[2]))
+
+
 def snapshot(state, memory):
     space = getattr(state, "po_space", {})
     categories = {key: group for group, keys in getattr(state, "parameter_groups", {}).items()
                   for key in keys}
-    configs, scores, touched, successful = {}, {}, set(), set()
+    configs, touched, successful = {}, set(), set()
     last, previous, category, streak = {}, None, None, 0
     sign = 1 if memory.higher_is_better else -1
-    baseline = None
+    baseline = gain = None
+    trained = []
     for record in state.records:
         if record.status != "success":
             continue
         config = read_model_config(state.root, record) or {}
         configs[record.exp_id] = {k: config[k] for k in space if k in config}
         score = record.validation.get(memory.metric)
-        scores[record.exp_id] = score
         if record.stage == Stage.BASELINE:
             baseline = score
+        row = (record.artifacts.get("sessions"), configs[record.exp_id], score)
+        earlier = [t for t in trained if t[0] == row[0]]
+        if score is not None:
+            trained.append(row)
         if record.stage != Stage.OPTIMIZE_PO:
             continue
         previous = record.exp_id
-        parent = configs.get(record.parent_exp_id, {})
+        gain = None
+        if score is None or not earlier:
+            last, category, streak = {}, None, 0
+            continue
+        _, parent, parent_score = closest(configs[record.exp_id], earlier, sign)
+        gain = sign * (score - parent_score)
         last = {k: (parent[k], config[k]) for k in parent if k in config and parent[k] != config[k]}
         touched.update(last)
         groups = {categories.get(k) for k in last}
         current = next(iter(groups)) if len(groups) == 1 else None
         streak = (streak + 1 if category == current else 1) if current else 0
         category = current
-        if len(last) == 1 and score is not None:
-            parent_score = scores.get(record.parent_exp_id)
-            if parent_score is not None and sign * (score - parent_score) > 0:
-                successful.update(last)
+        if len(last) == 1 and gain > 0:
+            successful.update(last)
     boundary = None
     if len(last) == 1:
         key, (_, value) = next(iter(last.items()))
@@ -55,7 +71,7 @@ def snapshot(state, memory):
         if choices and isinstance(value, (int, float)):
             boundary = value in (min(choices), max(choices))
     facts = dict(turn=memory.turn, remaining_budget=memory.turns_remaining,
-                 gain_from_parent=memory.gain_from_parent, gain_from_best=memory.gain_from_best,
+                 gain_from_parent=gain, gain_from_best=memory.gain_from_best,
                  stagnation_count=memory.consecutive_non_improvements, last_category=category,
                  last_parameter_at_boundary=boundary, same_category_streak=streak,
                  last_change_count=len(last), untried_count=len(set(space) - touched),

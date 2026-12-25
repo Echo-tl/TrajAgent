@@ -16,6 +16,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="TrajAgent Harness")
     commands = parser.add_subparsers(dest="command", required=True)
     llm = argparse.ArgumentParser(add_help=False)
+    llm.add_argument("--balance-wait-seconds", type=int, help="Maximum HTTP 402 wait per request (default 86400, 0 disables).")
     llm.add_argument("--llm-model", help="OpenAI-compatible model. Required for automatic selection.")
     llm.add_argument("--llm-tool-mode", choices=("auto", "native", "text"), default="auto",
                      help="auto: native tool calls with JSON-text fallback; text: JSON in the reply only.")
@@ -104,6 +105,11 @@ def main(argv=None):
                         help="Stop after this many epochs without validation improvement.")
     evolve.add_argument("--save-weights", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    previous_wait = os.environ.get("TRAJAGENT_BALANCE_WAIT_SECONDS")
+    if getattr(args, "balance_wait_seconds", None) is not None:
+        if args.balance_wait_seconds < 0:
+            parser.error("--balance-wait-seconds must be non-negative")
+        os.environ["TRAJAGENT_BALANCE_WAIT_SECONDS"] = str(args.balance_wait_seconds)
 
     try:
         if args.command == "evolve":
@@ -168,7 +174,7 @@ def main(argv=None):
         total = args.total_time if args.total_time is not None else budget.get("total_seconds", 7200)
         if calibration:
             timeout, total = args.timeout, args.total_time
-        sequence = profile["backend"] in ("recovery", "generation", "trajgpt", "travel_time", "getnext", "s2tul", "trajcl", "mhsa", "sthr")
+        sequence = profile["backend"] in ("recovery", "generation", "trajgpt", "travel_time", "getnext", "s2tul", "trajcl", "mhsa", "sthr", "mmstged", "mobilitygpt")
         if sequence and task.city not in catalog["datasets"][task.dataset]["cities"]:
             raise ValueError("City does not match the selected dataset.")
         if not sequence and args.sample_sequences is not None:
@@ -217,6 +223,12 @@ def main(argv=None):
     except (ValueError, KeyError, OSError, RuntimeError, ImportError, KeyboardInterrupt) as error:
         print(f"Harness failed: {error or type(error).__name__}", file=sys.stderr)
         return 1
+    finally:
+        if getattr(args, "balance_wait_seconds", None) is not None:
+            if previous_wait is None:
+                os.environ.pop("TRAJAGENT_BALANCE_WAIT_SECONDS", None)
+            else:
+                os.environ["TRAJAGENT_BALANCE_WAIT_SECONDS"] = previous_wait
     print(f"Summary: {root / 'summary.json'}")
     return 0
 

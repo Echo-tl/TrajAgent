@@ -4,6 +4,7 @@ from collections import defaultdict
 from eval_harness.suite import digest_json
 from .proposer import call_proposer_llm, extract_json_object
 from .prompt_evidence import compact_json
+from harness.experience import independent_gains
 from .writeback import consistency_failure
 
 
@@ -46,6 +47,46 @@ def directional_rules(entries):
             supporting_partitions=len(partitions), quality="unverified", quality_evidence=[], lesson=None,
             rule=f"Observed joint direction {support[0].outcome} validation at the tested values."))
         if consistency_failure(rule) is None:
+            yield rule.model_copy(update=dict(validation_status="corroborated", confidence="moderate"))
+
+
+def general_rules(entries):
+    """Pool one exact single edit over different parent configurations.
+
+    Searches rarely repeat a parent, so an edit that always fails can stay below the seed count of every
+    single parent. Agreement of all observations on at least three seeds is required instead.
+    """
+    families = defaultdict(list)
+    for entry in entries:
+        changes = entry.action.get("changes") or []
+        if len(changes) != 1 or not entry.conditions.get("parent_config_sha256"):
+            continue
+        change = changes[0]
+        before, after = change.get("before"), change.get("after")
+        if any(type(x) not in (int, float) for x in (before, after)) or before == after:
+            continue
+        conditions = {k: v for k, v in entry.conditions.items()
+                      if k not in ("policy_versions", "policy_version", "parent_config_sha256")}
+        key = digest_json([entry.scope.model_dump(), entry.stage.value, conditions, change["parameter"], before, after])
+        families[key].append(entry)
+    for key, members in families.items():
+        support = [item for e in members for item in e.supporting_evidence + e.counterexamples]
+        if len(members) < 2 or len({item.outcome for item in support}) != 1:
+            continue
+        sample, change = members[0], members[0].action["changes"][0]
+        conditions = {k: v for k, v in sample.conditions.items() if k not in ("parent_config_sha256", "policy_version")}
+        conditions["policy_versions"] = sorted({
+            version for e in members for version in e.conditions.get("policy_versions", [])})
+        rule = sample.model_copy(update=dict(
+            experience_id="general-" + key[:24], conditions=conditions,
+            action=dict(directions=[dict(parameter=change["parameter"], before=change["before"],
+                                         direction="increase" if change["after"] > change["before"] else "decrease")],
+                        tested_changes=[[change]]),
+            supporting_evidence=support, counterexamples=[], contrasts=[],
+            supporting_partitions=len({item.partition_sha256 for item in support if item.partition_sha256}),
+            quality="unverified", quality_evidence=[], lesson=None,
+            rule=f"This edit {support[0].outcome} validation from all {len(members)} tested parent configurations."))
+        if consistency_failure(rule) is None and len(independent_gains(rule)) >= 3:
             yield rule.model_copy(update=dict(validation_status="corroborated", confidence="moderate"))
 
 

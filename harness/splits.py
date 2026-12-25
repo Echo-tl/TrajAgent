@@ -38,7 +38,7 @@ def resolve_source(root, model, dataset):
         return inputs / "geolife/TrajGPT"
     if model in ("GETNext", "S2TUL", "MHSA"):
         return inputs / (f"{dataset}/NYC" if dataset == "foursquare" else f"{dataset}/global")
-    folder = "MulTTTE" if model in ("MulT-TTE", "STHR") else model
+    folder = "MulTTTE" if model in ("MulT-TTE", "STHR", "MM-STGED", "MobilityGPT") else model
     return inputs / ("Earthquake" if model == "DSTPP" else f"{dataset}/{folder}")
 
 

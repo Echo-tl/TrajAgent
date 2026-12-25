@@ -6,24 +6,44 @@ from pathlib import Path
 from statistics import mean, stdev
 from uuid import uuid4
 
+from eval_harness.report import read_jsonl
 from eval_harness.runner import run_case
 from harness.policy_registry import read_json
+from harness.llm_provider import ToolCall
+from harness.conditional_policy import resolve
+from harness.search_rules import apply_rules, valid_edit
 from harness.state import write_json
 from .fork_audit import active
+from .proposer import policy_diff
 
 SEEDS = 3
-ROUND_BUDGET = 78
+NOISE_FACTOR = 2
 MAX_ROUNDS = 3
 PATIENCE = 3
 ROLLOUT_SEED = 1000
 RECHECK_SEED = 2000
 EVIDENCE_SEED = 200
+PREVIEW_SEED = 3000
+# Policy fields whose effect on a decision `triggered` can evaluate from the recorded context.
+TRACKED = {"rules", "po_parent_mode", "parent_overrides", "parameter_priority", "search_strategy", "failure_recovery",
+           "max_effective_changes",
+           "system_guidance", "tool_description_hint"}
+
+
+def competition_cost(turns, candidates):
+    """One shared baseline per seed, the reference search and every candidate search."""
+    return SEEDS * (1 + (1 + candidates) * turns)
+
+
+def round_budget(turns, candidates):
+    """Trainings needed to compare all candidates and still recheck the leader on new seeds."""
+    return competition_cost(turns, candidates) + competition_cost(turns, 1)
 
 
 def settings():
-    return dict(protocol="full_search_rc_v1", competition_seed=ROLLOUT_SEED,
-                recheck_seed=RECHECK_SEED, seeds=SEEDS, round_budget=ROUND_BUDGET,
-                references_in_recheck=1, patience=PATIENCE)
+    return dict(protocol="full_search_rc_v2", competition_seed=ROLLOUT_SEED,
+                recheck_seed=RECHECK_SEED, seeds=SEEDS,
+                references_in_recheck=1, patience=PATIENCE, noise_factor=NOISE_FACTOR)
 
 
 def triggered(parent, candidate, ctx):
@@ -32,6 +52,42 @@ def triggered(parent, candidate, ctx):
         same = dict(po_parent_mode=parent.po_parent_mode, parent_overrides=parent.parent_overrides)
         candidate = candidate.model_copy(update=same)
     return active(parent, candidate, ctx)
+
+
+def search_states(directory):
+    """Every optimize_po decision of the latest ordinary searches, as the policy saw it, with the edit it led to."""
+    states = []
+    for case in read_json(directory / "report.json")["cases"]:
+        trials = {t["step_id"]: t for t in case.get("po_trials", []) if t["status"] == "success" and t.get("step_id")}
+        for ctx in case.get("policy_contexts", []):
+            if ctx["stage_name"] == "optimize_po":
+                trial = trials.get(ctx.get("step_id"))
+                states.append(dict(ctx, edit=trial and dict(
+                    parent=trial["parent_exp_id"], changes=trial["effective_changes"])))
+    return states
+
+
+def permits(parent, policy, ctx):
+    """Whether the matching rule allows exactly the edit this decision made without a rule."""
+    edit = ctx.get("edit")
+    if not edit or "rule_state" not in ctx:
+        return False
+    def applied(p):
+        return apply_rules(p, resolve(p, **ctx["signals"]), ctx["rule_state"], ctx["fixed_parent_id"], ctx["best_parent_id"])
+    # Relaxing a rule always permits what the stricter one led to. That does not show the agent would repeat it.
+    if "allowed" in applied(parent):
+        return False
+    rule = applied(policy)
+    return bool("allowed" in rule and edit["parent"] == rule["rule_parent_id"]
+                and (rule["limit"] is None or len(edit["changes"]) <= rule["limit"])
+                and valid_edit(rule["allowed"], edit["changes"]))
+
+
+def idle(parent, candidate, states):
+    """Whether the edit leaves every recorded decision as it was, so a competition can at best tie by chance."""
+    if any(field.split(".")[0] != "rules" for field in policy_diff(parent, candidate)):
+        return bool(states) and not any(triggered(parent, candidate, ctx) for ctx in states)
+    return bool(states) and not any(triggered(parent, candidate, ctx) and not permits(parent, candidate, ctx) for ctx in states)
 
 
 def evidence_suite(suite, index):
@@ -51,6 +107,29 @@ def same_search(left, right):
     if "po_trials" not in left or "po_trials" not in right:
         return None
     return edits(left) == edits(right)
+
+
+class SharedPrefix:
+    """Repeat the reference decisions of one seed until the edited policy first changes the decision context.
+
+    Before that turn both prompts are identical. Asking the LLM twice would credit its sampling noise to the policy.
+    """
+
+    def __init__(self, reference, parent, policy):
+        self.calls = {e["turn"]: e for e in read_jsonl(Path(reference["run_dir"]) / "trace.jsonl")
+                      if e["event"] == "decision" and e["stage"] == "optimize_po"}
+        self.parent, self.policy = parent, policy
+        self.live = not {field.split(".")[0] for field in policy_diff(parent, policy)} <= TRACKED
+
+    def call(self, turn, context):
+        self.live = self.live or turn not in self.calls or triggered(self.parent, self.policy, context)
+        if self.live:
+            return None
+        event = self.calls[turn]
+        arguments = event.get("arguments")
+        if arguments is not None and event.get("reason") is not None:
+            arguments = {**arguments, "reason": event["reason"]}
+        return ToolCall(event["tool"], arguments, source="shared_prefix")
 
 
 def comparison(reference, candidate, sign):
@@ -83,16 +162,30 @@ def comparison(reference, candidate, sign):
     wins = sum(g > 0 for g in gains)
     changed = sum(pair["same_search"] is False for pair in pairs)
     complete = len(gains) == SEEDS and not errors
-    reasons = list(errors)
-    if wins <= SEEDS // 2:
-        reasons.append(f"Candidate improved on {wins}/{SEEDS} seeds. A majority is required.")
-    if error is None or average <= error:
-        reasons.append("Mean paired gain must exceed the sample standard error.")
-    if not changed:
-        reasons.append("No observed change in successful parameter edits on matched seeds.")
     return dict(pairs=pairs, errors=errors, complete=complete, mean_gain=average, wins=wins,
-                standard_error=error, behavior_changed=bool(changed), changed_seeds=changed,
-                passed=complete and not reasons, reasons=reasons)
+                standard_error=error, behavior_changed=bool(changed), changed_seeds=changed)
+
+
+def verdict(competition, recheck):
+    """Accept a policy that gains on new seeds and beats the noise of all six matched searches.
+
+    Three seeds alone cannot decide. A search that never reaches the policy's condition ties, so one more tie
+    rejects a policy that never lost, while one lucky seed can lift the mean just above its standard error.
+    """
+    gains = [pair["gain"] for pair in competition["pairs"] + recheck["pairs"]]
+    pooled = dict(count=len(gains), wins=sum(g > 0 for g in gains), losses=sum(g < 0 for g in gains),
+                  mean_gain=mean(gains) if gains else None,
+                  standard_error=stdev(gains) / sqrt(len(gains)) if len(gains) > 1 else None)
+    reasons = list(recheck["errors"])
+    if not (competition["complete"] and recheck["complete"]):
+        reasons.append("Both cohorts need complete matched searches.")
+    elif recheck["mean_gain"] <= 0:
+        reasons.append("No mean gain on the new seeds.")
+    elif pooled["mean_gain"] <= NOISE_FACTOR * pooled["standard_error"]:
+        reasons.append(f"Mean gain over both cohorts must exceed {NOISE_FACTOR} standard errors.")
+    if not recheck["behavior_changed"]:
+        reasons.append("No observed change in successful parameter edits on the new seeds.")
+    return dict(recheck, pooled=pooled, passed=not reasons, reasons=reasons)
 
 
 class Comparer:
@@ -103,14 +196,17 @@ class Comparer:
         self.used = 0
         self.completed_rollouts = []
 
-    def cohort(self, role, policy, first, distilled):
+    def cohort(self, role, policy, first, distilled, parent=None, reference=()):
         directory = self.root / str(first) / role / policy.policy_version
         evaluation = uuid4().hex
+
+        matched = {row["seed"]: row for row in reference if row["status"] == "done"}
 
         def run(seed):
             case = self.suite.cases[0].model_copy(update=dict(seed=seed, case_id=f"search-{seed}"))
             llm_seed = seed
-            args = Namespace(**vars(self.options), distilled_experiences=distilled, llm_seed=llm_seed)
+            args = Namespace(**vars(self.options), distilled_experiences=distilled, llm_seed=llm_seed,
+                             shared_prefix=SharedPrefix(matched[seed], parent, policy) if seed in matched else None)
             row = run_case(args, self.suite, case, self.data, directory, evaluation, self.suite.llm_model, policy)
             return dict(row, llm_seed=llm_seed)
 
@@ -125,19 +221,26 @@ class Comparer:
         self.completed_rollouts.append((role, directory, report))
         return rows
 
+    def observe(self, policy, distilled, index, first=ROLLOUT_SEED):
+        """Search with the kept policy and current memory without comparing it to anything."""
+        self.completed_rollouts.clear()
+        start = self.used
+        rows = self.cohort("reference", policy, first + (index - 1) * SEEDS, distilled)
+        return all(row["status"] == "done" for row in rows), self.used - start
+
     def compete(self, parent, candidates, distilled, index, remaining):
         self.completed_rollouts.clear()
         start = self.used
-        limit = min(ROUND_BUDGET, remaining)
         turns = self.suite.budget.stage_turns
         first = ROLLOUT_SEED + (index - 1) * SEEDS
         results = {}
         outcome = dict(competition=results, winner=None, accepted=False, budget_spent=False)
-        if SEEDS * (1 + (1 + len(candidates)) * turns) > limit:
-            return dict(outcome, budget_spent=True, reasons=["Insufficient budget for all competitors."])
+        # Reserve the recheck first. Otherwise a full competition could be paid for and never confirmed.
+        if round_budget(turns, len(candidates)) > remaining:
+            return dict(outcome, budget_spent=True, reasons=["Insufficient budget for a competition and its recheck."])
         refs = self.cohort("reference", parent, first, distilled)
         for patch in candidates:
-            rows = self.cohort("candidate", patch.changes, first, distilled)
+            rows = self.cohort("candidate", patch.changes, first, distilled, parent, refs)
             results[patch.patch_id] = comparison(refs, rows, self.sign)
         eligible = [key for key, result in results.items() if result["complete"]]
         if not eligible:
@@ -145,11 +248,13 @@ class Comparer:
         winner = max(eligible, key=lambda key: (results[key]["mean_gain"], -results[key]["standard_error"]))
         outcome["winner"] = winner
         policy = next(p.changes for p in candidates if p.patch_id == winner)
-        if self.used - start + SEEDS * (1 + 2 * turns) > limit:
+        if results[winner]["mean_gain"] <= 0:
+            return dict(outcome, reasons=["No candidate improved on the reference in the competition."])
+        if self.used - start + competition_cost(turns, 1) > remaining:
             return dict(outcome, budget_spent=True, reasons=["Insufficient budget for independent RC validation."])
         first = RECHECK_SEED + (index - 1) * SEEDS
         reference = self.cohort("recheck_reference", parent, first, distilled)
-        candidate = self.cohort("recheck_candidate", policy, first, distilled)
-        check = comparison(reference, candidate, self.sign)
+        candidate = self.cohort("recheck_candidate", policy, first, distilled, parent, reference)
+        check = verdict(results[winner], comparison(reference, candidate, self.sign))
         return dict(outcome, recheck=check, accepted=check["passed"],
-                    reasons=check["reasons"] or ["All three independent RC acceptance conditions passed."])
+                    reasons=check["reasons"] or ["The gain holds on new seeds and exceeds the noise over both cohorts."])

@@ -32,7 +32,7 @@ class SequenceBackend:
         saved = manifest(self.config.formatted_input, model=self.task.model, dataset=self.task.dataset)
         if saved:
             inner_ids = saved["inner"]
-        elif nested or (getattr(self.config, "calibration", False) and self.task.model in ("TrajBERT", "TrajGPT", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR")):
+        elif nested or (getattr(self.config, "calibration", False) and self.task.model in ("TrajBERT", "TrajGPT", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR", "MM-STGED", "MobilityGPT")):
             from eval_harness.sequence import partitions
             inner_ids = partitions(self.config.formatted_input, self.task.model)["inner"]
         else:
@@ -240,4 +240,40 @@ class STHRBackend(SequenceBackend):
         for key in ("st_total_key_depth", "st_total_value_depth", "global_num_hidden"):
             if config[key] % 2 != 0:
                 raise ValueError(f"STHR {key} must be even (divisible by 2 attention heads).")
+        return config
+
+
+class MMSTGEDBackend(SequenceBackend):
+    supported_datasets = ("porto", "chengdu")
+    split = "road-network journeys with deterministic sparse masking and train-only macro transition priors"
+
+    def files(self, root):
+        city = self.task.dataset
+        network = root / f"network-{city}"
+        return {**{s: root / f"{s}.npy" for s in ("train", "val", "test")},
+                "edges": network / f"{city}_edges_new_simplify.pkl",
+                "nodes": network / f"{city}_nodes_new.pkl"}
+
+    def model_configuration(self, overrides):
+        config = super().model_configuration(overrides)
+        if config["hidden_dim"] % config["num_heads"] != 0:
+            raise ValueError("hidden_dim must be divisible by num_heads.")
+        return config
+
+
+class MobilityGPTBackend(SequenceBackend):
+    supported_datasets = ("porto", "chengdu")
+    split = "road-network trajectories with Road Connectivity Matrix (RCM) constrained autoregressive decoding"
+
+    def files(self, root):
+        city = self.task.dataset
+        network = root / f"network-{city}"
+        return {**{s: root / f"{s}.npy" for s in ("train", "val", "test")},
+                "edges": network / f"{city}_edges_new_simplify.pkl",
+                "nodes": network / f"{city}_nodes_new.pkl"}
+
+    def model_configuration(self, overrides):
+        config = super().model_configuration(overrides)
+        if config["n_embd"] % config["n_head"] != 0:
+            raise ValueError("n_embd must be divisible by n_head.")
         return config

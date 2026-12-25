@@ -87,7 +87,8 @@ def test_rule_blocks_out_of_scope_training_and_inherits_previous(tmp_path, monke
     third = provider.prompts[2]
     assert third["po_parent_exp_id"] == "exp-003"
     assert third["po_decision"]["rule_id"] == "recover"
-    assert provider.prompts[3]["observations"][-1]["error_type"] == "po_rule_violation"
+    assert provider.prompts[3] == third
+    assert provider.prompts[4]["observations"][-1]["error_type"] == "po_rule_violation"
     assert len((root / "ledger.jsonl").read_text(encoding="utf8").splitlines()) == 3
 
 
@@ -152,6 +153,22 @@ def test_four_turn_run(tmp_path, monkeypatch):
     augmented = rules[0].model_copy(update={"conditions": {"parent_augmentation": {"op": "crop"}}})
     items = proposer_memory([wrong, augmented, *rules], suite.model_copy(update={"mode": "po"}))
     assert [item["experience_id"] for item in items] == [r.experience_id for r in rules]
+    from types import SimpleNamespace
+    from harness.experience import ExperienceMemory
+    from harness.schemas import Stage
+    current = SimpleNamespace(**scope, metric_name=task.metric_name, stage=Stage.OPTIMIZE_PO, problem_type="stage_entry",
+                              parent_augmentation=None, attempts=[], last_action=None, run_id="current",
+                              turn=1, consecutive_non_improvements=0,
+                              last_error_type=None, repeated_action=False)
+    catalog = ExperienceMemory()
+    catalog.distilled = [
+        r.model_copy(update={"action": {"changes": [dict(parameter="batch_size", before=start, after=end)]}})
+        for r, start, end in zip(rules, [32, 64, 64], [128, 32, 128])
+    ]
+    ranked = catalog.retrieve(current, triggers=("initial",), best_config={"batch_size": 64},
+                              tested=[{"batch_size": 32}])
+    assert ranked[0].experience_id == "rule-2"
+    assert len(ranked) == 3
     assert items[0]["action"]["changes"][0]["before"] == 32
     assert items[-1]["support_count"] == 6 and items[-1]["direction"] == "positive"
     assert items[-1]["quality"] == "helpful" and items[-1]["mean_support_gain"] == .1
@@ -165,7 +182,8 @@ def test_four_turn_run(tmp_path, monkeypatch):
                        distilled_experiences=path, experience_retrieval=True)
     provider = Provider()
     root = HarnessOrchestrator(task, config, {**profile, "backend":"fixture"}, model, provider).run()
-    first, second, third, last = provider.prompts
+    first, second, third, retry, last = provider.prompts
+    assert retry == third
     assert first["parameter_priority"] == ["optimization"]
     assert first["po_search"]["trials"] == []
     assert first["po_search"]["turns_after_current"] == 3
@@ -279,7 +297,7 @@ def test_priority_exposure_requires_available_category_and_changed_order():
 
 def test_regression_error_and_parent_overrides():
     from traj_rsi.evolution import conditional_hit, audit_activation
-    parent = policy(search_strategy={"non_improving": "adjust_direction"})
+    parent = policy(search_strategy={"non_improving": "adjust_direction"}, po_parent_mode="fixed_baseline")
     assert resolve(parent, "regressing", False, 1)["action"] == "adjust_direction"
     candidate = policy(search_strategy={"regressing": "switch_parameter", "tool_error": "conservative"},
                        parent_overrides={"regressing": "best_overall", "final": "fixed_baseline"},
@@ -296,7 +314,7 @@ def test_regression_error_and_parent_overrides():
     ctx["best_parent_id"] = "a"
     assert not conditional_hit("parent_overrides.regressing", parent, candidate, ctx)
     result = dict(acceptance_status="accepted", reasons=[])
-    audit_activation(result, policy(), policy(parent_overrides={"regressing":"best_overall"}), [])
+    audit_activation(result, policy(), policy(parent_overrides={"regressing":"fixed_baseline"}), [])
     assert result["acceptance_status"] == "rejected"
 
 

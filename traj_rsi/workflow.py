@@ -13,7 +13,7 @@ from harness.selection import RunnableSelection, catalog_selection, select_from_
 from harness.state import write_json
 from .__main__ import agent_report
 from .diagnosis import identify_patterns, report_runs
-from .initial_exploration import first_edit, propose_starts
+from .initial_exploration import first_edit, propose_start
 from .crr import MAX_ROUNDS, settings as competition_settings
 from harness.shared_baseline import BaselinePool
 from .evolution import DEFAULT_CANDIDATES_PER_ROUND, cycle, parse_args, save_suite_paths
@@ -29,9 +29,9 @@ from harness.budgets import budget_for
 def comparison_budget(args, suite):
     cap = getattr(args, "comparison_max_epochs", None)
     patience = getattr(args, "comparison_patience", None)
-    if suite.model not in ("TrajBERT", "TrajGPT", "MulT-TTE", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR"):
+    if suite.model not in ("TrajBERT", "TrajGPT", "MulT-TTE", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR", "MM-STGED", "MobilityGPT"):
         if cap is not None or patience is not None:
-            raise ValueError("Adaptive comparison training is supported for TrajBERT, TrajGPT, MulT-TTE, GETNext, S2TUL, TrajCL, MHSA and STHR.")
+            raise ValueError("Adaptive comparison training is supported for TrajBERT, TrajGPT, MulT-TTE, GETNext, S2TUL, TrajCL, MHSA, STHR, MM-STGED and MobilityGPT.")
         return suite
     if cap is None and patience is None:
         return suite
@@ -95,9 +95,9 @@ def prepare_suites(args, task):
     turns = getattr(args, "search_turns", None)
     screen = getattr(args, "screen_turns", None)
     if (turns is not None or screen is not None) and (args.pilot or task.mode != "po"
-            or route["backend"] not in ("generation", "recovery", "trajgpt", "getnext", "s2tul", "trajcl", "mhsa", "sthr", "travel_time")):
+            or route["backend"] not in ("generation", "recovery", "trajgpt", "getnext", "s2tul", "trajcl", "mhsa", "sthr", "mmstged", "mobilitygpt", "travel_time")):
         raise ValueError("Search budget overrides require a formal sequence or MulT-TTE PO study.")
-    if route["backend"] in ("generation", "recovery", "trajgpt", "getnext", "s2tul", "trajcl", "mhsa", "sthr"):
+    if route["backend"] in ("generation", "recovery", "trajgpt", "getnext", "s2tul", "trajcl", "mhsa", "sthr", "mmstged", "mobilitygpt"):
         from eval_harness.sequence import suites as sequence_suites
         evolve, _, final = sequence_suites(args, task)
         evolve = comparison_budget(args, evolve)
@@ -289,28 +289,45 @@ def run_workflow(args):
         llm_base_url=args.llm_base_url, experience_retrieval=True, distilled_experiences=prior,
         compare_to=None, output_dir=output / "diagnosis", save_weights=args.save_weights,
         baseline_pool=BaselinePool() if comparison == "crr" else None, parallel=parallel)
+    if explore:
+        options.validate_exploration = lambda c: c["status"] == "done" and not c["training_failures"] and bool(first_edit(c))
     report, directory = evaluate_suite(options, parent)
     branches = []
     if explore:
-        if any(c["status"] != "done" or c["training_failures"] for c in report["cases"]):
+        missing = [c["seed"] for c in report["cases"] if not options.validate_exploration(c)]
+        if missing:
+            write_json(output / "initial_collection.json", dict(missing_reference_seeds=missing,
+                       collected=len(report["cases"]) - len(missing), expected=3 * len(report["cases"])))
             raise ValueError(f"Incomplete initial reference. See {directory}/report.json")
-        starts = propose_starts(provider, suites[0], parent, report["cases"], output / "llm_calls.jsonl")
-        write_json(output / "initial_branches.json", {
-            "reference": {c["case_id"]: first_edit(c) for c in report["cases"]}, **{
-                branch: plan["overrides"] for branch, plan in starts.items()}})
-        for branch, plan in starts.items():
+        tried = list(report["cases"])
+        plans = {"reference": {c["case_id"]: first_edit(c) for c in tried}}
+        for branch in ("explore_a", "explore_b"):
+            plan = propose_start(provider, suites[0], parent, tried, output / "llm_calls.jsonl", branch)
+            plans[branch] = plan["overrides"]
+            write_json(output / "initial_branches.json", plans)
             edit = plan["overrides"]
             branch_options = argparse.Namespace(**vars(options))
             branch_options.output_dir = output / branch
             branch_options.initial_branch = branch
             branch_options.initial_overrides = edit
             branch_options.initial_reason = plan["reason"]
+            def valid_start(case):
+                return (case["status"] == "done" and not case["training_failures"]
+                        and case["baseline_reused"] and first_edit(case) == edit)
+
+            branch_options.validate_exploration = valid_start
             extra, folder = evaluate_suite(branch_options, parent)
-            for case in extra["cases"]:
-                if (case["status"] != "done" or case["training_failures"]
-                        or not case["baseline_reused"] or first_edit(case) != edit):
-                    raise ValueError(f"Invalid initial branch {branch}. See {folder}/report.json")
+            missing = [c["seed"] for c in extra["cases"] if not valid_start(c)]
+            if missing:
+                write_json(output / f"{branch}_incomplete.json", dict(
+                    missing_seeds=missing, report=str(folder / "report.json"),
+                    collected=len(tried), skipped_branch=branch))
+                print(f"Skipping {branch} after retry. Invalid seeds: {missing}", flush=True)
+                continue
+            tried.extend(extra["cases"])
             branches.append(folder / "report.json")
+        write_json(output / "initial_collection.json", dict(collected=len(tried), expected=3 * len(report["cases"]),
+                   branches=[str(path) for path in branches]))
     diagnosis = diagnose(report, directory, suites[0], output, branches)
     resolved = gate.resolve(report["cases"])
     write_json(output / "protocol.json", {**identity, "resolved_criteria": resolved.model_dump()})
@@ -364,7 +381,9 @@ def run_workflow(args):
     success = bool(rounds) and summary["stop_reason"] not in ("evaluation_failed", "interrupted") and all(
         complete_round(r) for r in rounds)
     if success:
-        last = Path(rounds[-1]["experience_writeback"]["path"])
+        last = Path((summary.get("experience_writeback") or rounds[-1]["experience_writeback"])["path"])
+        if shared and summary.get("experience_writeback"):
+            shared.publish(registry, last, summary["experience_writeback"]["round_index"])
         read_gated(last)
         write_json(memory, read_json(last))
     if not rounds and summary["stop_reason"] in (

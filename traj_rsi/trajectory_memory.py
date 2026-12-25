@@ -49,6 +49,58 @@ def compact_steps(rows, baseline, sign):
     return steps
 
 
+def incremental_steps(steps, sign):
+    """Re-express each PO trial against the two configurations that matter for later searches.
+
+    The closest configurations trained earlier isolate what the new edit did: against the baseline a harmful
+    addition still looks like a large improvement. The baseline shows what the whole recipe reached, which is
+    what the first turn of the next search can use. The row for the actual parent already exists.
+    """
+    base, trained, rows = {}, [], []
+    trials = [s for s in steps if s.get("stage") == "optimize_po" and s.get("effective_changes")
+              and s.get("exp_id") and s.get("validation") is not None and s.get("gain") is not None]
+    for step in trials:
+        parent = next((t for t in trained if t["exp_id"] == step["parent_exp_id"]), None)
+        edits = dict(parent["edits"]) if parent else {}
+        if parent is None:
+            if trained and step["parent_exp_id"] != trained[0]["exp_id"]:
+                continue
+            if not trained:
+                trained.append(dict(exp_id=step["parent_exp_id"], edits={}, config=step.get("parent_config_sha256"),
+                                    score=step["validation"] - sign * step["gain"],
+                                    inner=(step.get("inner_feedback") or {}).get("parent_validation"),
+                                    augmentation=step.get("parent_augmentation")))
+        for change in step["effective_changes"]:
+            base.setdefault(change["parameter"], change["before"])
+            edits[change["parameter"]] = change["after"]
+        edits = {k: v for k, v in edits.items() if v != base[k]}
+
+        def differing(other):
+            return [k for k in sorted(edits.keys() | other["edits"].keys())
+                    if edits.get(k, base[k]) != other["edits"].get(k, base[k])]
+
+        # Prefer the fewest differing parameters, then the better configuration.
+        closest = min(trained, key=lambda t: (len(differing(t)), -sign * t["score"]))
+        inner = (step.get("inner_feedback") or {}).get("validation")
+        # Every single-parameter contrast counts. Keeping only the best one would hide ties and losses.
+        others = [t for t in trained if t is closest or t is trained[0] or len(differing(t)) == 1]
+        for other in others:
+            if other["exp_id"] == step["parent_exp_id"] or not differing(other):
+                continue
+            row = dict(step, parent_exp_id=other["exp_id"], parent_config_sha256=other["config"],
+                       parent_augmentation=other["augmentation"], gain=sign * (step["validation"] - other["score"]),
+                       effective_changes=[dict(parameter=k, before=other["edits"].get(k, base[k]),
+                                               after=edits.get(k, base[k]), present_before=True, present_after=True)
+                                          for k in differing(other)])
+            if inner is not None and other["inner"] is not None:
+                row["inner_feedback"] = dict(validation=inner, parent_validation=other["inner"],
+                                             gain=sign * (inner - other["inner"]))
+            rows.append(row)
+        trained.append(dict(exp_id=step["exp_id"], edits=edits, config=step.get("config_sha256"),
+                            score=step["validation"], inner=inner, augmentation=step.get("augmentation")))
+    return rows
+
+
 def selected_config(root, case):
     if not case.get("selected_exp_id") or not (root / "ledger.jsonl").is_file():
         return None
@@ -201,7 +253,9 @@ class TrajectoryMemory:
         with closing(sqlite3.connect(self.path)) as db:
             db.row_factory = sqlite3.Row
             for row in db.execute("SELECT * FROM trajectories WHERE scope=? ORDER BY id", (self.scope,)):
-                for step in json.loads(row["steps"]):
+                steps = json.loads(row["steps"])
+                sign = 1 if self.task["higher_is_better"] else -1
+                for step in [*steps, *incremental_steps(steps, sign)]:
                     gain = step.get("gain")
                     if step.get("outcome") not in (None, "improved", "regressed", "tied"):
                         continue
@@ -369,9 +423,10 @@ def stage_retrieval(groups, index, previous, results):
         rows = group["current"] + group["history"]
         total += len(rows)
         branches.extend(dict(partition=group["partition"], **b) for b in branch_statistics(rows))
-        latest = max((r["round_index"] for r in rows if r["role"] == "reference"), default=0)
+        # The latest competition and every search of the kept policy since then.
+        latest = max((r["round_index"] for r in rows if r["role"] == "candidate"), default=0)
         for row in rows:
-            if (row["round_index"] == latest or row["role"] in
+            if (row["round_index"] >= latest or row["role"] in
                     ("recheck_reference", "recheck_candidate", "supplement")):
                 selected.add(row["id"])
         item = dict(group)
@@ -454,8 +509,9 @@ def diagnose_rollouts(memory, evaluation, model, endpoint, extra_body, output, i
             "Treat intent as a hypothesis, never proof of causality. "
             "Use all_branch_statistics for context and selected paths for detailed comparisons. "
             "Competition shares a reference across candidates. Independent recheck_candidate gain compares "
-            "against a single matched reference. Independent RC requires mean gain above its standard error, "
-            "wins on at least two of three seeds and at least one changed search. Inspect rc_summary. "
+            "against a single matched reference. Independent RC requires a positive mean gain on the new seeds, "
+            "a mean gain over all six competition and recheck pairs above two standard errors and at least one "
+            "changed search. Inspect rc_summary. "
             "Compare same-seed paths by reference_id. Rank 1 is best, ties share rank, null is unknown. "
             "All gains favor larger values. Trajectory gain is over baseline, paired_gain over reference. "
             "Decision gain compares parent, best_gain compares prior best on outer validation. "
@@ -471,7 +527,9 @@ def diagnose_rollouts(memory, evaluation, model, endpoint, extra_body, output, i
             "Return one JSON object: problem, observation, hypothesis, suggested_strategy (short strings), "
             "confidence (low/moderate/high), supporting_cases (nonempty array of exact Case labels), "
             "counterexamples (array of other Case labels, possibly empty). Separate observed facts from "
-            "hypotheses. Suggest a testable search behavior, not fixed hyperparameter values."
+            "hypotheses. Suggest a testable search behavior, not fixed hyperparameter values. "
+            "Write problem, observation, hypothesis and suggested_strategy as strings of at most 800 characters each. "
+            "Never list the same Case label in both arrays."
         )},
         {"role": "user", "content": report},
     ]

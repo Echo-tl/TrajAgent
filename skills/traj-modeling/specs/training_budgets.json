@@ -347,5 +347,93 @@
         "unit": "journey_id"
       }
     }
+  },
+  "MM-STGED": {
+    "porto": {
+      "status": "pending",
+      "calibration_epochs": 30,
+      "screen_epochs": 8,
+      "formal_epochs": 20,
+      "patience": 5,
+      "stage_turns": 4,
+      "screen_turns": 2,
+      "split": {
+        "source": "porto/MulTTTE",
+        "manifest": "porto_MulTTTE.json",
+        "sha256": "acd759878e8604b91c4f2dfea61b0fd50eacd34d4531e8b0b23c8e19674aec0a",
+        "files": {
+          "train": "train.npy",
+          "val": "val.npy",
+          "test": "test.npy"
+        },
+        "unit": "journey_id"
+      },
+      "formal_samples": 20000,
+      "screen_samples": 10000
+    },
+    "chengdu": {
+      "status": "pending",
+      "calibration_epochs": 30,
+      "screen_epochs": 8,
+      "formal_epochs": 20,
+      "patience": 5,
+      "stage_turns": 4,
+      "screen_turns": 2,
+      "split": {
+        "source": "_splits_v2/input_format/chengdu/MulTTTE",
+        "manifest": "chengdu_MulTTTE.json",
+        "sha256": "23af27669339d0f913844968c44f0a0d5c1c34db6bb258f8653ca8c924045116",
+        "files": {
+          "train": "train.npy",
+          "val": "val.npy",
+          "test": "test.npy"
+        },
+        "unit": "journey_id"
+      }
+    }
+  },
+  "MobilityGPT": {
+    "porto": {
+      "status": "pending",
+      "calibration_epochs": 30,
+      "screen_epochs": 8,
+      "formal_epochs": 20,
+      "patience": 5,
+      "stage_turns": 4,
+      "screen_turns": 2,
+      "split": {
+        "source": "porto/MulTTTE",
+        "manifest": "porto_MulTTTE.json",
+        "sha256": "acd759878e8604b91c4f2dfea61b0fd50eacd34d4531e8b0b23c8e19674aec0a",
+        "files": {
+          "train": "train.npy",
+          "val": "val.npy",
+          "test": "test.npy"
+        },
+        "unit": "journey_id"
+      },
+      "formal_samples": 20000,
+      "screen_samples": 10000
+    },
+    "chengdu": {
+      "status": "pending",
+      "calibration_epochs": 30,
+      "screen_epochs": 8,
+      "formal_epochs": 20,
+      "patience": 5,
+      "stage_turns": 4,
+      "screen_turns": 2,
+      "split": {
+        "source": "_splits_v2/input_format/chengdu/MulTTTE",
+        "manifest": "chengdu_MulTTTE.json",
+        "sha256": "23af27669339d0f913844968c44f0a0d5c1c34db6bb258f8653ca8c924045116",
+        "files": {
+          "train": "train.npy",
+          "val": "val.npy",
+          "test": "test.npy"
+        },
+        "unit": "journey_id"
+      }
+    }
   }
 }

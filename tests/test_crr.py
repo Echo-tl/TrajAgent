@@ -9,7 +9,7 @@ import cli
 from eval_harness import sequence
 from harness.llm_provider import ToolCall, parse_text_call
 from harness.profile import load_catalog
-from harness.schemas import TaskSpec
+from harness.schemas import OptimizerPolicy, TaskSpec
 from harness.sequence_backend import SequenceBackend
 from harness.state import write_json
 from traj_rsi import crr, workflow
@@ -26,24 +26,32 @@ def test_text_call_without_arguments_wrapper():
     assert parse_text_call('{"tool": "finish_stage", "experience_ids": ["e"]}') == ("finish_stage", {})
 
 
-def test_rc_requires_complete_pairs_majority_standard_error_and_changed_edits():
+def test_acceptance_needs_new_seed_gain_and_six_search_significance():
     def cohort(values, edit):
         return [dict(seed=i, status="done", validation=v, training_failures=0, partition_sha256="p",
                      baseline_weights_sha256="w", baseline_validation=1, run_dir="test",
                      po_trials=[dict(status="success", parent_config={}, effective_changes=[edit])])
                 for i, v in enumerate(values)]
+
     refs = cohort([0, 0, 0], "a")
-    for gains, wins, passed in [([15,12,9], 3, True), ([20,15,-25], 2, False),
-                                 ([15,12,-1], 2, True), ([50,-5,-5], 1, False),
-                                 ([1,1,0], 2, True), ([1,1,1], 3, True)]:
-        result = crr.comparison(refs, list(reversed(cohort(gains, "b"))), 1)
-        assert result["wins"] == wins and result["passed"] == passed
-    assert not crr.comparison(refs, cohort([1,2,3], "a"), 1)["passed"]
-    assert not crr.comparison(refs, cohort([1,2], "b"), 1)["passed"]
-    trials = cohort([-1,-1,-1], "b")
-    assert crr.comparison(refs, trials, -1)["passed"]
+
+    def judge(first, second, edit="b", sign=1):
+        results = [crr.comparison(refs, list(reversed(cohort(v, edit))), sign) for v in (first, second)]
+        return crr.verdict(*results)["passed"]
+
+    # Never lost, but the condition was not reached on half of the seeds.
+    assert judge([.10, 0, .13], [0, .15, 0])
+    # One lucky seed does not make a policy.
+    assert not judge([.011, 0, 0], [.038, .001, 0])
+    assert judge([15, 12, 9], [10, 14, 8]) and judge([-15, -12, -9], [-10, -14, -8], sign=-1)
+    # A gain in the competition must repeat on new seeds.
+    assert not judge([15, 12, 9], [0, 0, 0]) and not judge([15, 12, 9], [1, 1, -3])
+    assert not judge([1, 2, 3], [1, 2, 3], edit="a")
+    assert not judge([1, 2, 3], [1, 2])
+    trials = cohort([1, 1, 1], "b")
     trials[0]["baseline_weights_sha256"] = "other"
-    assert not crr.comparison(refs, trials, -1)["passed"]
+    good = crr.comparison(refs, cohort([1, 1, 1], "b"), 1)
+    assert not crr.verdict(good, crr.comparison(refs, trials, 1))["passed"]
 
 
 @pytest.fixture
@@ -81,6 +89,10 @@ def study(tmp_path, monkeypatch):
         context = json.loads(messages[-1]["content"])
         assert "reason" in next(t for t in tools if t["name"] == "try_parameters")["parameters"]["required"]
         if "excluded_edits" in context:
+            tried = context["first_edit_results"]
+            assert sum(len(row["gains"]) for row in tried) == (3 if context["branch"] == "explore_a" else 6)
+            if context["branch"] == "explore_b":
+                assert any(row["edit"] == {"learning_rate": .0003} for row in tried)
             if "retry" not in context:
                 return ToolCall("try_parameters", {"overrides": context["excluded_edits"][-1]})
             rate = .0003 if context["branch"] == "explore_a" else .0005
@@ -105,6 +117,8 @@ def study(tmp_path, monkeypatch):
 
     def propose(messages, **kwargs):
         payload = json.loads(messages[1]["content"])
+        tasks = ("Repair a specific observed failure", "design a complete search strategy", "test an idea that differs")
+        assert tasks[kwargs["context"]["slot"] - 1] in messages[0]["content"]
         proposals.append(payload)
         changes = replies["next"](payload, kwargs["context"])
         if isinstance(changes, str):
@@ -163,7 +177,8 @@ def test_initial_exploration(study):
     assert sum(not overrides for _, overrides in study.trained) == 3
 
 
-def test_rule_replay_and_complete_search(study):
+def test_rule_replay_and_complete_search(study, monkeypatch):
+    monkeypatch.setattr(crr, "idle", lambda *_: False)
     rule = dict(id="lower", priority=5, condition={"all": [dict(field="turn", operator="==", value=1)]},
                 action=dict(category="optimization", max_changes=1))
     code, path, summary = study(lambda p, c: {"rules": [rule]} if c["slot"] == 1 else "KEEP_POLICY",
@@ -191,10 +206,11 @@ def test_rejected_rollouts_reach_next_diagnosis(study, monkeypatch):
     assert code == 0 and summary["rounds"][0]["acceptance_status"] == "rejected"
     diagnosis = json.loads((path.parent / "trajectory_diagnosis_round_2.json").read_text(encoding="utf8"))
     candidates = [r for r in diagnosis["summary"]["trajectory_contrasts"] if r["role"] == "recheck_candidate"]
-    assert diagnosis["summary"]["retrieval"]["selected"] == 12
+    assert diagnosis["summary"]["retrieval"]["selected"] == 15
     assert len(candidates) == 3
     assert all(r["paired_gain"] < 0 and r["rank"] == 2 and not r["accepted"] for r in candidates)
     record = summary["rounds"][0]["experience_writeback"]
+    assert summary["rounds"][0]["evidence_run"]["source"] == "reference"
     assert record["source_runs"] == 9 + 12
     archive = json.loads(Path(record["path"]).with_suffix(".evidence.json").read_text(encoding="utf8"))
     roles = {e["role"] for rule in archive for e in rule["supporting_evidence"] + rule["counterexamples"]}
@@ -232,7 +248,7 @@ def test_accepted_policy_supplies_the_states_of_the_next_round(study):
     code, path, summary = study(reply, "--rounds", "2")
     assert code == 0 and summary["rounds"][0]["evidence_run"]["status"] == "done"
     diagnosis = json.loads((path.parent / "trajectory_diagnosis_round_2.json").read_text(encoding="utf8"))
-    assert diagnosis["summary"]["retrieval"]["selected"] == 12
+    assert diagnosis["summary"]["retrieval"]["selected"] == 15
     assert summary["rounds"][0]["evidence_run"]["source"] == "recheck_candidate"
     assert summary["rounds"][1]["parent_policy_version"] == summary["rounds"][0]["candidate_policy_version"]
 
@@ -253,7 +269,7 @@ def test_controls_check_the_comparison_without_evolving(study):
     rows = json.loads((path.parent / "controls.json").read_text(encoding="utf-8"))
     assert code == 0 and summary["stop_reason"] == "controls_finished" and not study.proposals
     assert [r["matches"] for r in rows] == [True, True]
-    assert rows[1]["confirmation"]["recheck"]["mean_gain"] == 0 and not (study.root / "memory").exists()
+    assert "recheck" not in rows[1]["confirmation"] and not (study.root / "memory").exists()
 
 
 def test_extra_evidence_uses_new_seeds(study):
@@ -264,7 +280,7 @@ def test_extra_evidence_uses_new_seeds(study):
         return "COLLECT_EVIDENCE"
 
     code, path, summary = study(reply, "--rounds", "2")
-    assert code == 0 and seen == [1, 2]
+    assert code == 0 and seen == [1, 1, 1, 2, 2, 2]
     suites = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(path.parent.glob("supplement_*_suite.json"))]
     assert [[c["seed"] for c in s["cases"]] for s in suites] == [[200, 201, 202], [203, 204, 205]]
     assert all({c["partition"]["sha256"] for c in s["cases"]} == {suites[0]["cases"][0]["partition"]["sha256"]}
@@ -272,13 +288,94 @@ def test_extra_evidence_uses_new_seeds(study):
     assert len({seed for seed, _ in study.trained}) == 9
 
 
-def test_round_budget_blocks_acceptance(study, monkeypatch):
-    monkeypatch.setattr(crr, "ROUND_BUDGET", 27)
-    code, _, summary = study(lambda p, c: {"system_guidance": GOOD} if c["slot"] == 1 else "KEEP_POLICY",
-                             "--rounds", "1")
+@pytest.mark.parametrize("turns", [4, 6])
+def test_round_budget_covers_every_candidate_and_the_recheck(turns):
+    from types import SimpleNamespace as N
+    comparer = object.__new__(crr.Comparer)
+    comparer.used, comparer.sign, comparer.completed_rollouts = 0, 1, []
+    comparer.suite = N(budget=N(stage_turns=turns))
+    seen = set()
+
+    def cohort(role, policy, first, distilled, *paired):
+        comparer.used += crr.SEEDS * turns + (0 if first in seen else crr.SEEDS)
+        seen.add(first)
+        value = 1 if "candidate" in role else 0
+        return [dict(seed=s, status="done", validation=value, training_failures=0, partition_sha256="p",
+                     baseline_weights_sha256="w", baseline_validation=0, run_dir="r",
+                     decisions=[dict(stage="optimize_po", turn=1)],
+                     policy_contexts=[dict(stage_name="optimize_po", turn=1, signals=dict(progress="initial", final=False, streak=0),
+                                           fixed_parent_id="exp-001", best_parent_id="exp-001", error=None, repeated=False)],
+                     po_trials=[dict(step_id="optimize_po:1", status="success", parent_config={}, effective_changes=[role])])
+                for s in range(first, first + 3)]
+
+    comparer.cohort = cohort
+    parent = OptimizerPolicy(policy_version="r")
+    patches = [N(patch_id=str(i), changes=parent.model_copy(update=dict(policy_version=f"c{i}", system_guidance=str(i))))
+               for i in range(3)]
+    budget = crr.round_budget(turns, 3)
+    assert comparer.compete(parent, patches, None, 1, budget)["accepted"]
+    assert comparer.used == budget
+    comparer.used = 0
+    blocked = comparer.compete(parent, patches, None, 1, budget - 1)
+    assert blocked["budget_spent"] and not blocked["accepted"] and comparer.used == 0
+
+
+def test_a_rule_that_never_fires_is_rejected(study, monkeypatch):
+    """The LLM may choose better parameters by chance. That gain must not publish an unused rule."""
+    rule = dict(id="never", priority=5, action=dict(max_changes=1),
+                condition={"all": [dict(field="same_category_streak", operator=">=", value=4)]})
+    lucky, cohort, complete = [False], crr.Comparer.cohort, cli.OpenAICompatibleProvider.complete
+
+    def run_cohort(self, role, *args):
+        lucky[0] = "candidate" in role
+        try:
+            return cohort(self, role, *args)
+        finally:
+            lucky[0] = False
+
+    def reply(self, messages, tools, turn, timeout):
+        call = complete(self, messages, tools, turn, timeout)
+        if lucky[0] and turn == 2:
+            call.arguments["overrides"] = {"learning_rate": .0005}
+        return call
+
+    # The replay on recorded decisions would return this rule. Let it through to test the competition itself.
+    monkeypatch.setattr(crr, "idle", lambda *_: False)
+    monkeypatch.setattr(crr.Comparer, "cohort", run_cohort)
+    monkeypatch.setattr(cli.OpenAICompatibleProvider, "complete", reply)
+    code, _, summary = study(lambda p, c: {"rules": [rule]} if c["slot"] == 1 else "KEEP_POLICY",
+                             "--rounds", "1", "--parallel", "1")
     decision, = summary["rounds"]
-    assert code == 0 and decision["budget_spent"] and decision["acceptance_status"] == "rejected"
-    assert decision["train_calls"] <= 27
+    # The candidate repeats the reference decisions, so there is nothing to win and no recheck to pay for.
+    score = decision["competition"][decision["patch_id"]]
+    assert code == 0 and [p["gain"] for p in score["pairs"]] == [0, 0, 0] and not decision["full_search"]
+    assert decision["acceptance_status"] == "rejected"
+
+
+def test_shared_prefix_goes_live_at_the_first_active_turn(tmp_path):
+    from traj_rsi.crr import SharedPrefix
+    (tmp_path / "trace.jsonl").write_text("".join(json.dumps(dict(
+        event="decision", stage="optimize_po", turn=t, tool="try_parameters",
+        arguments=dict(overrides=dict(lr=t)), reason=f"r{t}")) + "\n" for t in (1, 2, 3, 4)))
+    parent = OptimizerPolicy(policy_version="r")
+    rule = dict(id="late", priority=1, action=dict(max_changes=1),
+                condition={"all": [dict(field="turn", operator="==", value=3)]})
+    edited = OptimizerPolicy(policy_version="c", rules=[rule])
+
+    def context(turn):
+        return dict(signals=dict(progress="improving", final=False, streak=0), rule_state=dict(
+            facts=dict(turn=turn), configs={"exp-001": dict(lr=.1), "exp-002": dict(lr=.1)}, previous="exp-001", last={},
+            space=dict(lr=dict(type="number", choices=[.1, .01])), categories=dict(lr="optimization"), touched=[], successful=[]),
+                    fixed_parent_id="exp-001", best_parent_id="exp-002", error=None, repeated=False)
+
+    prefix = SharedPrefix(dict(run_dir=tmp_path), parent, edited)
+    assert prefix.call(1, context(1)).arguments == dict(overrides=dict(lr=1), reason="r1")
+    assert prefix.call(2, context(2)).arguments["reason"] == "r2"
+    assert prefix.call(3, context(3)) is None
+    # Decisions after the first intervention are the candidate's own, even when the rule is silent again.
+    assert prefix.call(4, context(4)) is None
+    guidance = parent.model_copy(update=dict(policy_version="g", system_guidance="Try more."))
+    assert SharedPrefix(dict(run_dir=tmp_path), parent, guidance).call(1, context(1)) is None
 
 
 def test_proposer_errors_name_the_missing_part_and_skip_weak_findings():
@@ -308,7 +405,7 @@ def test_comparison_mode_defaults():
 def test_parent_mode_is_not_active_while_the_baseline_is_best():
     from harness.schemas import OptimizerPolicy
     parent = OptimizerPolicy(policy_version="r")
-    candidate = parent.model_copy(update={"policy_version": "c", "po_parent_mode": "best_overall"})
+    candidate = parent.model_copy(update={"policy_version": "c", "po_parent_mode": "fixed_baseline"})
     ctx = dict(signals=dict(progress="regressing", final=False, streak=1), error=None, repeated=False,
                fixed_parent_id="exp-001", best_parent_id="exp-001")
     assert not crr.triggered(parent, candidate, ctx)
@@ -326,7 +423,7 @@ def test_parallel_training_gives_the_same_result(study, parallel):
     assert decision["mean_validation_gain"] == pytest.approx(.1, abs=.005)
     # Nothing is trained twice, and the budget counts every training once.
     assert len({json.dumps(t, sort_keys=True) for t in study.trained}) == len(study.trained)
-    assert summary["max_rounds"] * crr.ROUND_BUDGET - summary["remaining_train_calls"] == len(study.trained) - 21
+    assert summary["max_train_calls"] - summary["remaining_train_calls"] == len(study.trained) - 21
 
 
 def test_trials_below_the_best_so_far_can_be_cited():
@@ -362,6 +459,8 @@ def test_all_three_compete_and_independent_rc_is_stored(study):
     assert code == 0
     decision, = summary["rounds"]
     assert len(decision["competition"]) == 3
+    assert decision["pooled"]["count"] == 6
+    assert decision["pooled"]["mean_gain"] > 2 * decision["pooled"]["standard_error"]
     assert decision["acceptance_status"] == "accepted"
     assert summary["max_evaluated_candidates_per_round"] == 3
     assert decision["train_calls"] <= 78
@@ -369,7 +468,7 @@ def test_all_three_compete_and_independent_rc_is_stored(study):
                for pair in decision["full_search"]["pairs"])
     diagnosis = json.loads((path.parent / "trajectory_diagnosis_round_2.json").read_text(encoding="utf8"))
     info = diagnosis["summary"]
-    assert info["retrieval"]["available"] == 27 and info["retrieval"]["selected"] == 18
+    assert info["retrieval"]["available"] == 30 and info["retrieval"]["selected"] == 21
     rows = info["trajectory_contrasts"]
     assert len({r["policy"] for r in rows if r["role"] == "candidate"}) == 3
     for seed in (2000, 2001, 2002):
@@ -397,8 +496,9 @@ def test_truncated_proposal_retries_same_slot_with_complete_evidence(study):
             calls.append(kwargs["context"])
             first.append(messages[1]["content"])
             return "Truncated response (finish_reason=length)."
-        assert messages[1]["content"] == first[0]
-        assert "Output limit reached" in messages[-1]["content"]
+        if kwargs["context"]["slot"] == 1:
+            assert messages[1]["content"] == first[0]
+            assert "Output limit reached" in messages[-1]["content"]
         return previous(messages, **kwargs)
     first = []
     with pytest.MonkeyPatch.context() as mp:
@@ -415,3 +515,66 @@ def test_truncated_proposal_retries_same_slot_with_complete_evidence(study):
         columns = data["decision_columns"]
         assert {"reason", "effective_changes", "inner_feedback", "outer_feedback"} <= set(columns)
         assert sum(len(t["decisions"]) for t in data["trajectory_contrasts"]) == 36
+
+
+def test_a_rule_that_never_fires_is_returned_before_training(study):
+    def rule(gain, **action):
+        return {"rules": [{"id": "r", "priority": 1,
+                           "condition": {"all": [{"field": "gain_from_parent", "operator": "<", "value": gain}]},
+                           "action": {"parent": "best_config", "max_changes": 3, **action}}]}
+
+    calls = []
+
+    def reply(payload, context):
+        calls.append(payload)
+        if context["slot"] > 1:
+            return "KEEP_POLICY"
+        # Never fires, then permits the recorded edits, then forbids them.
+        return [rule(-10), rule(10), rule(10, parameter_selection="untried_parameters", max_changes=1)][len(calls) - 1]
+
+    # The scripted agent cannot obey the last rule, so only the screening is checked here.
+    _, path, _ = study(reply, "--rounds", "1")
+    audit = json.loads((path.parent / "round-01-candidates.json").read_text(encoding="utf-8"))
+    attempts = audit["candidates"][0]["attempts"]
+    assert [a["status"] for a in attempts] == ["screened_out", "screened_out", "valid"]
+    assert all("changes none" in a["reason"] for a in attempts[:2])
+    states = calls[0]["latest_search_states"]
+    assert [s["turn"] for s in states] == [1, 2, 3, 4] * 3 and all(s["edit"] for s in states)
+
+
+def test_relaxing_a_rule_is_not_idle():
+    def policy(name, cap):
+        return OptimizerPolicy(policy_version=name, rules=[dict(
+            id="first", priority=1, condition={"all": [dict(field="turn", operator="==", value=1)]},
+            action=dict(max_changes=cap))])
+
+    ctx = dict(signals=dict(progress="initial", final=False, streak=0), error=None, repeated=False,
+               fixed_parent_id="exp-001", best_parent_id="exp-001",
+               edit=dict(parent="exp-001", changes=[dict(parameter="lr", before=.1, after=.01)]),
+               rule_state=dict(facts=dict(turn=1), configs={"exp-001": dict(lr=.1, width=8)}, previous=None, last={},
+                               space=dict(lr=dict(type="float", choices=[.1, .01]), width=dict(type="int", choices=[8, 16])),
+                               categories=dict(lr="optimization", width="capacity"), touched=[], successful=[]))
+    free = OptimizerPolicy(policy_version="free")
+    assert crr.idle(free, policy("one", 1), [ctx])
+    assert not crr.idle(policy("one", 1), policy("two", 2), [ctx])
+    assert not crr.idle(policy("one", 1), free, [ctx])
+
+
+def test_retry_only_failed_exploration_seed(study, monkeypatch):
+    import eval_harness.runner as runner
+    original = runner.run_case
+    seeds = []
+
+    def fail_once(args, suite, case, *rest):
+        row = original(args, suite, case, *rest)
+        if getattr(args, "initial_branch", None) == "explore_a":
+            seeds.append(case.seed)
+            if case.seed == 11 and seeds.count(11) == 1:
+                row["status"] = "failed"
+        return row
+
+    monkeypatch.setattr(runner, "run_case", fail_once)
+    code, _, _ = study(lambda *_: "KEEP_POLICY", "--rounds", "1")
+    assert code == 0 and sorted(seeds) == [10, 11, 11, 12]
+    data = json.loads(next(study.root.rglob("initial_collection.json")).read_text(encoding="utf-8"))
+    assert data["collected"] == 9

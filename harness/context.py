@@ -12,6 +12,8 @@ PO_CONSTRAINTS = {
     "GETNext": "The sum of poi-, user-, time- and cat-embed-dim must be even.",
     "MHSA": "base_emb_size must be divisible by nhead.",
     "STHR": "st_total_key_depth, st_total_value_depth and global_num_hidden must be even.",
+    "MM-STGED": "hidden_dim must be divisible by num_heads.",
+    "MobilityGPT": "n_embd must be divisible by n_head.",
 }
 
 
@@ -119,8 +121,9 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
             system += (
                 " Decide independently whether to use each historical example. Treat it as evidence only. Positive mean_support_gain means "
                 "improvement over the historical parent, even for lower-is-better metrics. Negative examples "
-                "warn against repeating the action. Check before-values against the current parent, avoid "
-                "repeats, and prioritize current validation and policy. Cite only IDs actually used."
+                "warn against repeating the action. Each action edits the configuration of "
+                "actions_edit_exp_id when present, otherwise the current parent. Restate that configuration's "
+                "own overrides when the current parent differs. Avoid repeats, and prioritize current validation and policy. Cite only IDs actually used."
             )
         if policy and state.stage == Stage.OPTIMIZE_DA:
             if policy.da_guidance.strip():
@@ -172,7 +175,8 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
                     and trial.parent_exp_id == working.parent_exp_id
                 ]
             system += (
-                " Change at least one legal parameter from its parent value. "
+                " Submit only the parameters you change. Omitted parameters keep their po_parent_configuration "
+                "values. Change at least one legal parameter from its parent value. "
                 "Do not repeat a configuration already evaluated on the same data."
             )
     if diagnostics:

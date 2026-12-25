@@ -65,6 +65,7 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
             suite.model == "MulT-TTE" or sequence.nested_validation(suite)):
         harness.state.baseline_pool = getattr(args, "baseline_pool", None)
     harness.loop.fork = getattr(args, "fork", None)
+    harness.loop.shared_prefix = getattr(args, "shared_prefix", None)
     harness.loop.initial_overrides = getattr(args, "initial_overrides", None)
     harness.loop.initial_reason = getattr(args, "initial_reason", None)
     harness.state.dry_run = bool(getattr(harness.loop.fork, "samples", 0))
@@ -96,6 +97,7 @@ def evaluate_suite(args, policy=None):
     adapter = {
         "travel_time": porto, "generation": sequence, "recovery": sequence, "trajgpt": sequence,
         "getnext": sequence, "s2tul": sequence, "trajcl": sequence, "mhsa": sequence, "sthr": sequence,
+        "mmstged": sequence, "mobilitygpt": sequence,
     }.get(
         load_profile(suite.task, suite.dataset, suite.model, mode=suite.mode)[0]["backend"])
     source_digest = adapter.fingerprint if adapter else digest_file
@@ -173,6 +175,15 @@ def evaluate_suite(args, policy=None):
                     MockBackend(state, args.mock_fault, model_profile)):
         def run_one(case):
             row = run_case(args, suite, case, source, output, evaluation_id, llm_model, policy)
+            validate = getattr(args, "validate_exploration", None)
+            if validate and not validate(row):
+                write_json(output / f"failed_seed_{case.seed}.json", row)
+                failed = row
+                row = run_case(args, suite, case, source, output, evaluation_id, llm_model, policy)
+                row["retry_of"] = failed.get("run_dir")
+                for key in ("train_attempts", "physical_train_calls"):
+                    if key in row:
+                        row[key] += failed.get(key, 0)
             print(f"{case.case_id}: {row['status']}", flush=True)
             return row
         workers = (getattr(args, "parallel", None) or 1) if args.backend == "real" else 1

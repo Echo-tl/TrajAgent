@@ -13,7 +13,7 @@ def test_active_budgets():
     models = load_catalog()["models"]
     assert {k for k,v in models.items() if not v.get("skill_enabled", True)} == {
         "DeepMove", "ROTAN", "HierETA", "TERI"}
-    assert sum(map(len, registry().values())) == 16
+    assert sum(map(len, registry().values())) == 20
     for name in ("DeepMove", "ROTAN", "HierETA", "TERI"):
         with pytest.raises(ValueError, match="disabled"):
             validate_selection(load_catalog(), dict(status="reference_only", reason="check",

@@ -61,7 +61,8 @@ class FeedbackProvider:
         self.contexts = []
 
     def complete(self, messages, tools, turn, timeout):
-        self.contexts.append(json.loads(messages[-1]["content"]))
+        if len(messages) == 2:
+            self.contexts.append(json.loads(messages[-1]["content"]))
         if turn == 1:
             return ToolCall("try_parameters", {"overrides": {"learning_rate": -1}})
         return ToolCall("try_parameters", {"overrides": {"learning_rate": 0.0005}})
@@ -198,6 +199,12 @@ class HarnessTest(unittest.TestCase):
         other_config = {**first_config, "fixed_partition": {"sha256": "b" * 64}}
         first = memory.observe(task, trial, first_config)
         self.assertEqual(first.validation_status, "provisional")
+        from types import SimpleNamespace
+        current = SimpleNamespace(**task.model_dump(), run_id="first", stage=trial.stage,
+                                  parent_augmentation=None, problem_type="stage_entry")
+        self.assertEqual(memory.retrieve(current), [])
+        current.run_id = "other"
+        self.assertEqual(memory.retrieve(current), [first])
         repeated = memory.observe(task, trial.model_copy(update={"run_id": "repeat"}), first_config)
         self.assertEqual(repeated.validation_status, "provisional")
         cross_partition = memory.observe(task, trial.model_copy(update={"run_id": "second"}), other_config)
