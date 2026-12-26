@@ -1,7 +1,7 @@
 """Read GeoLife stay-point or check-in sessions and build leakage-free MHSA vocabularies."""
 import csv
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -13,7 +13,8 @@ UNKNOWN_LOCATION = "<UNK_LOC>"
 UNKNOWN_USER = "<UNK_USER>"
 MAX_SEQ_LEN = 500
 STAYPOINT_WINDOW = 128
-STAYPOINT_STRIDE = 32
+STAYPOINT_STRIDE = 8
+BEIJING_TZ = timezone(timedelta(hours=8))
 TIME_SLOTS = 48
 DURATION_SLOTS = 48
 
@@ -40,8 +41,8 @@ def parse_time_features(timestamp: str) -> Tuple[int, int]:
 
 
 def parse_unix_time_features(arrival_sec: float, departure_sec: float) -> Tuple[int, int, int]:
-    """Return (half_hour_slot [0..47], weekday [0..6], duration_30min_bucket [0..47])."""
-    dt = datetime.fromtimestamp(arrival_sec, tz=timezone.utc)
+    """Return (half_hour_slot [0..47], weekday [0..6], duration_30min_bucket [0..47]) in Beijing local time (UTC+8)."""
+    dt = datetime.fromtimestamp(arrival_sec, tz=BEIJING_TZ)
     slot = max(0, min(TIME_SLOTS - 1, (dt.hour * 60 + dt.minute) // 30))
     weekday = dt.weekday()
     duration_sec = max(0.0, departure_sec - arrival_sec)

@@ -29,7 +29,7 @@ STHR（*Route Travel Time Estimation on a Road Network Revisited: Heterogeneity,
 ## 二、输入数据与数据增强方式
 
 - **输入格式**：直接复用 `{porto,chengdu}/MulTTTE/` 目录下的 `train.npy`、`val.npy`、`test.npy` 及 `network-<城市>/<城市>_edges_new_simplify.pkl`、`network-<城市>/<城市>_nodes_new.pkl`。
-- **防泄漏速度直方图**：历史 5 分钟路网速度直方图和路段归一化统计量**严格仅从 `train.npy` 行程统计**（细粒度 5 分钟道路等级动态分布 + 30 分钟单路段经验分布平滑收缩），严禁使用验证/测试集轨迹。
+- **防泄漏速度直方图**：历史 5 分钟路网速度直方图和路段归一化统计量**严格仅从 `train.npy` 行程统计**（5 桶速度边界按训练集分位数自适应拟合，避免空桶；细粒度 5 分钟道路等级分布向该道路等级全局训练先验平滑收缩，兼顾未观测凌晨时段；30 分钟单路段经验分布平滑收缩），复合道路类型解析取主道路类型，严禁使用验证/测试集轨迹。
 - **是否需要数据增强**：**不需要，也不建议**。对路径裁剪、删点或重排会破坏路线与真实通行时间标签的对应关系。
 
 ---
@@ -40,7 +40,7 @@ STHR（*Route Travel Time Estimation on a Road Network Revisited: Heterogeneity,
 |---|---|---|
 | epochs | 官方与本地正式默认 20，校准 30，预筛 8 | [yuanhaitao/STHR_CODE](https://github.com/yuanhaitao/STHR_CODE)、[训练预算表](../../specs/training_budgets.json) |
 | 早停 | `patience=5`（按验证集 `MAE` 选最佳权重） | 官方 `early_stop_epoch=5`、`harness/sthr_train.py` |
-| batch size | 本地默认 256（官方 `pipeline.py` 为 500，可调范围 64–512） | `UniEnv/etc/model_config/STHR.json` |
+| batch size | 500（对齐官方 `pipeline.py`，可调范围 64–512） | `UniEnv/etc/model_config/STHR.json` |
 | 优化器 / 学习率 | Adam，`lr=0.001`，`ReduceLROnPlateau(factor=0.5, patience=2)` | `harness/sthr_train.py` |
 | 预处理固定参数 | `slot_size=5` 分钟、`pre_slot_num=12` 槽、速度直方图 5 桶（不参与 PO） | `harness/sthr_data.py` |
 
@@ -61,7 +61,7 @@ STHR（*Route Travel Time Estimation on a Road Network Revisited: Heterogeneity,
 | `day_embedding_dim` | `int` | `4` | 星期几周期嵌入维度。适度加宽可区分工作日与周末高峰模式，过大易产生冗余参数。 |
 | `time_embedding_dim` | `int` | `2` | 5 分钟时段周期嵌入维度。加宽可区分更细粒度的早晚高峰规律，过大在稀疏时段易过拟合。 |
 | `lamb` | `float` | `0.5` | 第一阶段逐路段耗时汇总损失的辅助权重。提高 `lamb` 强化逐路段一致性，过高则可能挤压全局路径残差校正。 |
-| `train_batch_size` | `int` | `256` | 训练批大小。较大批次梯度更平滑、单轮更快，但更新步数较少；较小批次步数更多但耗时略增。 |
+| `train_batch_size` | `int` | `500` | 训练批大小。较大批次梯度更平滑、单轮更快，但更新步数较少；较小批次步数更多但耗时略增。 |
 | `lr` | `float` | `0.001` | 初始学习率。步长较大可加速前期 MAE 下降，但也可能震荡；较小步长利于后期精调。 |
 
 ---

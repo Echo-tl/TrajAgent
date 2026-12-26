@@ -191,8 +191,8 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
                 links, hw, lstat, nids, nhw, nstat, nmask, shist, days, slots, mask, rlen, rcnt
             )
             target_min = targets / TIME_SCALE_SEC
-            loss_route = F.smooth_l1_loss(pred_min, target_min, beta=5.0)
-            loss_link = F.smooth_l1_loss(link_sum_min, target_min, beta=5.0)
+            loss_route = F.smooth_l1_loss(pred_min, target_min, beta=1.0)
+            loss_link = F.smooth_l1_loss(link_sum_min, target_min, beta=1.0)
             loss = loss_route + lamb * loss_link
             step(optimizer, loss)
 

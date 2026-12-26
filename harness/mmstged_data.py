@@ -7,7 +7,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .sthr_data import HIGHWAY_MAP, NUM_HIGHWAYS
+from .sthr_data import NUM_HIGHWAYS, parse_highway_id
 
 
 MAX_ROUTE_LEN = 128
@@ -73,11 +73,11 @@ def build_recovery_graph_state(
 
     for raw_id, info in edges.items():
         idx = int(raw_id) + 1
-        hw_name = str(info[0]) if len(info) > 0 else ""
+        hw_val = info[0] if len(info) > 0 else ""
         length = float(info[1]) if len(info) > 1 else 0.0
         u_node = str(info[2]) if len(info) > 2 else ""
         v_node = str(info[3]) if len(info) > 3 else ""
-        highway_ids[idx] = HIGHWAY_MAP.get(hw_name, 0)
+        highway_ids[idx] = parse_highway_id(hw_val)
         raw_lengths[idx] = max(length, 1.0)
         u_pos = nodes.get(u_node) or nodes.get(info[2])
         v_pos = nodes.get(v_node) or nodes.get(info[3])

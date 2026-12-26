@@ -1,4 +1,5 @@
 """Read road-network TTE archives and build leakage-free STHR graph & speed-histogram tables."""
+import ast
 import pickle
 from collections import defaultdict
 from pathlib import Path
@@ -22,6 +23,7 @@ HIGHWAY_MAP = {
     "residential": 10,
     "primary_link": 11,
     "unclassified": 12,
+    "road": 12,
     "tertiary": 13,
     "secondary_link": 14,
 }
@@ -32,7 +34,32 @@ COARSE_SLOTS = 48  # 30-minute per-link buckets (288 / 6)
 PRE_SLOT_NUM = 12  # past 12 x 5-min slots = 1 hour
 HIST_BINS = 5      # 20 * split_scale (0.25) = 5 speed bins
 MAX_NEIGHBORS = 4
-SPEED_BIN_EDGES = np.array([3.0, 6.0, 10.0, 15.0], dtype=np.float32)  # m/s (~11, 22, 36, 54 km/h)
+SPEED_BIN_EDGES = np.array([3.0, 6.0, 10.0, 15.0], dtype=np.float32)  # fallback m/s edges
+
+
+def parse_highway_id(raw_hw) -> int:
+    """Map single or composite OSM highway labels (e.g. \"['residential', 'living_street']\") to 1..NUM_HIGHWAYS."""
+    if isinstance(raw_hw, (list, tuple)):
+        candidates = [str(item).strip() for item in raw_hw]
+    else:
+        text = str(raw_hw).strip()
+        if not text:
+            return 0
+        if text in HIGHWAY_MAP:
+            return HIGHWAY_MAP[text]
+        candidates = [text]
+        if text.startswith("[") and text.endswith("]"):
+            try:
+                parsed = ast.literal_eval(text)
+                if isinstance(parsed, (list, tuple)):
+                    candidates = [str(item).strip() for item in parsed]
+            except (ValueError, SyntaxError):
+                candidates = [tok.strip(" []'\"") for tok in text.split(",")]
+    for name in candidates:
+        hid = HIGHWAY_MAP.get(name)
+        if hid is not None:
+            return hid
+    return 0
 
 
 def read_journeys(
@@ -94,11 +121,11 @@ def build_road_and_traffic_state(
 
     for raw_id, info in edges.items():
         idx = int(raw_id) + 1
-        hw_name = str(info[0]) if len(info) > 0 else ""
+        hw_val = info[0] if len(info) > 0 else ""
         length = float(info[1]) if len(info) > 1 else 0.0
         u_node = str(info[2]) if len(info) > 2 else ""
         v_node = str(info[3]) if len(info) > 3 else ""
-        highway_ids[idx] = HIGHWAY_MAP.get(hw_name, 0)
+        highway_ids[idx] = parse_highway_id(hw_val)
         raw_lengths[idx] = max(length, 1.0)
         u_pos = nodes.get(u_node) or nodes.get(info[2])
         v_pos = nodes.get(v_node) or nodes.get(info[3])
@@ -150,29 +177,52 @@ def build_road_and_traffic_state(
             nbr_ids[idx, k] = nbr
 
     # Strictly train-only speed histograms:
-    # 1) Fine-grained 5-min highway dynamic histogram: (NUM_HIGHWAYS + 1, 288, HIST_BINS)
-    # 2) Link-specific 30-min speed histogram: (num_links + 1, 48, HIST_BINS)
-    hw_counts = np.full((NUM_HIGHWAYS + 1, SLOTS_PER_DAY, HIST_BINS), 0.1, dtype=np.float32)
-    link_counts = np.zeros((num_links + 1, COARSE_SLOTS, HIST_BINS), dtype=np.float32)
+    # 1) Fit adaptive 5-bin quantile edges on training journey speeds so no bin stays empty.
+    # 2) Build fine-grained 5-min highway dynamic histogram shrunk toward each highway's global train prior
+    #    (avoids uniform noise in unobserved overnight slots such as Chengdu 00:00-05:59).
+    # 3) Build link-specific 30-min speed histogram.
+    parsed_train = []
     route_lengths = []
     route_lens = []
+    train_speeds = []
 
     for _, links, _, slot, travel_time in train_journeys:
         shifted = [x + 1 for x in links if 0 <= x < num_links]
         if not shifted:
             continue
         total_len = float(raw_lengths[shifted].sum())
+        speed = total_len / max(travel_time, 1.0)
         route_lengths.append(total_len)
         route_lens.append(len(shifted))
-        speed = total_len / max(travel_time, 1.0)
-        speed_bin = int(np.searchsorted(SPEED_BIN_EDGES, speed))
+        train_speeds.append(speed)
+        parsed_train.append((shifted, slot, speed))
+
+    speed_edges = SPEED_BIN_EDGES
+    if len(train_speeds) >= HIST_BINS:
+        q_edges = np.quantile(
+            np.asarray(train_speeds, dtype=np.float32),
+            np.linspace(0.0, 1.0, HIST_BINS + 1)[1:-1],
+        ).astype(np.float32)
+        if np.all(np.isfinite(q_edges)) and np.all(np.diff(q_edges) > 1e-4):
+            speed_edges = q_edges
+
+    hw_counts = np.zeros((NUM_HIGHWAYS + 1, SLOTS_PER_DAY, HIST_BINS), dtype=np.float32)
+    link_counts = np.zeros((num_links + 1, COARSE_SLOTS, HIST_BINS), dtype=np.float32)
+    for shifted, slot, speed in parsed_train:
+        speed_bin = int(np.searchsorted(speed_edges, speed))
         coarse = slot // 6
         for idx in shifted:
             hw = highway_ids[idx]
             hw_counts[hw, slot, speed_bin] += 1.0
             link_counts[idx, coarse, speed_bin] += 1.0
 
-    hw_hist = hw_counts / hw_counts.sum(axis=-1, keepdims=True)
+    # Global per-highway train prior (fallback to overall train distribution if a highway has 0 obs)
+    overall_counts = hw_counts.sum(axis=(0, 1)) + 1e-3
+    overall_prior = overall_counts / overall_counts.sum()
+    hw_global_counts = hw_counts.sum(axis=1)  # (NUM_HIGHWAYS + 1, HIST_BINS)
+    hw_global_tot = hw_global_counts.sum(axis=-1, keepdims=True)
+    hw_global_prior = (hw_global_counts + overall_prior[None, :]) / (hw_global_tot + 1.0)
+    hw_hist = (hw_counts + hw_global_prior[:, None, :]) / (hw_counts.sum(axis=-1, keepdims=True) + 1.0)
     link_totals = link_counts.sum(axis=-1, keepdims=True)
     link_obs_weight = (link_totals / (link_totals + 3.0)).astype(np.float16)  # smooth shrinkage to highway prior
     safe_totals = np.where(link_totals > 0, link_totals, 1.0)

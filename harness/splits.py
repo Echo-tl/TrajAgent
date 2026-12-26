@@ -76,8 +76,8 @@ def manifest(source, *, final=False, model=None, dataset=None):
         if len(matches) == 1:
             model, dataset = matches[0]
         else:
-            specs = {budget_for(m, d).split for m, d in matches}
-            if len(specs) != 1:
+            specs = [budget_for(m, d).split for m, d in matches]
+            if any(spec != specs[0] for spec in specs[1:]):
                 raise ValueError(f"Unregistered or ambiguous managed input: {source}. Use --data-root {inputs}")
             model, dataset = matches[0]
     spec = budget_for(model, dataset).split

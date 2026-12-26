@@ -374,3 +374,58 @@ def test_sthr_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
     assert evolve == selection and len(evolve.cases) == 3
     sequence.verify(root, evolve)
     assert sequence.held_out_file("STHR", "porto") == "test.npy"
+
+
+def test_sthr_composite_highway_and_mhsa_beijing_timezone():
+    from harness.mhsa_data import parse_unix_time_features
+    from harness.sthr_data import parse_highway_id
+
+    assert parse_highway_id("['residential', 'living_street']") == 10
+    assert parse_highway_id("['unclassified', 'residential']") == 12
+    assert parse_highway_id(["tertiary", "residential"]) == 13
+    assert parse_highway_id("road") == 12
+    # 2008-10-23 16:00:00 UTC == 2008-10-24 00:00:00 Beijing (Friday, slot 0)
+    slot, weekday, dur = parse_unix_time_features(1224777600.0, 1224777600.0 + 3600.0)
+    assert (slot, weekday, dur) == (0, 4, 2)
+
+
+def test_shared_source_manifest_does_not_hash_split_spec(tmp_path, monkeypatch):
+    from harness import splits
+    from harness.budgets import SplitSpec
+
+    inputs = tmp_path / "dataset/input_format"
+    source = inputs / "porto/MulTTTE"
+    source.mkdir(parents=True)
+    (inputs / "_splits_v2").mkdir(parents=True)
+    val_rows = np.asarray([[10, [0], 0, 1, 60, 100.0], [11, [0], 0, 1, 65, 110.0]], dtype=object)
+    np.save(source / "train.npy", val_rows)
+    np.save(source / "val.npy", val_rows)
+    np.save(source / "test.npy", val_rows)
+    manifest_payload = {
+        "inner": [10],
+        "evolve": [[11]],
+        "sha256": {
+            "train": splits.digest(source / "train.npy"),
+            "val": splits.digest(source / "val.npy"),
+            "test": splits.digest(source / "test.npy"),
+        },
+    }
+    manifest_bytes = json.dumps(manifest_payload).encode("utf8")
+    manifest_path = inputs / "_splits_v2/porto_MulTTTE.json"
+    manifest_path.write_bytes(manifest_bytes)
+    spec = SplitSpec(
+        source="porto/MulTTTE",
+        manifest="porto_MulTTTE.json",
+        sha256=splits.digest(manifest_path),
+        files={"train": "train.npy", "val": "val.npy", "test": "test.npy"},
+        unit="journey_id",
+    )
+    fake_registry = {
+        "MulT-TTE": {"porto": SimpleNamespace(split=spec)},
+        "STHR": {"porto": SimpleNamespace(split=spec)},
+    }
+    monkeypatch.setattr(splits, "registry", lambda: fake_registry)
+    monkeypatch.setattr(splits, "budget_for", lambda m, d: fake_registry[m][d])
+    resolved = splits.manifest(source)
+    assert resolved["inner"] == [10]
+    assert resolved["evolve"] == [[11]]

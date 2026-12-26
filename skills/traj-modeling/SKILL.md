@@ -63,9 +63,9 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 
 | 模型 | 官方 / 论文数据集 | 官方 epochs | batch / 学习率 | 论文或仓库给出的训练时间与硬件 | 是否需要数据增强 |
 |---|---|---|---|---|---|
-| MHSA | 论文原用 GeoLife、GC（瑞士私有）；官方仓库 `lbsn` 分支支持 Foursquare NYC、Gowalla | 20（patience 5） | 64 / 1e-3 | 轻量纯自注意力，无全图 GCN | 否，`da` 可选扩展 |
+| MHSA | 论文原用 GeoLife、GC（瑞士私有）；官方仓库 `lbsn` 分支支持 Foursquare NYC、Gowalla | 20（patience 5） | 32 / 1e-3 | 轻量纯自注意力（GeoLife 对齐 32 维 / 8 头 / FFN 128） | 否，`da` 可选扩展 |
 | GETNext | NYC、TKY（Foursquare）、Gowalla-CA | 200 | 20 / 1e-3 | 未给时长，RTX 3090 | 否，`da` 可选 |
-| STHR | 成都、西安（滴滴路网）、波尔图（PVLDB 2023） | 20，patience 5 | 256（官方 500）/ 1e-3 | 轻量静动态解耦，隐层 16–64 | 否，不建议 |
+| STHR | 成都、西安（滴滴路网）、波尔图（PVLDB 2023） | 20，patience 5 | 500 / 1e-3 | 轻量静动态解耦，隐层 16–64 | 否，不建议 |
 | MulT-TTE | 成都（DataCastle 竞赛）、波尔图（Kaggle） | 50，patience 10 | 48 / 1e-3 | 未核实 | 否，内置路段掩码 |
 | MM-STGED | Porto、Chengdu（IEEE TKDE 2024） | 30，patience 6（官方 20） | 128 / 1e-3 | 微观-宏观路网图编解码，默认 512 维 + 0.5 dropout | 否，内置 1/16 稀疏掩码 |
 | TrajBERT | T-Drive、Geolife、CDR 基站记录 | 50 | 256 / 1e-3（README 示例 1e-4） | 未核实 | 否，内置掩码 |
