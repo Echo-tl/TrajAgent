@@ -98,7 +98,6 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         hidden_dim=int(cfg["hidden_dim"]),
         num_layers=int(cfg["num_layers"]),
         num_heads=int(cfg["num_heads"]),
-        macro_weight=float(cfg["macro_weight"]),
         dropout=float(cfg["dropout"]),
     ).to(dev)
 
@@ -142,11 +141,15 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         hit5_sum = 0.0
         dist_m_sum = 0.0
         masked_count = 0
+        recall_sum = 0.0
+        precision_sum = 0.0
+        route_count = 0
         for indices in DataLoader(range(len(routes.lengths)), batch_size=batch_size, collate_fn=list):
             masked, obs, anchors, targets, pad_mask, days, slots = routes.batch(indices)
             seg_logits, _ = forward_batch(masked, obs, anchors, pad_mask, days, slots)
             seg_logits[:, :, 0] = -1e9
             valid = targets != 0
+            pred_full = seg_logits.argmax(dim=-1)
             valid_logits = seg_logits[valid]
             valid_targets = targets[valid]
             if valid_targets.numel() == 0:
@@ -160,12 +163,30 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             diff_m = (pred_xy - true_xy) * tables["meters_per_deg"]
             dist_m_sum += torch.linalg.norm(diff_m, dim=-1).sum().item()
             masked_count += int(valid_targets.numel())
-        if masked_count == 0:
+            # Route-level set Recall / Precision over masked road segments
+            valid_cpu = valid.cpu().numpy()
+            pred_cpu = pred_full.cpu().numpy()
+            targ_cpu = targets.cpu().numpy()
+            for row_v, row_p, row_t in zip(valid_cpu, pred_cpu, targ_cpu):
+                if not row_v.any():
+                    continue
+                true_set = set(row_t[row_v].tolist())
+                pred_set = set(row_p[row_v].tolist())
+                inter = len(true_set & pred_set)
+                recall_sum += inter / len(true_set)
+                precision_sum += inter / max(1, len(pred_set))
+                route_count += 1
+        if masked_count == 0 or route_count == 0:
             raise ValueError("MM-STGED evaluation split has zero masked recovery points.")
         acc1 = hit1_sum / masked_count
+        recall = recall_sum / route_count
+        precision = precision_sum / route_count
+        f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
         return {
             "Acc@1": acc1,
-            "Recall": acc1,
+            "Recall": recall,
+            "Precision": precision,
+            "F1": f1,
             "Acc@5": hit5_sum / masked_count,
             "MAE": dist_m_sum / masked_count,
         }

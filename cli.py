@@ -89,6 +89,9 @@ def main(argv=None):
                         "full runs separate complete searches.")
     evolve.add_argument("--parallel", type=int, choices=range(1, 9),
                         help="Trainings that share the GPU at the same time. Default: 3 for crr on a GPU, otherwise 1.")
+    evolve.add_argument("--trajectory-policy", action="store_true",
+                        help="V1: run with memory, then compare three PO strategies without retrieval, "
+                             "keep memory write-back and run four arms at final evaluation.")
     evolve.add_argument("--keep-weights", action="store_true",
                         help="Keep model weights after a crr study. By default they are deleted once everything is scored.")
     evolve.add_argument("--controls", type=Path,

@@ -33,7 +33,8 @@ def directional_rules(entries):
         sample, directions = members[0]
         # A contrary observation in any magnitude prevents generalizing that direction.
         observations = [item for e, _ in members for item in e.supporting_evidence + e.counterexamples]
-        if len({item.outcome for item in observations}) != 1:
+        observations.sort(key=lambda item: item.outcome == "tied")
+        if len({item.outcome for item in observations} - {"tied"}) != 1:
             continue
         # Exact actions have already been deduplicated. Retain distinct tested values.
         support = observations
@@ -71,7 +72,8 @@ def general_rules(entries):
         families[key].append(entry)
     for key, members in families.items():
         support = [item for e in members for item in e.supporting_evidence + e.counterexamples]
-        if len(members) < 2 or len({item.outcome for item in support}) != 1:
+        support.sort(key=lambda item: item.outcome == "tied")
+        if len(members) < 2 or len({item.outcome for item in support} - {"tied"}) != 1:
             continue
         sample, change = members[0], members[0].action["changes"][0]
         conditions = {k: v for k, v in sample.conditions.items() if k not in ("parent_config_sha256", "policy_version")}
@@ -85,7 +87,7 @@ def general_rules(entries):
             supporting_evidence=support, counterexamples=[], contrasts=[],
             supporting_partitions=len({item.partition_sha256 for item in support if item.partition_sha256}),
             quality="unverified", quality_evidence=[], lesson=None,
-            rule=f"This edit {support[0].outcome} validation from all {len(members)} tested parent configurations."))
+            rule=f"This edit {support[0].outcome} validation on average across {len(members)} tested parent configurations."))
         if consistency_failure(rule) is None and len(independent_gains(rule)) >= 3:
             yield rule.model_copy(update=dict(validation_status="corroborated", confidence="moderate"))
 

@@ -14,7 +14,10 @@ def compatibility(identity):
                 **{k: s["budget"][k] for k in ("epochs", "early_stopping_patience") if k in s["budget"]},
                 "partitions": sorted({c["partition"]["sha256"] for c in s["cases"]})}
     return [suite_key(s) for s in identity["suites"]] + (
-        [suite_key(identity["diagnosis"])] if "diagnosis" in identity else [])
+        [suite_key(identity["diagnosis"])] if "diagnosis" in identity else []) + (
+        [{"trajectory_policy": identity["trajectory_policy"],
+          **({"policy_config_evidence": True} if identity.get("policy_config_evidence") else {})}]
+        if "trajectory_policy" in identity else [])
 
 
 def copy_state(source, target, gated):

@@ -139,7 +139,7 @@ def test_activation_observes_actual_context():
     from traj_rsi.evolution import policy_activation
 
     parent = OptimizerPolicy(policy_version="v1")
-    candidate = OptimizerPolicy(policy_version="v2", recent_trials_window=6, experience_top_k=4,
+    candidate = OptimizerPolicy(policy_version="v2", recent_trials_window=6,
                                 skip_repeated_po=True, po_parent_mode="fixed_baseline")
     cases = [dict(case_id="case1", policy_contexts=[
         dict(stage_name="optimize_po", records=4, recent=4, available=1, injected=1)],
@@ -160,3 +160,28 @@ def test_third_round_includes_previous_rc_and_latest_competition():
     subset, context = tm.stage_retrieval([group], 3, "accepted", [])
     assert context["retrieval"]["selected"] == 24
     assert subset[0]["history"] == rows[12:]
+
+
+def test_memory_pair_usage_counts_one_vote_per_seed(tmp_path):
+    import sqlite3
+    memory = object.__new__(tm.TrajectoryMemory)
+    memory.path, memory.scope = tmp_path / "pairs.db", "task"
+    def link(name, cited, matched):
+        return dict(experience_id=name, agent_cited=cited, action_matches=matched,
+                    experience_type="positive", feedback="observation_only")
+    links = [link("used", True, True), link("uncited", False, True), link("different", True, False)]
+    steps = json.dumps([dict(stage="optimize_po", turn=t, experience_feedback=links) for t in (1, 2)])
+    with sqlite3.connect(memory.path) as db:
+        db.execute("CREATE TABLE trajectories(scope, run, steps, partition, seed, role, paired_gain)")
+        for i, (seed, gain, role) in enumerate([
+            (1, .1, "normal"), (1, .2, "normal"), (2, -.1, "normal"), (3, 0, "normal"),
+            (4, .2, "normal"), (5, None, "normal"), (6, -.2, "candidate")]):
+            db.execute("INSERT INTO trajectories VALUES (?,?,?,?,?,?,?)",
+                       (memory.scope, i, steps, "partition", seed, role, gain))
+    db.close()
+    stats = memory.experience_usage(update_reliability=True)
+    used = stats["used"]
+    assert (used["paired_wins"], used["paired_losses"], used["paired_ties"]) == (2, 1, 1)
+    assert used["paired_reliability"] == .6
+    assert all("paired_reliability" not in stats[k] for k in ("uncited", "different"))
+    assert "paired_reliability" not in memory.experience_usage()["used"]

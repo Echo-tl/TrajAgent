@@ -351,10 +351,10 @@
   "MM-STGED": {
     "porto": {
       "status": "pending",
-      "calibration_epochs": 30,
-      "screen_epochs": 8,
-      "formal_epochs": 20,
-      "patience": 5,
+      "calibration_epochs": 50,
+      "screen_epochs": 12,
+      "formal_epochs": 30,
+      "patience": 6,
       "stage_turns": 4,
       "screen_turns": 2,
       "split": {
@@ -373,10 +373,10 @@
     },
     "chengdu": {
       "status": "pending",
-      "calibration_epochs": 30,
-      "screen_epochs": 8,
-      "formal_epochs": 20,
-      "patience": 5,
+      "calibration_epochs": 50,
+      "screen_epochs": 12,
+      "formal_epochs": 30,
+      "patience": 6,
       "stage_turns": 4,
       "screen_turns": 2,
       "split": {
@@ -395,10 +395,10 @@
   "MobilityGPT": {
     "porto": {
       "status": "pending",
-      "calibration_epochs": 30,
-      "screen_epochs": 8,
-      "formal_epochs": 20,
-      "patience": 5,
+      "calibration_epochs": 50,
+      "screen_epochs": 12,
+      "formal_epochs": 30,
+      "patience": 6,
       "stage_turns": 4,
       "screen_turns": 2,
       "split": {
@@ -417,10 +417,10 @@
     },
     "chengdu": {
       "status": "pending",
-      "calibration_epochs": 30,
-      "screen_epochs": 8,
-      "formal_epochs": 20,
-      "patience": 5,
+      "calibration_epochs": 50,
+      "screen_epochs": 12,
+      "formal_epochs": 30,
+      "patience": 6,
       "stage_turns": 4,
       "screen_turns": 2,
       "split": {

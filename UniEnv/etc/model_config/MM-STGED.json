@@ -1,11 +1,10 @@
 {
-  "hidden_dim": 64,
+  "hidden_dim": 512,
   "num_layers": 2,
   "num_heads": 4,
   "top_K": 5,
-  "macro_weight": 0.5,
   "coord_loss_weight": 0.2,
-  "dropout": 0.1,
+  "dropout": 0.5,
   "batch_size": 128,
   "lr": 0.001
 }

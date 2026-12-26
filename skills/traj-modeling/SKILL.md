@@ -33,7 +33,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 |                                         | 稀疏轨迹恢复 `Trajectory_Recovery`         | `gps`        | `porto`、`chengdu`（论文原用 T-Drive、Geolife、CDR，见模型卡） | 备选 [TrajBERT](references/models/TrajBERT.md) | `baseline` / `po`（论文表 7 另含 `joint`） | `MAE`（↓）         | `[已可执行]`  |
 | **3. 轨迹分类** `Trajectory_Classification` | 轨迹用户关联 `Trajectory_User_Linkage`     | `checkin`    | `foursquare`（NYC）、`brightkite`                        | 首选 [S2TUL](references/models/S2TUL.md)       | `baseline` / `po`  | `Acc@5`（↑）       | `[已可执行]` |
 |                                         | 轨迹用户关联 `Trajectory_User_Linkage`     | `checkin`    | `foursquare`、`brightkite`                        | 备选 [MainTUL](references/models/MainTUL.md)   | `baseline` / `po`（内置长期增强）           | `Acc@5`（↑）       | `[参考待接入]` |
-| **4. 轨迹生成** `Trajectory_Generation`     | 路网轨迹生成 `Trajectory_Generation`       | `gps` + 路网   | `porto`（默认）、`chengdu`（论文另用 Beijing、SF-Taxi）   | 首选 [MobilityGPT](references/models/MobilityGPT.md)（低方差快训） | `baseline` / `po`                   | `Acc@5`（↑，路段生成） | `[已可执行]`  |
+| **4. 轨迹生成** `Trajectory_Generation`     | 路网轨迹生成 `Trajectory_Generation`       | `gps` + 路网   | `porto`（默认）、`chengdu`（论文另用 Beijing、SF-Taxi）   | 首选 [MobilityGPT](references/models/MobilityGPT.md)（低方差快训） | `baseline` / `po`                   | `Acc@1`（↑，路段生成） | `[已可执行]`  |
 |                                         | 可控轨迹生成 `Trajectory_Generation`       | `gps`        | `geolife`、`porto`                                | 备选 [TrajGPT](references/models/TrajGPT.md)   | `baseline` / `po`                   | `Acc@5`（↑，区域预测）  | `[已可执行]`  |
 |                                         | 活动轨迹生成 `Trajectory_Generation`       | `checkin`    | `foursquare`                                     | [VOLUNTEER](references/models/VOLUNTEER.md)  | `baseline` / `po`                   | `JSD`（↓）         | `[参考待接入]` |
 | **5. 轨迹表示** `Trajectory_Representation` | 签到轨迹表征 `Trajectory_Representation`   | `checkin`    | `foursquare`、`gowalla`                           | [CACSR](references/models/CACSR.md)          | `baseline` / `da` / `po` / `joint`  | `Acc@5`（↑）       | `[参考待接入]` |
@@ -51,7 +51,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 | STHR、MulT-TTE | 行程轨迹组 | 出行时间估计 | MAE ↓ |
 | MM-STGED、TrajBERT | 轨迹/行程序列组 | 轨迹恢复 | Acc@1 ↑ / MAE ↓ |
 | S2TUL、MainTUL | 保留用户类别的轨迹组 | 轨迹用户关联 | Acc@5 ↑ |
-| MobilityGPT、TrajGPT、VOLUNTEER | 轨迹或事件序列组 | 轨迹生成 | Acc@5 ↑ / JSD ↓ / MAE ↓ |
+| MobilityGPT、TrajGPT、VOLUNTEER | 轨迹或事件序列组 | 轨迹生成 | Acc@1 ↑ / Acc@5 ↑ / JSD ↓ / MAE ↓ |
 | CACSR、MMTEC | 下游任务样本组 | 轨迹表示 | Acc@5 ↑ / Acc@1 ↑ |
 | TrajCL、TrajGAT | 查询轨迹组 | 轨迹检索 | Hit@5 ↑ / HR@10 ↑ |
 
@@ -67,11 +67,11 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 | GETNext | NYC、TKY（Foursquare）、Gowalla-CA | 200 | 20 / 1e-3 | 未给时长，RTX 3090 | 否，`da` 可选 |
 | STHR | 成都、西安（滴滴路网）、波尔图（PVLDB 2023） | 20，patience 5 | 256（官方 500）/ 1e-3 | 轻量静动态解耦，隐层 16–64 | 否，不建议 |
 | MulT-TTE | 成都（DataCastle 竞赛）、波尔图（Kaggle） | 50，patience 10 | 48 / 1e-3 | 未核实 | 否，内置路段掩码 |
-| MM-STGED | Porto、Chengdu（IEEE TKDE 2024） | 20，patience 5 | 128 / 1e-3 | 微观-宏观路网图编解码，收敛快且低方差 | 否，内置稀疏掩码 |
+| MM-STGED | Porto、Chengdu（IEEE TKDE 2024） | 30，patience 6（官方 20） | 128 / 1e-3 | 微观-宏观路网图编解码，默认 512 维 + 0.5 dropout | 否，内置 1/16 稀疏掩码 |
 | TrajBERT | T-Drive、Geolife、CDR 基站记录 | 50 | 256 / 1e-3（README 示例 1e-4） | 未核实 | 否，内置掩码 |
 | S2TUL | Foursquare NYC、Brightkite | 200 | 64 / 1e-3 | 随机初始化 | 否，仅 baseline / po |
 | MainTUL | Foursquare、Weeplaces | 30，patience 3 | 512 / 1e-3 | 未核实 | 否，内置长期历史增强 |
-| MobilityGPT | Porto、Beijing、SF-Taxi（arXiv 2024 / IEEE T-ITS） | 20，patience 5（官方 3k steps） | 64 / 1e-3（官方微调 1e-5） | 极轻量 6 层 64 维 RCM 自回归 | 否，不建议 |
+| MobilityGPT | Porto、Beijing、SF-Taxi（arXiv 2024 / IEEE T-ITS） | 30，patience 6（官方 3k steps） | 64 / 1e-3（官方微调 1e-5） | 极轻量 6 层 64 维因果自回归 | 否，不建议 |
 | VOLUNTEER | NYC、TKY（Foursquare）；代码另支持 GeoLife、MME、ISP（运营商数据未公开） | 30 | 1 / 1e-5 | 未核实 | 否，不建议 |
 | TrajGPT | GeoLife、MobilitySim（私有仿真数据，旧金山 2,000 个体、30 天） | 最多 2000，patience 50 | 64 / Adafactor 默认 | A100 上约 45 分钟 | 否 |
 | CACSR | Gowalla、Foursquare NYC、Foursquare 雅加达（JKT） | 最多 100，patience 10 | 4 / 1e-3 | 未核实 | 否，内置隐空间对抗扰动，`da` 可选 |
@@ -91,9 +91,9 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 | TrajCL · Porto/Chengdu · po | 按查询轨迹 ID 将验证集 2,000 查询按 60%/40% 分为内层 1,200 条与 1 组外层 800 条（固定 2,000 候选库，3 种子 6 次 3 对） | 封存 test_{queries,gallery,pairs} | Hit@5 增加 0.01 | 0.03 |
 | STHR · Porto/Chengdu · po | 与 MulT-TTE 共享冻结行程分区（60% 内层 + 40% 外层，按完整 `journey_id` 隔离，速度直方图仅从训练集拟合） | 封存 test.npy | MAE 减少 1 秒 | 3 秒 |
 | MulT-TTE · Porto · po | 验证轨迹的 40% 分成 4 组，其余 60% 留给内层 | 原始 test.npy | MAE 减少 1 秒 | 3 秒 |
-| MM-STGED · Porto/Chengdu · po | 与 STHR / MulT-TTE 共享冻结行程分区（60% 内层 + 40% 外层，固定稀疏掩码，宏观转移仅训练集拟合） | 封存 test.npy | Acc@1 增加 0.01 | 0.03 |
+| MM-STGED · Porto/Chengdu · po | 与 STHR / MulT-TTE 共享冻结行程分区（60% 内层 + 40% 外层，1/16 固定稀疏掩码，宏观转移仅训练集拟合） | 封存 test.npy | Acc@1 增加 0.01 | 0.03 |
 | TrajBERT · Porto/Chengdu · po | 训练归档中固定留出的 10% 轨迹分成 4 组 | 原始测试归档 | 初始平均基线 MAE 的 1% | 初始平均基线 MAE 的 3% |
-| MobilityGPT · Porto/Chengdu · po | 与 STHR / MulT-TTE 共享冻结行程分区（60% 内层 + 40% 外层，RCM 经验边仅训练集拟合） | 封存 test.npy | Acc@5 增加 0.01 | 0.03 |
+| MobilityGPT · Porto/Chengdu · po | 与 STHR / MulT-TTE 共享冻结行程分区（60% 内层 + 40% 外层，纯自回归无 RCM logit 偏置） | 封存 test.npy | Acc@1 增加 0.01 | 0.03 |
 | TrajGPT · GeoLife（默认）/Porto · po | 按完整停留点序列分组，将验证序列分为 4 组 | 封存 test.csv | Acc@5 增加 0.01 | 0.03 |
 | DSTPP · Earthquake · po | 新版保留 30 条内层，剩余 20 条分 4 组 | 原始测试序列 | 初始平均基线 MAE 的 1% | 初始平均基线 MAE 的 3% |
 
@@ -204,9 +204,9 @@ MulT-TTE 支持 Porto 和成都单次运行，仅 Porto 已接入外层演化。
 
 | 模型 | 数据集 | 校准 | 预筛 | 正式 | 终测 | Patience | 预筛/正式 PO 决策 | 状态 |
 |---|---|---:|---:|---:|---:|---:|---|---|
-| MM-STGED | porto、chengdu | 30 | 8 | 20 | 20 | 5 | 2/4 | 待校准 |
+| MM-STGED | porto、chengdu | 50 | 12 | 30 | 30 | 6 | 2/4 | 待校准 |
 | TrajBERT | porto、chengdu | 120 | 30 | 80 | 80 | 10 | 2/4 | 已校准，需复核末轮改善 |
-| MobilityGPT | porto、chengdu | 30 | 8 | 20 | 20 | 5 | 2/4 | 待校准 |
+| MobilityGPT | porto、chengdu | 50 | 12 | 30 | 30 | 6 | 2/4 | 待校准 |
 | TrajGPT | geolife | 80 | 20 | 50 | 50 | 6 | 2/4 | 时间分区暂用旧预算，待复核 |
 | TrajGPT | porto | 50 | 20 | 25 | 25 | 8 | 2/4 | 已校准 |
 | MulT-TTE | porto | 60 | 5 | 20 | 50 | 10 | 2/2 | 暂定，Medium 的 30 轮未推广 |

@@ -7,10 +7,12 @@ Reference:
     Official repo: https://github.com/wtl52656/MM-STGED
 
 Design notes:
-    - Micro-semantics graph encoder aggregates each sparse trajectory step with local road-network
+    - Micro-semantics graph encoder aggregates each observed trajectory step with local road-network
       LCG neighbors and bidirectional spatio-temporal attention.
-    - Macro-semantics decoder fuses periodic road condition embeddings and top-K topological
-      transition candidate priors to recover masked road segments and midpoint coordinates.
+    - Macro-semantics decoder fuses periodic road condition embeddings and learned gated representations
+      of top-K train-only macro transition candidates (no unlearned additive logit bias) to recover
+      masked road segments and midpoint coordinates.
+    - Defaults align with official capacity and regularization (hidden_dim=512, dropout=0.5).
 """
 import math
 import torch
@@ -19,7 +21,7 @@ import torch.nn.functional as F
 
 
 class PositionalEncoding(nn.Module):
-    def __init__(self, d_model: int, dropout: float = 0.1, max_len: int = 512):
+    def __init__(self, d_model: int, dropout: float = 0.5, max_len: int = 512):
         super().__init__()
         self.dropout = nn.Dropout(dropout)
         pe = torch.zeros(max_len, d_model)
@@ -36,7 +38,7 @@ class PositionalEncoding(nn.Module):
 class MicroGraphAggregator(nn.Module):
     """Lightweight localized message passing over each link's LCG neighbors (pure PyTorch)."""
 
-    def __init__(self, d_model: int, dropout: float = 0.1):
+    def __init__(self, d_model: int, dropout: float = 0.5):
         super().__init__()
         self.self_proj = nn.Linear(d_model, d_model)
         self.nbr_proj = nn.Linear(d_model, d_model)
@@ -49,7 +51,9 @@ class MicroGraphAggregator(nn.Module):
         n = self.nbr_proj(h_nbr)
         s_exp = s.unsqueeze(2).expand_as(n)
         logits = F.leaky_relu(self.gate(torch.cat([s_exp, n], dim=-1)).squeeze(-1), 0.2)
-        logits = logits.masked_fill(~nbr_mask, -1e9)
+        has_nbr = nbr_mask.any(dim=-1, keepdim=True)
+        safe_mask = torch.where(has_nbr, nbr_mask, torch.ones_like(nbr_mask))
+        logits = logits.masked_fill(~safe_mask, -1e9)
         alpha = torch.softmax(logits, dim=-1) * nbr_mask.to(s.dtype)
         agg = torch.sum(alpha.unsqueeze(-1) * n, dim=2)
         return self.norm(s + self.dropout(agg))
@@ -64,11 +68,10 @@ class MMSTGEDModel(nn.Module):
         num_highways: int,
         link_static_dim: int,
         *,
-        hidden_dim: int = 64,
+        hidden_dim: int = 512,
         num_layers: int = 2,
         num_heads: int = 4,
-        macro_weight: float = 0.5,
-        dropout: float = 0.1,
+        dropout: float = 0.5,
         num_days: int = 7,
         num_time_slots: int = 48,
     ):
@@ -77,7 +80,6 @@ class MMSTGEDModel(nn.Module):
             raise ValueError(f"hidden_dim ({hidden_dim}) must be divisible by num_heads ({num_heads}).")
         self.num_links = num_links
         self.mask_token_id = num_links + 1  # 0 = pad, 1..num_links = real links, num_links+1 = [MASK]
-        self.macro_weight = macro_weight
 
         # Micro node representation
         self.link_emb = nn.Embedding(num_links + 2, hidden_dim, padding_idx=0)
@@ -108,7 +110,12 @@ class MMSTGEDModel(nn.Module):
         )
         self.encoder = nn.TransformerEncoder(enc_layer, num_layers=num_layers, enable_nested_tensor=False)
 
+        # Learned gated fusion of top-K macro transition candidate representations
+        self.macro_cand_proj = nn.Linear(hidden_dim, hidden_dim)
+        self.macro_cand_gate = nn.Linear(hidden_dim * 2, hidden_dim)
+        self.macro_drop = nn.Dropout(dropout)
         self.dec_norm = nn.LayerNorm(hidden_dim)
+
         self.seg_head = nn.Linear(hidden_dim, num_links + 1)  # predicts 1..num_links (0 ignored)
         self.coord_head = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim // 2),
@@ -158,19 +165,22 @@ class MMSTGEDModel(nn.Module):
         h_nbr = self._embed_node(nbr_ids, nbr_hw, nbr_static, nbr_obs)
         h_micro = self.micro_gnn(h_self, h_nbr, nbr_mask)
 
-        bs, seq_len, _ = h_micro.shape
+        _, seq_len, _ = h_micro.shape
         d_emb = self.day_emb(day_of_week).unsqueeze(1).expand(-1, seq_len, -1)
         s_emb = self.slot_emb(time_slot).unsqueeze(1).expand(-1, seq_len, -1)
         h = self.pos_enc(self.macro_fuse(torch.cat([h_micro, d_emb, s_emb], dim=-1)))
 
-        decoded = self.dec_norm(self.encoder(h, src_key_padding_mask=pad_mask))
+        decoded = self.encoder(h, src_key_padding_mask=pad_mask)
+        if cand_ids is not None and cand_scores is not None and cand_ids.size(-1) > 0:
+            cand_valid = (cand_ids != 0).to(decoded.dtype)
+            weights = cand_scores.to(decoded.dtype) * cand_valid
+            weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            cand_emb = self.link_emb(cand_ids)
+            macro_ctx = self.macro_cand_proj(torch.sum(weights.unsqueeze(-1) * cand_emb, dim=2))
+            gate = torch.sigmoid(self.macro_cand_gate(torch.cat([decoded, macro_ctx], dim=-1)))
+            decoded = decoded + self.macro_drop(gate * macro_ctx)
+        decoded = self.dec_norm(decoded)
+
         seg_logits = self.seg_head(decoded)
-
-        if self.macro_weight > 0.0 and cand_ids is not None and cand_scores is not None:
-            # Scatter-add sparse macro transition priors onto candidate road segments
-            prior = torch.zeros_like(seg_logits)
-            prior.scatter_add_(2, cand_ids, (self.macro_weight * cand_scores).to(seg_logits.dtype))
-            seg_logits = seg_logits + prior
-
         coord_pred = self.coord_head(decoded)
         return seg_logits, coord_pred

@@ -62,13 +62,13 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
 
     dev = torch.device(device)
     rcm_table = torch.from_numpy(state["rcm_neighbors"]).to(dev)
+    out_degree = torch.from_numpy(state["out_degree"]).to(dev)
     model = MobilityGPTModel(
         num_links=state["num_links"],
         n_embd=int(cfg["n_embd"]),
         n_head=int(cfg["n_head"]),
         n_layer=int(cfg["n_layer"]),
         dropout=float(cfg["dropout"]),
-        rcm_bias=float(cfg["rcm_bias"]),
     ).to(dev)
 
     batch_size = int(cfg["batch_size"])
@@ -84,36 +84,47 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         top_k = min(5, state["num_links"])
         hit1_sum = 0.0
         hit5_sum = 0.0
+        branch_hit1_sum = 0.0
+        branch_count = 0
         valid_conn_sum = 0.0
         nll_sum = 0.0
         token_count = 0
         for indices in DataLoader(range(len(sequences.lengths)), batch_size=batch_size, collate_fn=list):
             in_l, out_l, pad_mask, days, slots = sequences.batch(indices)
             rcm_nbrs = rcm_table[in_l]
-            rcm_mask = rcm_nbrs != 0
-            logits = model(in_l, days, slots, pad_mask=pad_mask, rcm_neighbors=rcm_nbrs, rcm_mask=rcm_mask)
+            deg = out_degree[in_l]
+            logits = model(in_l, days, slots, pad_mask=pad_mask)
             # Suppress padding token 0 during scoring
             logits[:, :, 0] = -1e9
             valid = out_l != 0
             valid_logits = logits[valid]
             valid_targets = out_l[valid]
             valid_rcm = rcm_nbrs[valid]
+            valid_deg = deg[valid]
             if valid_targets.numel() == 0:
                 continue
             nll_sum += F.cross_entropy(valid_logits, valid_targets, reduction="sum").item()
             top5 = valid_logits.topk(top_k, dim=-1).indices
             pred1 = top5[:, 0]
-            hit1_sum += (pred1 == valid_targets).float().sum().item()
+            correct1 = pred1 == valid_targets
+            hit1_sum += correct1.float().sum().item()
             hit5_sum += (top5 == valid_targets.unsqueeze(1)).any(dim=1).float().sum().item()
+            branch_mask = valid_deg >= 2
+            if branch_mask.any():
+                branch_hit1_sum += correct1[branch_mask].float().sum().item()
+                branch_count += int(branch_mask.sum().item())
             is_connected = (valid_rcm == pred1.unsqueeze(1)).any(dim=1)
             valid_conn_sum += is_connected.float().sum().item()
             token_count += int(valid_targets.numel())
         if token_count == 0:
             raise ValueError("MobilityGPT evaluation split has zero valid tokens.")
+        acc1 = hit1_sum / token_count
+        branch_acc1 = (branch_hit1_sum / branch_count) if branch_count > 0 else acc1
         nll = nll_sum / token_count
         return {
+            "Acc@1": acc1,
+            "BranchAcc@1": branch_acc1,
             "Acc@5": hit5_sum / token_count,
-            "Acc@1": hit1_sum / token_count,
             "ValidRate": valid_conn_sum / token_count,
             "NLL": nll,
             "Perplexity": math.exp(min(nll, 20.0)),
@@ -146,17 +157,15 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         model.train()
         for indices in train_loader:
             in_l, out_l, pad_mask, days, slots = train_tensors.batch(indices)
-            rcm_nbrs = rcm_table[in_l]
-            rcm_mask = rcm_nbrs != 0
-            logits = model(in_l, days, slots, pad_mask=pad_mask, rcm_neighbors=rcm_nbrs, rcm_mask=rcm_mask)
+            logits = model(in_l, days, slots, pad_mask=pad_mask)
             loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), out_l.reshape(-1), ignore_index=0)
             step(optimizer, loss)
 
         metrics = evaluate(val_tensors)
-        scheduler.step(metrics["Acc@5"])
+        scheduler.step(metrics["Acc@1"])
         history.append(metrics)
-        if metrics["Acc@5"] > best_score:
-            best_score = metrics["Acc@5"]
+        if metrics["Acc@1"] > best_score:
+            best_score = metrics["Acc@1"]
             best_epoch = epoch
             best_metrics = metrics
             best_weights = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}

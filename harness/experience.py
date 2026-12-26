@@ -118,6 +118,15 @@ class DistilledExperience(CheckedModel):
     usage: Dict[str, Any] = Field(default_factory=dict)
     quality_evidence: List[Dict[str, Any]] = Field(default_factory=list)
 
+    # Optional for catalogs frozen before evidence grading.
+    evidence_grade: Optional[Literal["A", "B", "C"]] = None
+    applicability_type: Optional[Literal["exact", "directional", "general"]] = None
+
+    def action_type(self):
+        if not self.action.get("directions"):
+            return "exact"
+        return "directional" if self.conditions.get("parent_config_sha256") else "general"
+
     def require_diagnosis(self):
         if (not self.supporting_evidence or any(item.suite_purpose != "diagnosis"
                 for item in self.supporting_evidence + self.counterexamples + self.contrasts)
@@ -139,15 +148,16 @@ class DistilledExperience(CheckedModel):
         gains = [item.validation_gain for item in self.supporting_evidence]
         direction = "mixed"
         if gains and not self.counterexamples:
-            if min(gains) > 0:
+            if min(gains) >= 0 and max(gains) > 0:
                 direction = "positive"
-            elif max(gains) < 0:
+            elif max(gains) <= 0 and min(gains) < 0:
                 direction = "negative"
         return {
             "experience_id": self.experience_id, "source": "distilled", "rule": self.rule,
             **({"usage": self.usage} if self.usage else {}),
             **({"lesson": {k: v for k, v in self.lesson.items() if k != "fingerprint"}} if self.lesson else {}),
             "direction": direction, **self.support_statistics(),
+            "evidence_grade": self.evidence_grade, "applicability_type": self.action_type(),
             "epochs": self.conditions.get("epochs"),
             "action": self.action, "validation_status": self.validation_status, "quality": self.quality,
             "supporting_partitions": self.supporting_partitions,
@@ -159,7 +169,9 @@ class DistilledExperience(CheckedModel):
 def distilled_trigger(memory, triggers=None):
     if triggers is not None and memory.stage == Stage.OPTIMIZE_PO:
         from .conditional_policy import signals, memory_trigger
-        return memory_trigger(triggers, signals(memory), memory.last_error_type, memory.repeated_action)
+        state = signals(memory)
+        # In autonomous PO the state chooses ranking, never permission to retrieve.
+        return memory_trigger(triggers, state, memory.last_error_type, memory.repeated_action) or state["progress"]
     if memory.problem_type == "stage_entry":
         return None
     if memory.last_error_type:
@@ -297,30 +309,45 @@ class ExperienceMemory:
             return (relevant, seen_problem, entry.validation_status != "provisional", len(entry.evidence))
 
         distilled = [entry for entry in self.distilled
-                     if (entry.scope.task, entry.scope.dataset, entry.scope.city, entry.scope.model,
+                     if entry.evidence_grade != "C" and (entry.scope.task, entry.scope.dataset, entry.scope.city, entry.scope.model,
                          entry.scope.metric, entry.scope.higher_is_better) == scope
                      and entry.stage == memory.stage
                      and entry.conditions.get("parent_augmentation") == memory.parent_augmentation]
 
-        def next_edits():
-            """Next edits of the best configuration: the best improvement, then the worst trap, alternating.
+        if audit is not None:
+            audit["eligible"] = len(distilled)
+        parent = parent_config if parent_config is not None else best_config
 
-            Edits measured from this exact configuration come first, then larger conservative effects.
-            Edits that start elsewhere or whose result was already trained in this search are omitted.
-            """
-            if best_config is None:
-                return []
-            rows, best_hash = [], digest(best_config)
+        def applicable(entry):
+            exact = entry.action.get("changes")
+            edits = exact or entry.action.get("directions")
+            if entry.action_type() == "general":
+                # General rules pool the same exact edit across multiple parent configurations.
+                variants = entry.action.get("tested_changes", [])
+                if len(variants) != 1:
+                    return False
+                exact = edits = variants[0]
+            if not parent or not edits or any(
+                c.get("parameter") not in parent or "before" not in c or parent[c["parameter"]] != c["before"]
+                or ("after" if exact else "direction") not in c for c in edits
+            ):
+                return False
+            # A direction alone does not prescribe a specific destination.
+            return not exact or {**parent, **{c["parameter"]: c["after"] for c in exact}} not in tested
+
+        def reliability(entry):
+            # Paired success is an association, not credit for a particular edit.
+            # Bound its multiplier to [0.5, 1.5], neutral for unobserved experiences.
+            return entry.usage.get("direction_reliability", 0.5) * (0.5 + entry.usage.get("paired_reliability", 0.5))
+
+        def next_edits():
+            """Rank applicable edits from the selected parent, alternating benefits and warnings."""
+            rows, parent_hash = [], digest(parent)
             for entry in distilled:
                 exact = entry.action.get("changes")
-                changes = exact or entry.action.get("directions") or []
-                if not changes or any(
-                    c.get("parameter") not in best_config or best_config[c["parameter"]] != c.get("before")
-                    or ("after" if exact else "direction") not in c for c in changes
-                ):
-                    continue
-                if any({**best_config, **{c["parameter"]: c["after"] for c in edit}} in tested
-                       for edit in ([exact] if exact else entry.action.get("tested_changes", []))):
+                changes = exact or entry.action["directions"]
+                if not exact and any({**parent, **{c["parameter"]: c["after"] for c in edit}} in tested
+                                     for edit in entry.action.get("tested_changes", [])):
                     continue
                 gains = independent_gains(entry) or [e.validation_gain for e in entry.supporting_evidence]
                 if not gains:
@@ -332,8 +359,8 @@ class ExperienceMemory:
                                        if type(c["before"]) in (int, float) else str(c.get("after")))
                                       for c in changes))
                 if effect > 0 and not entry.counterexamples:
-                    same = entry.conditions.get("parent_config_sha256") == best_hash
-                    rows.append(((same, effect, bool(exact)), mean(gains) > 0, family, entry))
+                    same = entry.conditions.get("parent_config_sha256") == parent_hash
+                    rows.append(((same, entry.evidence_grade == "A", effect * reliability(entry), bool(exact)), mean(gains) > 0, family, entry))
             sides, families = {True: [], False: []}, set()
             for _, positive, family, entry in sorted(rows, key=lambda r: r[0], reverse=True):
                 if family not in families:
@@ -341,11 +368,10 @@ class ExperienceMemory:
                     sides[positive].append(entry)
             return [entry for pair in zip_longest(sides[True], sides[False]) for entry in pair if entry]
 
-        if audit is not None:
-            audit["eligible"] = len(distilled)
         if not trigger:
             distilled = []
         elif memory.stage == Stage.OPTIMIZE_PO:
+            distilled = [entry for entry in distilled if applicable(entry)]
             tried = {name for trial in memory.attempts if trial.stage == memory.stage
                      for name in trial.arguments}
             latest = set(memory.last_action or {})
@@ -356,21 +382,24 @@ class ExperienceMemory:
                 matched = sum(c["parameter"] in (parent_config or {}) and
                               parent_config[c["parameter"]] == c.get("before") for c in changes)
                 similarity = matched / max(1, len(changes))
-                positive = entry.supporting_evidence[0].outcome == "improved"
+                positive = any(e.validation_gain > 0 for e in entry.supporting_evidence)
                 related = bool(names & latest)
                 novel = bool(names - tried)
                 if trigger == "initial":
                     priority_key = (positive,)
+                elif trigger == "improving":
+                    priority_key = (related, positive)
                 elif trigger == "regression":
                     priority_key = (related, not positive)
                 elif trigger == "stagnation":
                     priority_key = (novel, positive)
                 else:
                     priority_key = (related, novel)
-                return (*priority_key, similarity, len(independent_gains(entry)), entry.experience_id)
+                return (*priority_key, similarity, entry.evidence_grade == "A", reliability(entry),
+                        len(independent_gains(entry)), entry.experience_id)
 
             distilled.sort(key=relevance, reverse=True)
-            if best_config is not None:
+            if distilled:
                 matched = next_edits()
                 prioritized = {entry.experience_id for entry in matched}
                 distilled = matched + [entry for entry in distilled if entry.experience_id not in prioritized]
@@ -383,7 +412,7 @@ def experience_feedback(entry, trial, cited, changes=None):
     distilled = isinstance(entry, DistilledExperience)
     if distilled:
         stage = entry.stage
-        outcomes = {e.outcome for e in entry.supporting_evidence + entry.counterexamples}
+        outcomes = {e.outcome for e in entry.supporting_evidence + entry.counterexamples} - {"tied"}
     else:
         stage = entry.conditions.stage
         outcomes = {e.outcome for e in entry.evidence}

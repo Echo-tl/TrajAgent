@@ -13,7 +13,7 @@ from .sthr_data import HIGHWAY_MAP, NUM_HIGHWAYS
 MAX_ROUTE_LEN = 128
 MAX_NEIGHBORS = 4
 MAX_MACRO_CAND = 15
-KEEP_STRIDE = 4  # Keep endpoints + every 4th segment; recover intermediate masked segments
+KEEP_STRIDE = 16  # Keep endpoints + every 16th segment (~6.25% keep ratio, matching official Porto setting)
 
 
 def read_routes(
@@ -134,12 +134,12 @@ def build_recovery_graph_state(
         for k, nbr in enumerate(cands):
             nbr_ids[idx, k] = nbr
 
-    # Strictly train-only macro transition table: for each observed anchor u, track links reachable within 1..3 hops
+    # Strictly train-only macro transition table: for each observed anchor u, track links reachable within 1..8 hops
     trans_counts: Dict[int, Counter] = defaultdict(Counter)
     for _, links, _, _ in train_routes:
         shifted = [x + 1 for x in links if 0 <= x < num_links]
         for i, src in enumerate(shifted):
-            for offset in (1, 2, 3):
+            for offset in range(1, 9):
                 if i + offset < len(shifted):
                     trans_counts[src][shifted[i + offset]] += 1.0 / offset
 

@@ -14,7 +14,7 @@
 | failure_recovery | trigger_after 取 1 至 3，需小于决策次数。action 取 revert_best、reduce_step 或 switch_parameter。关闭时用 null 和 llm_decide |
 | max_effective_changes | 兼容 null 或整数 1 至 5。对象允许 default、initial、improving、non_improving、regressing、final。空值继承 default。显式 final 上限优先，恢复时按进展状态，工具错误按 default |
 | retrieval_triggers | 仅控制门控长期经验。可选 initial、improving、non_improving、regressing、stagnating、repeat。不会绕过检索总开关、作用域或质量门控 |
-| experience_selection_mode | legacy 保留原顺序。similarity_first 比较经验修改前的参数与当前父配置。reliability_first 优先无反例、分区覆盖多、种子多的经验。experience_top_k 最多 5 条 |
+| experience_selection_mode | legacy 保留原顺序。similarity_first 比较经验修改前的参数与当前父配置。reliability_first 优先无反例、分区覆盖多、种子多的经验。 |
 
 local_refine、continue_direction、exploit_best、verify_best、revert_best、reduce_step 使用当前验证最优父配置，其他动作沿用 po_parent_mode。实际改动上限和去重由训练工具执行。探索方向、步幅和参数选择通过动作说明、system_guidance 和 tool_description_hint 引导 LLM，仍需查账本核对。experience_guided 只引导使用已注入的经验，首轮检索需要在 retrieval_triggers 中包含 initial。
 

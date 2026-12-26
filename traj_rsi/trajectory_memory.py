@@ -29,7 +29,8 @@ def compact_steps(rows, baseline, sign):
     for row in rows:
         step = {k: row[k] for k in ("stage", "turn", "tool", "effective_changes", "augmentation",
                                     "outcome", "gain") if row[k] is not None}
-        for field in ("reason", "inner_feedback", "outer_feedback", "feedback_consistent", "parent_config_sha256", "parent_augmentation",
+        for field in ("decision_facts", "parent_kind", "tool_source", "retrieval_enabled",
+                      "reason", "inner_feedback", "outer_feedback", "feedback_consistent", "parent_config_sha256", "parent_augmentation",
                       "rule_id", "skipped_rules", "config_sha256", "validation", "exp_id", "parent_exp_id"):
             if field in row:
                 step[field] = row[field]
@@ -199,6 +200,17 @@ class TrajectoryMemory:
                                or r["seed"] != case["seed"] for r in rows):
                 raise ValueError("Trajectory evidence does not match the evaluation.")
             steps = compact_steps(rows, base, sign)
+            if getattr(self, "config_evidence", False):
+                if steps:
+                    steps[0]["selected_exp_id"] = case.get("selected_exp_id")
+                    steps[0]["initial_parameters"] = next((t.get("parent_config") for t in case["po_trials"]
+                        if t.get("parent_exp_id") == "exp-001"), None)
+                for step in steps:
+                    if step.get("exp_id") and step["exp_id"] == case.get("selected_exp_id"):
+                        trial = next((t for t in case["po_trials"] if t["exp_id"] == step["exp_id"]), None)
+                        if trial and trial["parent_config"] is not None:
+                            step["selected_parameters"] = {
+                                **trial["parent_config"], **{c["parameter"]: c["after"] for c in trial["effective_changes"]}}
             gain = sign * (score - base)
             pair = (metrics or {}).get(case["seed"], {})
             records.append((self.scope, self.suite.model, self.suite.dataset, study, index, role,
@@ -206,24 +218,28 @@ class TrajectoryMemory:
                             case["seed"], base, score, gain,
                             str(root / "trace.jsonl"), json.dumps(steps), selected_config(root, case),
                             case.get("baseline_weights_sha256"), case.get("llm_seed", case["seed"]),
-                            pair.get("cr_gain"), pair.get("same_search")))
+                            pair.get("cr_gain") if role == "recheck_candidate" else None, pair.get("same_search"),
+                            pair.get("gain") if role == "normal" else None))
         with closing(sqlite3.connect(self.path)) as db, db:
             db.executemany("""INSERT INTO trajectories
                 (scope,model,dataset,study,round_index,role,accepted,evaluation,run,policy,partition,
                  seed,baseline,score,gain,trace_path,steps,selected_config,baseline_hash,llm_seed,
-                 cr_gain,same_search)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 cr_gain,same_search,paired_gain)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(scope,evaluation,run) DO NOTHING""", records)
             db.row_factory = sqlite3.Row
             self._rank_round(db, study, index, sign)
 
-    def experience_usage(self):
+    def experience_usage(self, *, update_reliability=False):
         """Recompute usage from unique diagnosis steps, including unsuccessful attempts."""
         stats = {}
+        matched = defaultdict(lambda: defaultdict(list))
+        paired = defaultdict(lambda: defaultdict(dict))
         seen = set()
         with closing(sqlite3.connect(self.path)) as db:
-            records = db.execute("SELECT run, steps FROM trajectories WHERE scope=?", (self.scope,))
-            for run, steps in records:
+            records = db.execute("""SELECT run, steps, partition, seed, role, paired_gain
+                                    FROM trajectories WHERE scope=?""", (self.scope,))
+            for run, steps, partition, seed, role, paired_gain in records:
                 for step in json.loads(steps):
                     for link in step.get("experience_feedback", []):
                         eid = link["experience_id"]
@@ -240,12 +256,33 @@ class TrajectoryMemory:
                             usage["warning_repeats"] += 1
                         if link["agent_cited"] and link["action_matches"]:
                             usage["cited_matches"] += 1
+                            if (update_reliability and role == "normal" and seed is not None
+                                    and paired_gain is not None and math.isfinite(paired_gain)):
+                                # One outcome per run, even if multiple turns used the same experience.
+                                paired[eid][partition, seed][run] = paired_gain
                             if step.get("gain") is not None:
                                 usage["matched_gains"].append(step["gain"])
-        for usage in stats.values():
+                                direction = link["experience_type"]
+                                if direction in ("positive", "negative") and seed is not None:
+                                    matched[eid][partition, seed].append(
+                                        step["gain"] if direction == "positive" else -step["gain"])
+        for eid, usage in stats.items():
             gains = usage.pop("matched_gains")
             usage["measured_matches"] = len(gains)
             usage["mean_cited_match_gain"] = mean(gains) if gains else None
+            if update_reliability and paired[eid]:
+                # Repeated independent workflows can reuse seeds. Each partition/seed gets one vote.
+                outcomes = [mean(runs.values()) for runs in paired[eid].values()]
+                wins, losses = sum(g > 0 for g in outcomes), sum(g < 0 for g in outcomes)
+                usage.update(paired_wins=wins, paired_losses=losses,
+                             paired_ties=len(outcomes) - wins - losses,
+                             paired_reliability=(wins + 1) / (wins + losses + 2))
+            if update_reliability and matched[eid]:
+                # Did the observed action reproduce the predicted sign? Not a causal retrieval label.
+                signs = [mean(values) for values in matched[eid].values()]
+                support, conflict = sum(x > 0 for x in signs), sum(x < 0 for x in signs)
+                usage.update(confirmed_seeds=support, conflicting_seeds=conflict,
+                             direction_reliability=(support + 1) / (support + conflict + 2))
         return stats
 
     def experience_rows(self):
@@ -277,7 +314,7 @@ class TrajectoryMemory:
                 raise ValueError("Unexpected rollout partition")
             selected = role in ("candidate", "recheck_candidate") and report["version"] == winner
             self._store(report, directory, study, index, role, accepted if selected else None,
-                        metrics if role == "recheck_candidate" else None)
+                        metrics if role in ("normal", "recheck_candidate") else None)
 
     def _rank_round(self, db, study, index, sign):
         cases = defaultdict(list)
@@ -510,8 +547,8 @@ def diagnose_rollouts(memory, evaluation, model, endpoint, extra_body, output, i
             "Use all_branch_statistics for context and selected paths for detailed comparisons. "
             "Competition shares a reference across candidates. Independent recheck_candidate gain compares "
             "against a single matched reference. Independent RC requires a positive mean gain on the new seeds, "
-            "a mean gain over all six competition and recheck pairs above two standard errors and at least one "
-            "changed search. Inspect rc_summary. "
+            "wins >= losses on new seeds, wins > losses across all six pairs and at least one "
+            "changed search on new seeds. Ties are neutral. Inspect rc_summary. "
             "Compare same-seed paths by reference_id. Rank 1 is best, ties share rank, null is unknown. "
             "All gains favor larger values. Trajectory gain is over baseline, paired_gain over reference. "
             "Decision gain compares parent, best_gain compares prior best on outer validation. "

@@ -202,6 +202,9 @@ def run_workflow(args):
     suites = prepare_suites(args, result.selection)
     from eval_harness import sequence
     comparison = comparison_mode(args, suites)
+    v1 = getattr(args, "trajectory_policy", False)
+    if v1 and (comparison != "crr" or getattr(args, "controls", None)):
+        raise ValueError("--trajectory-policy requires nested PO with CRR and no control policies.")
     controls = read_json(args.controls) if getattr(args, "controls", None) else None
     if controls and comparison != "crr":
         raise ValueError("--controls requires the full-search competition.")
@@ -222,6 +225,9 @@ def run_workflow(args):
     if explore:
         identity["initial_branches"] = ["initial", "explore_a", "explore_b"]
     identity["targeted"] = targeted
+    if v1:
+        identity["trajectory_policy"] = "v1"
+        identity.update(memory_execution="paired", policy_config_evidence=True)
     if comparison == "crr":
         identity["comparison"] = {"kind": "crr", **competition_settings()}
     if isolated:
@@ -260,6 +266,9 @@ def run_workflow(args):
         if isolated:
             default_root = DEFAULT_MEMORY_ROOT / "validation-separated"
         root = getattr(args, "memory_root", None) or default_root
+        if v1:
+            # Do not inherit free-form policies or mix checkpoints across protocols.
+            root = root / "trajectory-policy-v1-config"
         legacy = getattr(args, "import_memory", None)
         shared = TaskMemory(root.resolve(), identity, legacy)
         if not isolated and not nested and not shared.source and not getattr(args, "memory_root", None):
@@ -336,6 +345,7 @@ def run_workflow(args):
                          "--experience-retrieval", "--auto-writeback", "--candidates-per-round", str(CANDIDATES_PER_ROUND)])
     config.fork_audit = getattr(args, "fork_audit", False)
     config.targeted = targeted
+    config.trajectory_policy = v1
     config.comparison, config.controls, config.parallel = comparison, controls, parallel
     if comparison == "crr":
         config.baseline_pool = options.baseline_pool

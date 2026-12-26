@@ -6,6 +6,24 @@ from traj_rsi.policy_guard import quarantine, violations
 from traj_rsi.trajectory_memory import behavior_metrics
 
 
+@pytest.mark.parametrize("changes", [
+    {"experience_selection_mode": "similarity_first"},
+    {"experience_top_k": 4},
+    {"retrieval_triggers": []},
+    {"da_enabled": False},
+    {"tool_description_hint": "从长期记忆中检索最佳配置"},
+    {"system_guidance": "Use stored experiences before each decision."},
+])
+def test_trajectory_policy_keeps_retrieval_fixed(changes):
+    from traj_rsi.policy_evidence import citation_error
+    proposal = dict(changes=changes, evidence_ids=["T1.1"], counterexample_ids=[],
+                    target_behavior={"falsification": "No improvement after switching."})
+    assert citation_error(proposal, {"T1.1"})
+    proposal["changes"] = {"search_strategy.regressing": "switch_parameter",
+                           "system_guidance": "Explore another category after two failed trials."}
+    assert citation_error(proposal, {"T1.1"}) is None
+
+
 @pytest.mark.parametrize("text", ["learning_rate=1e-3", "try batch size 128", "hidden_size within [64,128]",
                                   "学习率设为0.001", "d_embed 32->96", "dropout: .2"])
 def test_quarantine(tmp_path, text):

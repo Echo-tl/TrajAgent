@@ -163,8 +163,8 @@ class UnifiedAgentLoop:
             self.diagnostics is not None) else []
         if hints:
             self.state.trace("diagnosis_context", turn=turn, snapshot_id=before.snapshot_id, injected=hints)
-        if best_config is not None and any(item.get("source") == "distilled" for item in items):
-            retrieval["actions_edit_exp_id"] = before.best_exp_id
+        if parent_config is not None and any(item.get("source") == "distilled" for item in items):
+            retrieval["actions_edit_exp_id"] = before.parent_exp_id
         messages = build_context(self.state, instruction, observations, before, retrieval, hints)
         tools = self.registry.definitions(allowed)
         if context:
@@ -251,6 +251,8 @@ class UnifiedAgentLoop:
             records = {r.exp_id: r for r in self.state.records}
             changes = config_diff(read_model_config(self.state.root, records.get(trial.parent_exp_id)),
                                   read_model_config(self.state.root, records.get(exp_id)))
+        # Match experience against the same parent used for trial.change_from_parent.
+        parent_changes = changes
         if changes is not None and best_config is not None:
             changes = config_diff(best_config, read_model_config(self.state.root, records.get(exp_id)))
         if context:
@@ -267,7 +269,7 @@ class UnifiedAgentLoop:
                              prioritized_categories=ranked, changed_categories=categories,
                              top_category_used=bool(ranked and ranked[0] in categories),
                              validation=trial.validation_score)
-        links = [experience_feedback(entry, trial, entry.experience_id in reported, changes)
+        links = [experience_feedback(entry, trial, entry.experience_id in reported, parent_changes)
                  for entry in injected]
         self.state.trace("experience_feedback", turn=turn, snapshot_id=before.snapshot_id, exp_id=exp_id,
                          learned_experience_id=learned.experience_id if learned else None,

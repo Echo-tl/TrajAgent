@@ -24,18 +24,30 @@ def evidence_passes(entry, min_mean_abs_gain):
     gains = [item.validation_gain for item in entry.supporting_evidence]
     if not gains or entry.counterexamples:
         return False
-    if not (all(gain > 0 for gain in gains) or all(gain < 0 for gain in gains)):
+    nonzero = [gain for gain in gains if gain != 0]
+    if not nonzero or not (all(g > 0 for g in nonzero) or all(g < 0 for g in nonzero)):
         return False
     return abs(sum(gains) / len(gains)) >= min_mean_abs_gain
 
 
 def consistency_failure(entry):
     gains = independent_gains(entry)
-    if len(gains) < 2:
+    if sum(gain != 0 for gain in gains) < 2:
         return "Fewer than two independent seeds or partitions."
     if entry.counterexamples or not evidence_passes(entry, 0):
-        return "Conflicting or tied observations."
+        return "Conflicting directions or no directional support."
     return None
+
+
+def admitted_grade(entry):
+    """Only called after independent support and sign consistency have passed."""
+    gains = independent_gains(entry)
+    votes = sum(g != 0 for g in gains)
+    stats = entry.support_statistics()
+    if (votes >= 3 and votes / len(gains) >= 0.8
+            and abs(stats["mean_support_gain"]) > stats["standard_error"]):
+        return "A"
+    return "B"
 
 
 def gate(entries, *, llm_model, allowed_quality=None, min_mean_abs_gain=None, adaptive=None):
@@ -61,8 +73,12 @@ def gate(entries, *, llm_model, allowed_quality=None, min_mean_abs_gain=None, ad
         elif not adaptive and allowed_quality is None and min_mean_abs_gain is not None:
             if not evidence_passes(entry, min_mean_abs_gain):
                 reasons.append(f"Evidence does not reach a consistent mean change of {min_mean_abs_gain}.")
+        # Recompute on each write, including inherited evidence and previously rejected edits.
+        entry.applicability_type = entry.action_type()
+        entry.evidence_grade = "C" if reasons else admitted_grade(entry)
         if reasons:
-            rejected.append({"experience_id": entry.experience_id, "reasons": reasons})
+            rejected.append({"experience_id": entry.experience_id, "reasons": reasons,
+                             "evidence_grade": "C", "applicability_type": entry.applicability_type})
         else:
             accepted.append(entry)
     return accepted, rejected
@@ -95,11 +111,13 @@ def merge(*groups):
                       for e in rule.supporting_evidence + rule.counterexamples}
             direction = next((item.outcome for item in trials.values() if item.outcome != "tied"), "tied")
             support = [e for e in trials.values() if e.outcome == direction]
-            counter = [e for e in trials.values() if e.outcome != direction]
+            counter = [e for e in trials.values() if e.outcome not in (direction, "tied")]
             partitions = {e.partition_sha256 for e in support if e.partition_sha256}
             seeds = {e.seed for e in support if e.seed is not None}
             repeated = len(partitions) >= 2 or (single and len(partitions) == 1 and len(seeds) >= 2)
             status = "mixed" if counter else "corroborated" if repeated and direction != "tied" else "provisional"
+            if direction != "tied":
+                support.extend(e for e in trials.values() if e.outcome == "tied")
             labels = {old.quality, entry.quality}
             merged[key] = old.model_copy(update=dict(
                 conditions=dict(conditions, policy_versions=sorted(versions - {None}), single_outer=single),

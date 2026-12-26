@@ -520,59 +520,10 @@ def proposer_memory(entries, suite):
     return items
 
 
-def propose_with_llm(
-    report: DiagnosticReport,
-    suite,
-    parent: OptimizerPolicy,
-    criteria,
-    history=(),
-    *,
-    sim_ledger=(),
-    trace_rows=(),
-    study_memory=None,
-    trajectory_diagnosis=None,
-    inherited_task=False,
-    proposer_model: Optional[str] = None,
-    proposer_base_url: Optional[str] = None,
-    llm_callable: Optional[Callable[[List[Dict[str, str]], int], str]] = None,
-    max_retries: int = 2,
-    round_candidates=(),
-    audit=None,
-    max_policy_edits: Optional[int] = DEFAULT_MAX_POLICY_EDITS,
-    llm_log=None,
-    llm_context=None,
-    gated_po_count=None,
-    gated_memory=None,
-    failure_rows=None,
-    targeted=False,
-    full_turns=False,
-    search_states=(),
-):
-    """Generate a validated PolicyPatch using an LLM Proposer grounded in diagnostics, traces, and SIM ledger."""
-    from .strategy import PolicyPatch
-    from .crr import NOISE_FACTOR, idle
-
-    suite_hash = digest_json(suite.model_dump(mode="json"))
-    scope = {
-        "task": suite.task, "dataset": suite.dataset, "city": suite.city,
-        "model": suite.model, "metric": suite.metric_name, "higher_is_better": suite.higher_is_better,
-    }
-    scoped_findings = [
-        entry for entry in report.findings
-        if entry.scope.model_dump() == scope
-    ]
-    if targeted:
-        scoped_findings = supported_findings(scoped_findings)
-    findings_to_show = scoped_findings[:6]
-
-    relevant_history = [item for item in history if item.get("selection_suite_sha256") == suite_hash]
-    feedback = relevant_history[-1] if relevant_history else None
-    relevant_ledger = [
-        entry for entry in sim_ledger
-        if (entry.get("eval_context") or {}).get("selection_suite_sha256") in (None, suite_hash)
-    ]
-    tried_fps = _collect_tried_fingerprints(parent, relevant_history, relevant_ledger, suite_hash)
-    round_fps = {policy_fingerprint(patch.changes) for patch in round_candidates}
+def _legacy_prompt(suite, scope, parent, criteria, trace_rows, failure_rows, full_turns, targeted,
+                   gated_memory, gated_po_count, max_policy_edits, findings_to_show, relevant_ledger,
+                   search_states, inherited_task, sim_ledger, trajectory_diagnosis, study_memory,
+                   round_candidates, llm_context, limits):
     trace_rows = [row for row in trace_rows or () if row.get("suite_purpose") == "diagnosis"
                   and row.get("scope", scope) == scope
                   and row.get("policy_version", parent.policy_version) == parent.policy_version]
@@ -608,8 +559,8 @@ def propose_with_llm(
         },
         "selector_criteria": {
             "competition": "highest mean paired gain, above zero",
-            "recheck": "mean paired gain above zero on three new seeds",
-            "both_cohorts": f"mean paired gain above {NOISE_FACTOR} standard errors over all six pairs",
+            "recheck": "positive mean gain, changed edits and wins >= losses on three new seeds",
+            "both_cohorts": "wins > losses over all six pairs, ties neutral",
         } if full_turns else criteria.model_dump(mode="json"),
         "max_changed_fields": max_policy_edits,
         "current_active_policy": policy_body(parent),
@@ -731,19 +682,13 @@ Use only inner signals. Example syntax: {"rules":[{"id":"switch","priority":5,"c
 "parameter_selection":"untried_categories","max_changes":1}}]}. Preserve useful existing rules.
 All valid candidates compete in complete searches against one shared reference on matched seeds.
 The highest mean gain advances to independent paired validation against one reference on three new seeds.
-RC requires a positive mean gain on the new seeds, a mean gain over all six competition and recheck pairs
-above two standard errors, and at least one changed sequence of effective edits. Use rc_summary and the paired gains to distinguish these conditions.
+RC requires positive mean gain and wins >= losses on the new seeds, wins > losses across all six pairs,
+and at least one changed sequence of effective edits on new seeds. Ties are neutral. Inspect rc_summary.
 Use round_results and actual edits to distinguish sampling variation from repeated improvements.
 A snippet with gain_over_best_so_far at or below zero spent a trial without improving the search, even when it beat
 the baseline. It can be cited as a failure. acceptance_status not_confirmed marks a runner-up with positive gain. It may be proposed again.
 Avoid repeating candidates marked not_improved."""
         messages[0]["content"] += "\nRule schema: " + compact_json(SearchRule.model_json_schema())
-    model = proposer_model or suite.llm_model
-
-    body = dict(suite.llm_extra_body) if model == suite.llm_model else {}
-    if "token_budget" in suite.llm_extra_body:
-        body["token_budget"] = suite.llm_extra_body["token_budget"]
-    limits = TokenBudget.from_options(body)
     detail = user_payload.get("trajectory_diagnosis", {}).get("summary")
     if detail and estimate(messages) > min(limits.proposer_input_target, limits.context_window - limits.proposer_max_tokens):
         user_payload["trajectory_diagnosis"]["summary"] = pack_decisions(detail)
@@ -764,6 +709,89 @@ Avoid repeating candidates marked not_improved."""
                 "ONE targeted, testable Harness policy update", "ONE coherent search policy").replace(
                 "- Test ONE mechanism. Justify how each changed field contributes to it. A combined result cannot isolate individual field effects.",
                 "- Explain how the edits work together.") + ROLE_TASKS[role]
+    return messages, snippets, can_toggle
+
+
+def propose_with_llm(
+    report: DiagnosticReport,
+    suite,
+    parent: OptimizerPolicy,
+    criteria,
+    history=(),
+    *,
+    sim_ledger=(),
+    trace_rows=(),
+    study_memory=None,
+    trajectory_diagnosis=None,
+    inherited_task=False,
+    proposer_model: Optional[str] = None,
+    proposer_base_url: Optional[str] = None,
+    llm_callable: Optional[Callable[[List[Dict[str, str]], int], str]] = None,
+    max_retries: int = 2,
+    round_candidates=(),
+    audit=None,
+    max_policy_edits: Optional[int] = DEFAULT_MAX_POLICY_EDITS,
+    llm_log=None,
+    llm_context=None,
+    gated_po_count=None,
+    gated_memory=None,
+    failure_rows=None,
+    targeted=False,
+    full_turns=False,
+    search_states=(),
+    policy_evidence=None,
+):
+    """Generate a validated PolicyPatch using an LLM Proposer grounded in diagnostics, traces, and SIM ledger."""
+    from .strategy import PolicyPatch
+    from .crr import idle
+
+    suite_hash = digest_json(suite.model_dump(mode="json"))
+    scope = {
+        "task": suite.task, "dataset": suite.dataset, "city": suite.city,
+        "model": suite.model, "metric": suite.metric_name, "higher_is_better": suite.higher_is_better,
+    }
+    scoped_findings = [
+        entry for entry in report.findings
+        if entry.scope.model_dump() == scope
+    ]
+    if targeted:
+        scoped_findings = supported_findings(scoped_findings)
+    findings_to_show = scoped_findings[:6]
+
+    relevant_history = [item for item in history if item.get("selection_suite_sha256") == suite_hash]
+    feedback = relevant_history[-1] if relevant_history else None
+    relevant_ledger = [
+        entry for entry in sim_ledger
+        if (entry.get("eval_context") or {}).get("selection_suite_sha256") in (None, suite_hash)
+    ]
+    tried_fps = _collect_tried_fingerprints(parent, relevant_history, relevant_ledger, suite_hash)
+    round_fps = {policy_fingerprint(patch.changes) for patch in round_candidates}
+    model = proposer_model or suite.llm_model
+
+    body = dict(suite.llm_extra_body) if model == suite.llm_model else {}
+    if "token_budget" in suite.llm_extra_body:
+        body["token_budget"] = suite.llm_extra_body["token_budget"]
+    limits = TokenBudget.from_options(body)
+    if policy_evidence is not None:
+        from .policy_evidence import learner_messages, citation_error, search_policy, ROLES
+        if not (targeted and full_turns and suite.mode == "po"):
+            raise ValueError("Abstract evidence requires targeted PO competition.")
+        role = tuple(ROLES)[(llm_context or {}).get("slot", 1) - 1]
+        outcomes = [dict(policy=search_policy(e.get("candidate_policy") or {}),
+                         status=e["observed_outcome"].get("acceptance_status"),
+                         gain=e["observed_outcome"].get("mean_validation_gain"))
+                    for e in relevant_ledger[-8:] if e.get("observed_outcome")]
+        task = dict(**scope, turns=suite.budget.stage_turns, categories=list(model_parameter_groups(suite.model)))
+        trajectory_audit = {}
+        messages, visible_ids = learner_messages(policy_evidence, parent, round_candidates,
+                                                task, role, limits, outcomes, audit=trajectory_audit)
+        snippets, scoped_findings, can_toggle = [], [], False
+    else:
+        messages, snippets, can_toggle = _legacy_prompt(
+            suite, scope, parent, criteria, trace_rows, failure_rows, full_turns, targeted,
+            gated_memory, gated_po_count, max_policy_edits, findings_to_show, relevant_ledger,
+            search_states, inherited_task, sim_ledger, trajectory_diagnosis, study_memory,
+            round_candidates, llm_context, limits)
     original = messages[:]
     retry_reason = None
     for attempt in range(max_retries + 1):
@@ -779,6 +807,8 @@ Avoid repeating candidates marked not_improved."""
         parsed = extract_json_object(raw_reply)
         review = {"attempt": attempt + 1, "proposal": parsed or raw_reply}
         if audit is not None:
+            if policy_evidence is not None:
+                review["trajectory_input"] = dict(trajectory_audit, input_tokens=estimate(messages))
             audit.append(review)
         if isinstance(raw_reply, str) and raw_reply.startswith("Truncated response"):
             retry_reason = "Output truncated"
@@ -807,19 +837,24 @@ Avoid repeating candidates marked not_improved."""
                 choice = parsed.get("decision")
                 cited_finding, idx = read_citation(parsed, scoped_findings, snippets)
                 behavior = parsed.get("target_behavior")
-                if choice in ("KEEP_POLICY", "COLLECT_EVIDENCE") and rationale and changes in (None, {}):
+                if policy_evidence is None and choice in ("KEEP_POLICY", "COLLECT_EVIDENCE") and rationale and changes in (None, {}):
                     review["status"] = choice
                     return choice
                 missing = []
                 if choice != "PROPOSE":
-                    missing.append('Set decision to "PROPOSE", "KEEP_POLICY" or "COLLECT_EVIDENCE".')
+                    missing.append('This slot requires decision="PROPOSE". Submit a distinct testable search strategy.'
+                                   if policy_evidence is not None else
+                                   'Set decision to "PROPOSE", "KEEP_POLICY" or "COLLECT_EVIDENCE".')
                 required = ("problem", "supporting_evidence", "counterexamples", "preserve_behavior",
                             "causal_hypothesis", "trigger_condition", "expected_behavior_change", "potential_risk")
                 absent = [k for k in required if not isinstance(behavior, dict)
                           or not isinstance(behavior.get(k), str) or not behavior[k].strip()]
                 if absent:
                     missing.append("Supply nonempty text in target_behavior for: " + ", ".join(absent))
-                if cited_finding is None and idx is None:
+                if policy_evidence is not None:
+                    if issue := citation_error(parsed, visible_ids):
+                        missing.append(issue)
+                elif cited_finding is None and idx is None:
                     missing.append(
                         "No valid citation. Use one diagnostic_id from "
                         f"{[f.diagnostic_id for f in scoped_findings]} or one failure_index from {list(range(len(snippets)))}.")
@@ -856,6 +891,10 @@ Avoid repeating candidates marked not_improved."""
                     error_msg = f"Proposed policy failed schema validation: {exc.errors()[0].get('msg', str(exc))}"
                 else:
                     cand_fp = policy_fingerprint(preview)
+                    invalid = conditional_error(parent, preview, suite, full_turns)
+                    if policy_evidence is not None and not invalid:
+                        from .crr import replay_summary
+                        review["rule_replay"] = replay_summary(parent, preview, search_states, suite.higher_is_better)
                     if blocked := violations(preview):
                         error_msg = (f"Hardcoded hyperparameters in {blocked}. Remove fixed values, ranges "
                                      "and schedules. Describe feedback-dependent search rules instead.")
@@ -868,9 +907,9 @@ Avoid repeating candidates marked not_improved."""
                     elif max_policy_edits is not None and len(policy_diff(parent, preview)) > max_policy_edits:
                         error_msg = (f"The proposal changes {len(policy_diff(parent, preview))} policy fields; "
                                      f"at most {max_policy_edits} are allowed so the effect stays attributable.")
-                    elif issue := conditional_error(parent, preview, suite, full_turns):
-                        error_msg = issue
-                    elif idle(parent, preview, search_states):
+                    elif invalid:
+                        error_msg = invalid
+                    elif policy_evidence is None and idle(parent, preview, search_states):
                         error_msg = ("Replayed on the decisions of the latest ordinary searches, the proposal changes none "
                                      "of them. Either no condition matches an entry of latest_search_states, the matching rule "
                                      "leaves no permitted edit, or it permits the edit already made there. "
@@ -911,6 +950,8 @@ Avoid repeating candidates marked not_improved."""
                                 "proposer_model": model,
                                 "policy_diff": actual_diff,
                                 **({"target_behavior": behavior, "failure_index": idx} if targeted else {}),
+                                **({"evidence_ids": parsed["evidence_ids"],
+                                    "counterexample_ids": parsed["counterexample_ids"]} if policy_evidence is not None else {}),
                                 "sim_ledger_size": len(relevant_ledger),
                                 "trace_snippets_count": len(snippets),
                                 "cited_diagnostic_id": diagnostic_id,
@@ -922,7 +963,7 @@ Avoid repeating candidates marked not_improved."""
                         )
         review.update(status="screened_out", reason=error_msg)
         messages = original[:]
-        if parsed and len(raw_reply) <= 8000:
+        if policy_evidence is None and parsed and len(raw_reply) <= 8000:
             messages.append({"role": "assistant", "content": raw_reply})
         messages.append({
             "role": "user",

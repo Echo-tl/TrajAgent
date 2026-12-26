@@ -26,7 +26,7 @@ def test_text_call_without_arguments_wrapper():
     assert parse_text_call('{"tool": "finish_stage", "experience_ids": ["e"]}') == ("finish_stage", {})
 
 
-def test_acceptance_needs_new_seed_gain_and_six_search_significance():
+def test_acceptance_needs_new_seed_gain_and_consistent_paired_wins():
     def cohort(values, edit):
         return [dict(seed=i, status="done", validation=v, training_failures=0, partition_sha256="p",
                      baseline_weights_sha256="w", baseline_validation=1, run_dir="test",
@@ -41,8 +41,11 @@ def test_acceptance_needs_new_seed_gain_and_six_search_significance():
 
     # Never lost, but the condition was not reached on half of the seeds.
     assert judge([.10, 0, .13], [0, .15, 0])
-    # One lucky seed does not make a policy.
-    assert not judge([.011, 0, 0], [.038, .001, 0])
+    # Sparse improvements can pass even below two standard errors.
+    assert judge([.011, 0, 0], [.038, .001, 0])
+    assert judge([1, 0, 0], [2, -1, 0])
+    assert not judge([3, -1, -1], [2, 1, -1])  # 3 wins, 3 losses overall
+    assert not judge([1, 1, 1], [3, -1, -1])  # positive mean, losing recheck
     assert judge([15, 12, 9], [10, 14, 8]) and judge([-15, -12, -9], [-10, -14, -8], sign=-1)
     # A gain in the competition must repeat on new seeds.
     assert not judge([15, 12, 9], [0, 0, 0]) and not judge([15, 12, 9], [1, 1, -3])
@@ -146,6 +149,138 @@ def study(tmp_path, monkeypatch):
     run.diagnoses = diagnoses
     run.trained, run.proposals, run.root = trained, proposals, tmp_path
     return run
+
+
+def test_v1_competition_then_writeback_and_final(study, monkeypatch):
+    from types import SimpleNamespace
+    from traj_rsi import final
+    from harness.policy_registry import read_json
+
+    def propose(messages, **kwargs):
+        payload = json.loads(messages[1]["content"])
+        study.proposals.append(payload)
+        examples = payload["config_examples"]
+        assert "learning_rate" in examples["selected_by_inner"][0]["selected_parameters"]
+        assert examples["best_observed"] == examples["selected_by_inner"][0]
+        if kwargs["context"]["round"] > 1:
+            assert examples["positive_edits"]
+        steps = [step for card in payload["trajectories"] for step in card["decisions"]]
+        assert all("reason" in step for step in steps)
+        assert any(step["reason"] == f"Test rate for stability on turn {step['turn']}." for step in steps)
+        space = payload["parameter_space"]
+        assert "learning_rate" in space["tunable"]
+        assert {"dividend": "hidden_size", "divisor": "num_attention_heads"} in space["divisibility"]
+        assert "gated_long_term_memory" not in payload
+        ctx = kwargs["context"]
+        slot, attempt = ctx["slot"], ctx["attempt"]
+        assert payload["role"] == ("repair", "success", "explore")[slot - 1]
+        assert len(payload["other_candidates"]) <= slot - 1
+        if slot != 1 and (ctx["round"] == 2 or attempt == 1):
+            return json.dumps(dict(decision="KEEP_POLICY", rationale="no further evidence"))
+        rule = dict(id="lower", priority=5, condition={"all": [dict(field="turn", operator="==", value=ctx["round"] + 1)]},
+                    action=dict(category="optimization", max_changes=1))
+        behavior = {k: "observed" for k in ("problem", "supporting_evidence", "counterexamples",
+                    "preserve_behavior", "causal_hypothesis", "trigger_condition", "expected_behavior_change",
+                    "potential_risk", "falsification")}
+        changes = {"rules": [rule]} if attempt != 1 else {"system_guidance": "retrieve the best configuration"}
+        if slot == 2:
+            changes = dict(parameter_priority={"initial": ["optimization"]},
+                           search_strategy={"initial": "explore"}, parent_overrides={"improving": "best_overall"},
+                           failure_recovery={"trigger_after": 2, "action": "switch_parameter"},
+                           max_effective_changes={"initial": 2}, po_parent_mode="fixed_baseline",
+                           system_guidance="Explore independent directions early.",
+                           tool_description_hint="Explain the intended gain.")
+        if slot == 3 and attempt == 3:
+            changes = {"rules": [dict(rule, id="unused", condition={
+                "all": [dict(field="same_category_streak", operator="==", value=3)]})]}
+        cited = "fake" if slot == 1 and attempt == 2 else payload["trajectories"][0]["decisions"][0]["id"]
+        return json.dumps(dict(decision="PROPOSE", rationale="r", expected_effect="gain",
+                               target_behavior=behavior, changes=changes, evidence_ids=[cited],
+                               counterexample_ids=[]))
+
+    monkeypatch.setattr("traj_rsi.proposer.call_proposer_llm", propose)
+    inner = cli.OpenAICompatibleProvider.complete
+    def cite(self, messages, tools, turn, timeout):
+        call = inner(self, messages, tools, turn, timeout)
+        if call.name == "try_parameters" and call.arguments:
+            items = json.loads(messages[-1]["content"]).get("retrieved_experience", {}).get("items", [])
+            if items:
+                call.arguments["experience_ids"] = [i["experience_id"] for i in items]
+        return call
+    monkeypatch.setattr(cli.OpenAICompatibleProvider, "complete", cite)
+    code, path, summary = study(None, "--trajectory-policy", "--rounds", "2")
+    assert code == 0 and not study.diagnoses
+    first = read_json(path.parent / "policy_evidence_round_1.json")
+    assert len(first["contrasts"]) == 6
+    assert sum(d["assigned"] for c in first["trajectories"] for d in c["decisions"]) == 6
+    assert first["trajectories"][0]["decisions"][0]["state"]["turn"] == 1
+    decision, second = summary["rounds"]
+    assert second["acceptance_status"] == "rejected"
+    audit = read_json(path.parent / "round-01-candidates.json")
+    assert audit["valid_candidates"] == len(decision["competition"]) == 3
+    repair, success, explore = audit["candidates"]
+    feedback = audit["hypothesis_feedback"]
+    assert [len(f["competition"]) for f in feedback] == [3, 3, 3]
+    assert [len(f["recheck"]) for f in feedback] == [3, 0, 0]
+    turn = feedback[0]["competition"][0]["observations"][1]
+    assert turn["opportunity"] == ["lower"] and turn["fired"] == "lower" and turn["changed"]
+    assert all(not o["opportunity"] for pair in feedback[2]["competition"] for o in pair["observations"])
+    assert len(audit["replay_overlap"]) == 6
+    assert any(len(p["replay_overlap"]) == 3 for p in study.proposals)
+    previous = study.proposals[-1]["hypothesis_feedback"]
+    assert previous[0]["hypothesis"]["causal_hypothesis"] == "observed"
+    assert previous[0]["competition"][0]["events"][0]["id"] == turn["id"]
+    assert previous[0]["recheck"][0]["gain"] == feedback[0]["recheck"][0]["gain"]
+    attempts = repair["attempts"]
+    assert "retrieval instructions" in attempts[0]["reason"]
+    assert "requires decision" in success["attempts"][0]["reason"]
+    assert "already exists" in explore["attempts"][1]["reason"]
+    assert explore["attempts"][2]["rule_replay"]["changed_contexts"] == 0
+    assert read_json(path.parent / "round-02-candidates.json")["valid_candidates"] == 1
+    assert [a["status"] for a in attempts] == ["screened_out", "screened_out", "valid"]
+    assert attempts[-1]["rule_replay"]["excluded_edits"] == 3
+    assert decision["acceptance_status"] == "accepted"
+    assert decision["experience_writeback"]["status"] == "written"
+    assert any(c["role"] == "recheck_candidate" for c in study.proposals[-1]["trajectories"])
+    reports = list((path.parent / "searches").rglob("report.json"))
+    initial, pair = summary["memory_comparisons"]
+    bootstrap = summary["initial_writeback"]
+    assert bootstrap["source_runs"] == 9
+    assert initial["catalog_size"] == bootstrap["admitted"] > 0
+    assert initial["status"] == "paired" and initial["complete"]
+    assert all(a["injections"] for a in initial["activity"])
+    assert pair["status"] == "paired" and pair["complete"] and len(pair["pairs"]) == 3
+    assert [p["seed"] for p in pair["pairs"]] == [1003, 1004, 1005]
+    assert all(item["injections"] and item["cited_matches"] for item in pair["activity"])
+    shown = study.proposals[-1]["memory_effect"]["pairs"]
+    assert [(p["seed"], p["gain"]) for p in shown] == [(p["seed"], p["gain"]) for p in pair["pairs"]]
+    assert all(p["cited_matches"] and p["normal"] != p["reference"] for p in shown)
+    assert any(d["memory"]["injected"] for c in study.proposals[-1]["trajectories"]
+               if c["role"] == "normal" for d in c["decisions"])
+    assert sum(read_json(p)["role"] == "normal" for p in reports) == 2
+    for report in reports:
+        data = read_json(report)
+        assert data["experience_retrieval"] == (data["role"] == "normal")
+        assert all(bool(c["retrieval_hits"]) == data["experience_retrieval"] for c in data["cases"])
+    folder = next((study.root / "out").rglob("workflow.json")).parent
+    frozen = read_json(folder / "frozen_memory.json")["entries"]
+    assert any(e["usage"].get("direction_reliability", 0) > 0.5 for e in frozen)
+    assert any(e["usage"].get("paired_ties", 0) >= 3 and e["usage"]["paired_reliability"] == .5
+               for e in frozen)
+    np.savez(next(study.root.rglob("TrajBERT_porto_train.npz")).with_name("TrajBERT_porto_test.npz"),
+             traj=np.zeros((10, 2, 4)))
+    calls = []
+    run_suite = final.evaluate_suite
+    def sealed(options, policy):
+        calls.append((options.experience_retrieval, options.distilled_experiences))
+        report, root = run_suite(options, policy)
+        assert all(bool(c["retrieval_hits"]) == options.experience_retrieval for c in report["cases"])
+        return report, root
+    monkeypatch.setattr(final, "evaluate_suite", sealed)
+    result = final.evaluate(SimpleNamespace(workflow=folder / "workflow.json", data_root=study.root,
+                                            llm_base_url="http://x"))
+    assert set(result["scores"]) == set("ABCD")
+    assert calls == [(False, None)] * 2 + [(True, folder / "frozen_memory.json")] * 2
 
 
 def test_initial_exploration(study):

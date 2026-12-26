@@ -188,8 +188,11 @@ def test_behavioral_failure_gate_and_lesson(monkeypatch, tmp_path):
     pooled, = lessons.directional_rules(exact)
     assert not list(lessons.directional_rules(merge(distill([first, trial(1, .08, -.003)]))))
     assert not list(lessons.directional_rules(merge(distill([first, trial(2, .08, .003)]))))
-    assert not list(lessons.directional_rules(merge(distill(
-        [first, second, dict(trial(3, .06, 0), outcome="tied")], keep_ties=True))))
+    neutral = dict(trial(3, .06, 0), outcome="tied")
+    with_tie, = lessons.directional_rules(merge(distill([first, second, neutral], keep_ties=True)))
+    assert with_tie.prompt_item()["applicability_type"] == "directional"
+    assert with_tie.prompt_item()["direction"] == "negative"
+    assert with_tie.support_statistics()["independent_count"] == 3
     accepted, rejected = gate([*exact, pooled], llm_model=None, adaptive=True)
     assert accepted == [pooled] and len(rejected) == 2
 
@@ -231,6 +234,7 @@ def test_edit_that_agrees_across_parents_becomes_a_general_rule():
     assert not gate(exact, llm_model=exact[0].conditions["llm_model"])[0]
     rule, = general_rules(exact)
     assert gate([rule], llm_model=rule.conditions["llm_model"])[0] == [rule]
+    assert rule.applicability_type == "general" and rule.evidence_grade == "A"
     assert rule.action["directions"] == [dict(parameter="dropout", before=.1, direction="increase")]
     assert "parent_config_sha256" not in rule.conditions and len(rule.supporting_evidence) == 3
     # Two seeds, one opposite result, one parent only, or different values are not enough.
@@ -238,3 +242,38 @@ def test_edit_that_agrees_across_parents_becomes_a_general_rule():
     assert not list(general_rules(merge(distill([*rows, trial(4, .01, "d")]))))
     assert not list(general_rules(merge(distill([trial(s, -.02, "a") for s in (1, 2, 3)]))))
     assert not list(general_rules(merge(distill([*rows[:2], trial(3, -.01, "c", .3)]))))
+
+
+def test_neutral_is_measured_but_not_a_directional_vote():
+    from traj_rsi.writeback import merge
+
+    def rule(*values):
+        rows = [dict(observation(str(i), "same"), seed=i, single_outer=True, gain=g,
+                     outcome="improved" if g > 0 else "regressed" if g < 0 else "tied")
+                for i, g in enumerate(values)]
+        return distill(rows, keep_ties=True)
+
+    for sign, label in [(1, "positive"), (-1, "negative")]:
+        merged = merge(rule(0), rule(0, sign*.01, sign*.02))
+        accepted, rejected = gate(merged, llm_model=None)
+        assert not rejected and len(accepted) == 1
+        item = accepted[0].prompt_item()
+        assert item["direction"] == label and item["independent_count"] == 3
+        assert item["mean_support_gain"] == sign*.01
+    for values in [(0, 0, 0), (.01, 0, 0), (.01, .02, -.001)]:
+        assert not gate(rule(*values), llm_model=None)[0]
+
+
+def test_grade_recomputed_when_evidence_changes():
+    from traj_rsi.writeback import merge
+    archive = []
+    for seed, (gain, grade) in enumerate(zip([.01, .02, .015, 0, .012, -.001], "CBABAC")):
+        row = dict(observation(str(seed), "partition"), single_outer=True, seed=seed,
+                   gain=gain, outcome="improved" if gain > 0 else "regressed" if gain else "tied")
+        archive = merge(archive, distill([row], keep_ties=True))
+        accepted, rejected = gate(archive, llm_model=None)
+        assert archive[0].evidence_grade == grade
+        assert archive[0].applicability_type == "exact"
+        assert bool(accepted) == (grade != "C")
+        if rejected:
+            assert rejected[0]["evidence_grade"] == "C"

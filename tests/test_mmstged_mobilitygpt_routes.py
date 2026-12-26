@@ -69,7 +69,7 @@ def test_mmstged_catalog_selection_and_divisibility():
                 "higher_is_better": True,
             },
         }
-        assert validate_selection(catalog, payload, {"hidden_dim": 64, "num_heads": 4, "top_K": 10}).status == "runnable"
+        assert validate_selection(catalog, payload, {"hidden_dim": 256, "num_heads": 4, "top_K": 10}).status == "runnable"
 
     backend = MMSTGEDBackend(
         SimpleNamespace(
@@ -91,7 +91,7 @@ def test_mobilitygpt_catalog_selection_and_divisibility():
     for dataset, city in (("porto", "Porto"), ("chengdu", "Chengdu")):
         profile, model_profile = load_profile("Trajectory_Generation", dataset, "MobilityGPT", catalog, mode="po")
         assert profile["backend"] == "mobilitygpt"
-        assert profile["metric_name"] == "Acc@5"
+        assert profile["metric_name"] == "Acc@1"
         assert profile["higher_is_better"] is True
         payload = {
             "status": "runnable",
@@ -101,11 +101,11 @@ def test_mobilitygpt_catalog_selection_and_divisibility():
                 "city": city,
                 "model": "MobilityGPT",
                 "mode": "po",
-                "metric_name": "Acc@5",
+                "metric_name": "Acc@1",
                 "higher_is_better": True,
             },
         }
-        assert validate_selection(catalog, payload, {"n_embd": 64, "n_head": 4, "rcm_bias": 3.0}).status == "runnable"
+        assert validate_selection(catalog, payload, {"n_embd": 64, "n_head": 4, "dropout": 0.2}).status == "runnable"
 
     backend = MobilityGPTBackend(
         SimpleNamespace(
@@ -141,9 +141,8 @@ def test_mmstged_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
         "num_layers": 1,
         "num_heads": 4,
         "top_K": 5,
-        "macro_weight": 0.5,
         "coord_loss_weight": 0.2,
-        "dropout": 0.1,
+        "dropout": 0.5,
         "batch_size": 16,
         "lr": 0.005,
         "epochs": 2,
@@ -167,7 +166,9 @@ def test_mmstged_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
     val_metrics = json.loads((work / "validation.json").read_text(encoding="utf8"))
     split_info = json.loads((work / "split_info.json").read_text(encoding="utf8"))
     assert 0.0 <= val_metrics["Acc@1"] <= 1.0
-    assert val_metrics["Recall"] == val_metrics["Acc@1"]
+    assert 0.0 <= val_metrics["Recall"] <= 1.0
+    assert 0.0 <= val_metrics["Precision"] <= 1.0
+    assert 0.0 <= val_metrics["F1"] <= 1.0
     assert 0.0 <= val_metrics["Acc@5"] <= 1.0
     assert val_metrics["MAE"] >= 0.0
     assert split_info["epochs_run"] == 2
@@ -223,7 +224,6 @@ def test_mobilitygpt_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
         "n_head": 4,
         "n_layer": 2,
         "dropout": 0.1,
-        "rcm_bias": 2.0,
         "weight_decay": 0.01,
         "batch_size": 16,
         "lr": 0.005,
@@ -247,19 +247,20 @@ def test_mobilitygpt_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
 
     val_metrics = json.loads((work / "validation.json").read_text(encoding="utf8"))
     split_info = json.loads((work / "split_info.json").read_text(encoding="utf8"))
-    assert 0.0 <= val_metrics["Acc@5"] <= 1.0
     assert 0.0 <= val_metrics["Acc@1"] <= 1.0
+    assert 0.0 <= val_metrics["BranchAcc@1"] <= 1.0
+    assert 0.0 <= val_metrics["Acc@5"] <= 1.0
     assert 0.0 <= val_metrics["ValidRate"] <= 1.0
     assert split_info["epochs_run"] == 2
     assert (work / "weights.pt").is_file()
 
     outer_data = {**data, "validation_ids": [2006, 2007, 2008, 2009]}
     outer_metrics = score_saved(outer_data, cfg, "cpu", 0, work / "weights.pt", final=False)
-    assert 0.0 <= outer_metrics["Acc@5"] <= 1.0
+    assert 0.0 <= outer_metrics["Acc@1"] <= 1.0
 
     final_data = {**data, "files": {**files, "test": str(root / "test.npy")}}
     test_metrics = score_saved(final_data, cfg, "cpu", 0, work / "weights.pt", final=True)
-    assert 0.0 <= test_metrics["Acc@5"] <= 1.0
+    assert 0.0 <= test_metrics["Acc@1"] <= 1.0
 
     task = TaskSpec(
         model="MobilityGPT",
@@ -267,7 +268,7 @@ def test_mobilitygpt_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
         city="Porto",
         task="Trajectory_Generation",
         mode="po",
-        metric_name="Acc@5",
+        metric_name="Acc@1",
         higher_is_better=True,
     )
     args = SimpleNamespace(

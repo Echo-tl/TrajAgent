@@ -101,11 +101,13 @@ def distill(rows, quality_by_experience=None, *, keep_ties=False):
             row["partition_sha256"] for row in outcomes[label] if row["partition_sha256"]
         }))
         support = outcomes[direction]
-        counter = [row for label, matches in outcomes.items() if label != direction for row in matches]
+        counter = [row for label, matches in outcomes.items() if label not in (direction, "tied") for row in matches]
         partitions = {row["partition_sha256"] for row in support if row["partition_sha256"]}
         seeds = {row["seed"] for row in support if row.get("single_outer") and row.get("seed") is not None}
         repeated = len(partitions) >= 2 or (len(partitions) == 1 and len(seeds) >= 2)
         status = "mixed" if counter else "corroborated" if repeated and direction != "tied" else "provisional"
+        if direction != "tied":
+            support = support + outcomes["tied"]
         contrasts = {}
         for row, _, _ in items:
             for peer, peer_id in siblings[row["run_id"], row["stage"], row["parent_exp_id"]]:

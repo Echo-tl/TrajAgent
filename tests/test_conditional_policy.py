@@ -141,7 +141,7 @@ def test_four_turn_run(tmp_path, monkeypatch):
                          suite_purpose="diagnosis", seed=n, partition_sha256=str(n),
                          outcome="improved", validation_gain=.1) for n in range(i+1)]
         entries.append(dict(experience_id=f"rule-{i}", scope=scope, stage="optimize_po", rule="use evidence",
-                            conditions={}, action={"changes": [{"parameter":"batch_size","before":32 if i==0 else 99}]},
+                            conditions={}, action={"changes": [{"parameter":"batch_size","before":32 if i==0 else 99, "after":128}]},
                             supporting_evidence=evidence, counterexamples=[], contrasts=[], supporting_partitions=i+1,
                             validation_status="corroborated", confidence="moderate", quality="helpful"))
     path = tmp_path / "memory.json"
@@ -168,7 +168,28 @@ def test_four_turn_run(tmp_path, monkeypatch):
     ranked = catalog.retrieve(current, triggers=("initial",), best_config={"batch_size": 64},
                               tested=[{"batch_size": 32}])
     assert ranked[0].experience_id == "rule-2"
-    assert len(ranked) == 3
+    assert len(ranked) == 1
+    current.turn = 2
+    current.turns_remaining = 3
+    current.gain_from_best = current.gain_from_parent = 0
+    current.problem_type = "continue"
+    ranked = catalog.retrieve(current, triggers=(), parent_config={"batch_size": 32},
+                              best_config={"batch_size": 64})
+    assert ranked == [catalog.distilled[0]]
+    assert not catalog.retrieve(current, triggers=(), parent_config={"batch_size": 32},
+                                tested=[{"batch_size": 128}])
+    general = catalog.distilled[0].model_copy(update={"action": {
+        "directions": [dict(parameter="batch_size", before=32, direction="increase")],
+        "tested_changes": [catalog.distilled[0].action["changes"]]}})
+    strong = general.model_copy(update=dict(experience_id="better", usage={"paired_reliability": .75}))
+    weak = general.model_copy(update=dict(experience_id="weaker", usage={"paired_reliability": .25}))
+    catalog.distilled = [weak, strong]
+    assert catalog.retrieve(current, triggers=(), parent_config={"batch_size": 32}) == [strong, weak]
+    catalog.distilled = [general]
+    assert general.action_type() == "general"
+    assert catalog.retrieve(current, triggers=(), parent_config={"batch_size": 32}) == [general]
+    assert not catalog.retrieve(current, triggers=(), parent_config={"batch_size": 32},
+                                tested=[{"batch_size": 128}])
     assert items[0]["action"]["changes"][0]["before"] == 32
     assert items[-1]["support_count"] == 6 and items[-1]["direction"] == "positive"
     assert items[-1]["quality"] == "helpful" and items[-1]["mean_support_gain"] == .1
@@ -176,7 +197,7 @@ def test_four_turn_run(tmp_path, monkeypatch):
     p = policy(parameter_priority={"initial":["optimization"], "improving":["training"]},
                search_strategy={"improving":"local_refine"}, max_effective_changes={"regressing":1},
                failure_recovery={"trigger_after":1,"action":"revert_best"},
-               experience_top_k=0, retrieval_triggers=[], experience_selection_mode="reliability_first")
+               retrieval_triggers=[], experience_selection_mode="reliability_first")
     config = RunConfig(python=Path(sys.executable), formatted_input=tmp_path / "mock.csv", runs_dir=tmp_path,
                        stage_turns=4, policy=p, fixed_partition=suite.cases[0].partition,
                        distilled_experiences=path, experience_retrieval=True)
@@ -197,7 +218,8 @@ def test_four_turn_run(tmp_path, monkeypatch):
     assert trial["gain_vs_previous_best"] == pytest.approx(-.2)
     assert second["parameter_priority"] == ["training"]
     items = first["retrieved_experience"]["items"]
-    assert len(items) == 6 and items[0]["experience_id"] == "rule-0"
+    assert second["retrieved_experience"]["trigger"] == "improving"
+    assert len(items) == 1 and items[0]["experience_id"] == "rule-0"
     assert second["po_parent_exp_id"] == third["po_parent_exp_id"] == "exp-002"
     assert third["po_decision"]["action"] == "revert_best"
     assert last["observations"][-1]["error_type"] == "po_change_limit"
@@ -339,3 +361,29 @@ def test_inner_search_lower_is_better(tmp_path):
     assert summary["trials"][-1]["gain_vs_previous_best"] == -2
     assert "999" not in json.dumps(summary)
     assert "trans_attention_head" in summary["constraint"]
+
+
+def test_soft_role_retention_and_pairing(monkeypatch):
+    from types import SimpleNamespace
+    from traj_rsi import policy_evidence as pe
+
+    def card(i, gain, edit):
+        d = dict(id=f"T{i}.1", edits=[[edit, "increase"]], outer_parent=gain,
+                 state={}, memory=dict(enabled=False))
+        return dict(id=i, round=int(i >= 5), role="reference" if i == 5 else "normal" if i == 6 else "candidate",
+                    active=i == 5, decisions=[d], final_gain=gain)
+
+    cards = [card(1, -1, "a"), card(2, 1, "a"), card(3, 0, "b"), card(4, 0, "a"),
+             card(5, 0, "a"), card(6, 0, "a")]
+    evidence = dict(trajectories=cards, contrasts=[dict(reference=4, branch=5)])
+    monkeypatch.setattr(pe, "estimate", lambda msgs: len(json.loads(msgs[1]["content"])["trajectories"]))
+
+    def selected(role, budget):
+        limits = SimpleNamespace(proposer_input_target=budget, context_window=100, proposer_max_tokens=1)
+        _, ids = pe.learner_messages(evidence, policy(), [], {}, role, limits, [])
+        return ids
+
+    for i, role in enumerate(["repair", "success", "explore"], 1):
+        assert len(selected(role, 6)) == 6
+        assert selected(role, 4) == {f"T{j}.1" for j in [i, 4, 5, 6]}
+    assert len(selected("repair", 5)) == 5

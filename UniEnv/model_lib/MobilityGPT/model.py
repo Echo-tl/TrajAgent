@@ -1,4 +1,4 @@
-"""Lightweight Decoder-only MobilityGPT (arXiv 2024 / IEEE T-ITS) with Road Connectivity Matrix (RCM) guidance.
+"""Lightweight Decoder-only MobilityGPT (arXiv 2024 / IEEE T-ITS) for road-network trajectory generation.
 
 Reference:
     Ammar Haydari, Dongjie Chen, Zhengfeng Lai, Michael Zhang, Chen-Nee Chuah.
@@ -7,16 +7,18 @@ Reference:
     Official repo: https://github.com/ammarhydr/MobilityGPT
 
 Design notes:
-    - Faithful compact GPT decoder architecture (default n_embd=64, n_head=4, n_layer=6).
-    - Uses Road Connectivity Matrix (RCM) sparse outgoing-neighbor bias during autoregressive
-      next-segment generation for high topological validity and low-variance AdamW + CE training.
+    - Faithful compact GPT decoder architecture matching official Table I defaults
+      (n_embd=64, n_head=4, n_layer=6, dropout=0.1) with weight-tied output head.
+    - Pure autoregressive next-segment prediction over the full road-segment vocabulary
+      without any unlearned additive RCM logit bias, so both next-segment accuracy (Acc@1)
+      and topological validity (ValidRate) reflect genuinely learned mobility dynamics.
 """
 import torch
 import torch.nn as nn
 
 
 class MobilityGPTModel(nn.Module):
-    """Compact causal Transformer decoder with sparse Road Connectivity Matrix (RCM) prior."""
+    """Compact causal Transformer decoder for autoregressive road-network trajectory modeling."""
 
     def __init__(
         self,
@@ -26,7 +28,6 @@ class MobilityGPTModel(nn.Module):
         n_head: int = 4,
         n_layer: int = 6,
         dropout: float = 0.1,
-        rcm_bias: float = 2.0,
         max_len: int = 320,
         num_days: int = 7,
         num_time_slots: int = 48,
@@ -36,7 +37,6 @@ class MobilityGPTModel(nn.Module):
             raise ValueError(f"n_embd ({n_embd}) must be divisible by n_head ({n_head}).")
         self.num_links = num_links
         self.vocab_size = num_links + 1  # 0 = pad, 1..num_links = road segments
-        self.rcm_bias = rcm_bias
         self.max_len = max_len
 
         self.tok_emb = nn.Embedding(self.vocab_size, n_embd, padding_idx=0)
@@ -57,7 +57,6 @@ class MobilityGPTModel(nn.Module):
         self.blocks = nn.TransformerEncoder(block, num_layers=n_layer, enable_nested_tensor=False)
         self.ln_f = nn.LayerNorm(n_embd)
         self.lm_head = nn.Linear(n_embd, self.vocab_size, bias=False)
-        # Weight tying + GPT-2 small-std init keeps initial logits bounded so RCM priors take effect cleanly
         nn.init.normal_(self.tok_emb.weight, mean=0.0, std=0.02)
         with torch.no_grad():
             self.tok_emb.weight[0].zero_()
@@ -79,8 +78,6 @@ class MobilityGPTModel(nn.Module):
         day_of_week: torch.Tensor,
         time_slot: torch.Tensor,
         pad_mask: torch.Tensor | None = None,
-        rcm_neighbors: torch.Tensor | None = None,
-        rcm_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -88,12 +85,10 @@ class MobilityGPTModel(nn.Module):
             day_of_week: (B,) departure day [0..6]
             time_slot: (B,) departure half-hour slot [0..47]
             pad_mask: (B, L) bool True at padding positions
-            rcm_neighbors: optional (B, L, K) outgoing connected road segment IDs from RCM
-            rcm_mask: optional (B, L, K) bool True for valid connected neighbors
         Returns:
             logits: (B, L, vocab_size)
         """
-        bs, seq_len = in_links.shape
+        _, seq_len = in_links.shape
         if seq_len > self.max_len:
             raise ValueError(f"Sequence length {seq_len} exceeds MobilityGPT max_len {self.max_len}.")
         positions = torch.arange(seq_len, device=in_links.device).unsqueeze(0)
@@ -101,12 +96,4 @@ class MobilityGPTModel(nn.Module):
         x = self.drop(self.tok_emb(in_links) + self.pos_emb(positions) + ctx)
         causal_mask = self._causal_mask(seq_len, in_links.device)
         h = self.ln_f(self.blocks(x, mask=causal_mask, src_key_padding_mask=pad_mask))
-        logits = self.lm_head(h)
-
-        if self.rcm_bias > 0.0 and rcm_neighbors is not None and rcm_mask is not None:
-            prior = torch.zeros_like(logits)
-            bonus = rcm_mask.to(logits.dtype) * self.rcm_bias
-            prior.scatter_add_(2, rcm_neighbors, bonus)
-            logits = logits + prior
-
-        return logits
+        return self.lm_head(h)

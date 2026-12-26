@@ -93,7 +93,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
             tool_description_hint="Change at most 2 correlated parameters.",
             include_previous_overrides=True,
             recent_trials_window=2,
-            experience_top_k=0,
+           
         )
         provider = StepProvider()
         with tempfile.TemporaryDirectory() as folder, patch.dict(
@@ -112,7 +112,7 @@ class LLMProposerAndHarnessPolicyTest(unittest.TestCase):
             self.assertEqual(ledger[1]["parent_exp_id"], "exp-001")
             self.assertEqual(ledger[2]["parent_exp_id"], "exp-002")
             self.assertEqual(ledger[2]["overrides"], {"learning_rate": 0.0005, "batch_size": 64, "dropout_p": 0.25})
-            # Verify prompt & tool description hooks + experience_top_k=0
+            # Verify prompt & tool description hooks
             self.assertIn("Prefer tuning learning_rate then dropout_p.", provider.seen_messages[0][0]["content"])
             po_tool = next(t for t in provider.seen_tools[0] if t["name"] == "try_parameters")
             self.assertIn("Change at most 2 correlated parameters.", po_tool["description"])

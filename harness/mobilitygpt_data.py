@@ -76,6 +76,7 @@ def build_rcm_state(
             emp_out[u][v] += 1
 
     rcm_neighbors = np.zeros((num_links + 1, MAX_RCM_NEIGHBORS), dtype=np.int64)
+    out_degree = np.zeros(num_links + 1, dtype=np.int64)
     for idx in range(1, num_links + 1):
         ordered: List[int] = []
         seen = set()
@@ -93,12 +94,14 @@ def build_rcm_state(
                     seen.add(nbr)
                     if len(ordered) >= MAX_RCM_NEIGHBORS:
                         break
+        out_degree[idx] = len(ordered)
         for k, nbr in enumerate(ordered):
             rcm_neighbors[idx, k] = nbr
 
     return {
         "num_links": num_links,
         "rcm_neighbors": rcm_neighbors,
+        "out_degree": out_degree,
     }
 
 

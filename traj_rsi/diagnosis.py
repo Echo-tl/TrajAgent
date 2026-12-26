@@ -86,7 +86,7 @@ def extract_run(root, case_id, version=None, provider_model=None, protocol=None,
                        if event["event"] == "decision_policy" and event.get("model")}
         if len(seen_models) == 1:
             provider_model = next(iter(seen_models))
-    contexts = {e["step_id"]: e["resolved"] for e in read_jsonl(root / "trace.jsonl")
+    contexts = {e["step_id"]: e for e in read_jsonl(root / "trace.jsonl")
                 if e["event"] == "policy_context" and e.get("resolved") and e.get("step_id")}
     for step in replay_run(root, case_id, None):
         recorded_before = step["recorded_state_before"] or {}
@@ -150,8 +150,14 @@ def extract_run(root, case_id, version=None, provider_model=None, protocol=None,
                     feedback_consistent=inner_outcome == outcome)
         recorded = step["recorded_retrieval"] or {}
         feedback = step["recorded_feedback"] or {}
-        resolved = contexts.get(step["step_id"], {})
+        context = contexts.get(step["step_id"], {})
+        resolved = context.get("resolved", {})
+        facts = context.get("rule_state", {}).get("facts", {})
         rows.append({
+            "decision_facts": facts,
+            "retrieval_enabled": context.get("retrieval_enabled"),
+            "parent_kind": ("best_config" if parent_id == context.get("best_parent_id") else
+                            "fixed_baseline" if parent_id == context.get("fixed_parent_id") else "other"),
             **{k: resolved[k] for k in ("rule_id", "skipped_rules") if k in resolved},
             "run_id": saved["run_id"], "case_id": case_id, "run_dir": str(root), "version": version,
             **{key: saved.get(key) for key in ("policy_version", "patch_id", "evaluation_id")},

@@ -119,14 +119,17 @@ def evaluate(args):
             or policies["frozen"].policy_version != result["active_policy"]):
         raise ValueError("Policy version mismatch.")
     memories = {key: snapshot(key + "_memory") for key in policies}
-    ablation = getattr(args, "ablation", False)
+    v1 = protocol.get("trajectory_policy") == "v1"
+    ablation = v1 or getattr(args, "ablation", False)
     arms = {"initial": ("initial", "initial"), "frozen": ("frozen", "initial")}
     if ablation:
         arms = {"A": ("initial", "initial"), "B": ("frozen", "initial"),
                 "C": ("initial", "frozen"), "D": ("frozen", "frozen")}
     same_policy = policies["initial"] == policies["frozen"]
     same_memory = ((memories["initial"] or {}).get("entries", []) == (memories["frozen"] or {}).get("entries", []))
-    if same_policy and (same_memory or not ablation):
+    if v1:
+        same_memory = not (memories["frozen"] or {}).get("entries")
+    if not v1 and same_policy and (same_memory or not ablation):
         print("Final evaluation skipped: the policy did not change"
               + (" and neither did the memory." if ablation else ". Use --ablation to test the memory."))
         return {"skipped": "unchanged_policy"}
@@ -150,6 +153,10 @@ def evaluate(args):
     output.mkdir(exist_ok=False)
     scores = {}
     plan = {arm: dict(policy=p, memory=m) for arm, (p, m) in arms.items()}
+    if v1:
+        for arm, item in plan.items():
+            item.update(memory="disabled" if arm in ("A", "B") else "frozen",
+                        experience_retrieval=arm in ("C", "D"))
     write_json(output / "plan.json", plan)
     for arm, (policy_key, memory_key) in arms.items():
         if arm in reused:
@@ -162,10 +169,13 @@ def evaluate(args):
             suite=folder / "final_suite.json", backend="real", data_root=args.data_root,
             gpu_id=protocol["device"], version=policy.policy_version, mock_fault=None,
             llm_model=suite.llm_model, llm_base_url=args.llm_base_url,
-            experience_retrieval=True, distilled_experiences=memory,
+            experience_retrieval=plan[arm].get("experience_retrieval", True),
+            distilled_experiences=None if v1 and arm in ("A", "B") else memory,
             compare_to=None, output_dir=output / arm, save_weights=True, sealed_final=True)
         report, directory = evaluate_suite(options, policy)
         cases = report["cases"]
+        if not options.experience_retrieval and any(c["retrieval_hits"] for c in cases):
+            raise ValueError("Unexpected retrieval in a memory-disabled final arm.")
         if (len(cases) != len(suite.cases) or any(c["status"] != "done" for c in cases)
                 or {c["seed"] for c in cases} != seeds
                 or held_out_hash() != test_hash):
