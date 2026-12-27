@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from eval_harness.suite import digest_json
 from harness.diagnostic_context import DiagnosticReport
 from harness.llm_provider import OUTER_WAITS, append_llm_call, create_with_fallback, load_dotenv_file, reply_record
-from harness.schemas import OptimizerPolicy, SearchRule, da_operator_names
+from harness.schemas import CATEGORY_SETS, PARAMETER_SETS, OptimizerPolicy, SearchRule, da_operator_names
 from harness.search_rules import OPS
 
 
@@ -108,6 +108,12 @@ def slot_role(slot):
 
 def policy_body(policy):
     data = policy.model_dump(mode="json") if isinstance(policy, OptimizerPolicy) else dict(policy)
+    if not isinstance(policy, OptimizerPolicy) and data.get("rules"):
+        # Older ledger entries omit newly defaulted rule fields. Preserve deduplication across versions.
+        try:
+            data["rules"] = [SearchRule.model_validate(r).model_dump(mode="json") for r in data["rules"]]
+        except (ValidationError, TypeError):
+            pass
     defaults = OptimizerPolicy(policy_version="defaults").model_dump(mode="json")
     return {field: data.get(field, defaults[field]) for field in EVOLVABLE_FIELDS}
 
@@ -184,10 +190,24 @@ def conditional_error(parent, candidate, suite, full_turns=False):
         if suite.mode != "po":
             return "Executable search rules require a PO-only study."
         groups = model_parameter_groups(suite.model)
+        space = load_catalog()["models"][suite.model]["parameters"]
+        names = {k for k, v in space.items() if v.get("tunable", True)}
         for rule in candidate.rules:
-            if rule.action.category and not groups.get(rule.action.category):
-                return f"Unavailable category in {rule.id}."
+            for action in (rule.action, *rule.fallback):
+                categories = set(action.required_categories + action.excluded_categories)
+                if action.category:
+                    categories.add(action.category)
+                if categories - groups.keys():
+                    return f"Unavailable category in {rule.id}."
+                if set(action.required_parameters + action.excluded_parameters) - names:
+                    return f"Unavailable parameter in {rule.id}."
             mode, tests = next(iter(rule.condition.items()))
+            for test in tests:
+                values = set(test.value if isinstance(test.value, tuple) else (test.value,))
+                if test.field in PARAMETER_SETS + ("last_parameter",) and values - names:
+                    return f"Unknown or fixed parameter in {rule.id}."
+                if test.field in CATEGORY_SETS + ("last_category",) and values - groups.keys():
+                    return f"Unavailable category in {rule.id}."
             timed = [c for c in tests if c.field in ("turn", "remaining_budget")]
             if timed and (mode == "all" or len(timed) == len(tests)):
                 check = all if mode == "all" else any
@@ -397,6 +417,8 @@ def call_proposer_llm(messages: List[Dict[str, str]], model: str, base_url: Opti
     load_dotenv_file()
     options = dict(extra_body or {})
     limits = TokenBudget.from_options(options)
+    if (context or {}).get("kind") == "policy_revision":
+        limits = limits.model_copy(update={"proposer_input_target": min(12000, limits.proposer_input_target)})
     options.pop("token_budget", None)
     options.pop("max_tokens", None)
     role = "diagnosis" if (context or {}).get("kind") in ("trajectory_diagnosis", "experience_synthesis") else "proposer"
@@ -739,6 +761,7 @@ def propose_with_llm(
     targeted=False,
     full_turns=False,
     search_states=(),
+    replay_states=None,
     policy_evidence=None,
 ):
     """Generate a validated PolicyPatch using an LLM Proposer grounded in diagnostics, traces, and SIM ledger."""
@@ -785,6 +808,8 @@ def propose_with_llm(
         trajectory_audit = {}
         messages, visible_ids = learner_messages(policy_evidence, parent, round_candidates,
                                                 task, role, limits, outcomes, audit=trajectory_audit)
+        replay_cohort = replay_states if replay_states is not None else search_states
+        replayable = {c.get("decision_id") for c in replay_cohort if not c.get("rule_state", {}).get("assigned")}
         snippets, scoped_findings, can_toggle = [], [], False
     else:
         messages, snippets, can_toggle = _legacy_prompt(
@@ -854,6 +879,13 @@ def propose_with_llm(
                 if policy_evidence is not None:
                     if issue := citation_error(parsed, visible_ids):
                         missing.append(issue)
+                    else:
+                        from .policy_replay import expectations
+                        try:
+                            predictions = expectations(parsed, visible_ids, policy_evidence["parameter_space"]["tunable"],
+                                                       replayable)
+                        except ValueError as exc:
+                            missing.append(str(exc)[:320])
                 elif cited_finding is None and idx is None:
                     missing.append(
                         "No valid citation. Use one diagnostic_id from "
@@ -919,6 +951,33 @@ def propose_with_llm(
                         error_msg = (f"The cited finding concerns module `{cited_finding.module}`; change at least one of "
                                      f"{sorted(MODULE_FIELDS[cited_finding.module])} or cite a different finding.")
                     else:
+                        revision_feedback = {}
+                        if policy_evidence is not None:
+                            from .policy_revision import revise
+
+                            def request_revision(prompt):
+                                if llm_callable is not None:
+                                    return llm_callable(prompt, attempt + 1)
+                                return call_proposer_llm(prompt, model=model, base_url=proposer_base_url,
+                                    temperature=0.2, log=llm_log, extra_body=body,
+                                    context={**(llm_context or {}), "kind": "policy_revision", "attempt": 1})
+
+                            preview, revision = revise(
+                                parent, preview, parsed, predictions, suite, role,
+                                replay_cohort,
+                                visible_ids, tried_fps | round_fps, max_policy_edits, request_revision,
+                                limits, policy_evidence["parameter_space"])
+                            review["execution_review"] = revision
+                            if "low_effect" in revision["final"]["issues"]:
+                                review.update(status="screened_out", reason="Repeated exposure without effective changes.")
+                                return None
+                            revision_feedback = dict(execution_expectations=predictions,
+                                execution_review={k: revision[k] for k in ("selected", "issues", "reason", "final")})
+                            if revision["selected"] == "revised":
+                                merged_data = preview.model_dump()
+                                rationale += " Revision: " + revision["reason"]
+                                review["draft_rule_replay"] = review["rule_replay"]
+                                review["rule_replay"] = replay_summary(parent, preview, search_states, suite.higher_is_better)
                         actual_diff = policy_diff(parent, preview)
                         # Only an explicitly cited finding counts as support; uncited edits carry none.
                         finding = cited_finding
@@ -949,6 +1008,7 @@ def propose_with_llm(
                                 **(feedback or {}),
                                 "proposer_model": model,
                                 "policy_diff": actual_diff,
+                                **revision_feedback,
                                 **({"target_behavior": behavior, "failure_index": idx} if targeted else {}),
                                 **({"evidence_ids": parsed["evidence_ids"],
                                     "counterexample_ids": parsed["counterexample_ids"]} if policy_evidence is not None else {}),

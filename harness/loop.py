@@ -106,12 +106,15 @@ class UnifiedAgentLoop:
         self.state.po_decision = None
         if before.stage == Stage.OPTIMIZE_PO:
             rule_state = snapshot(self.state, before)
+            rule_state["assigned"] = turn == 1 and self.initial_overrides is not None
+            self.state.po_rule_state = rule_state
+            rule_trace = []
             before = before.model_copy(update={"gain_from_parent": rule_state["facts"]["gain_from_parent"]})
             inputs = signals(before)
             decision = resolve(policy, **inputs)
             fixed_id = before.parent_exp_id
             if policy and policy.rules and not (turn == 1 and self.initial_overrides is not None):
-                decision = apply_rules(policy, decision, rule_state, fixed_id, before.best_exp_id)
+                decision = apply_rules(policy, decision, rule_state, fixed_id, before.best_exp_id, rule_trace)
             self.state.po_decision = decision
             parent_id = decision.get("rule_parent_id") or (
                 before.best_exp_id if decision["parent_mode"] == "best_overall" else fixed_id)
@@ -125,6 +128,7 @@ class UnifiedAgentLoop:
             tested = [c for c in configs.values() if c is not None]
             triggers = PO_MEMORY_TRIGGERS
             context = dict(signals=inputs, resolved=decision, parent_id=parent_id, rule_state=rule_state,
+                           rule_trace=rule_trace,
                            fixed_parent_id=fixed_id, best_parent_id=before.best_exp_id)
         assigned = turn == 1 and before.stage == Stage.OPTIMIZE_PO and self.initial_overrides is not None
         active = enabled and not assigned
@@ -143,6 +147,14 @@ class UnifiedAgentLoop:
         matched = distilled_trigger(before, triggers) if ids else None
         trigger = (matched or before.problem_type) if injected else None
         if context:
+            from .search_space import memory_bundles
+            bundles = memory_bundles(items, rule_state, parent_id, decision["limit"])
+            if bundles:
+                decision["memory_bundles"] = bundles
+            if turn == 1:
+                context["bundle_evidence"] = [
+                    {k: item.get(k) for k in ("source", "experience_id", "direction", "evidence_grade", "action")}
+                    for item in items if item.get("evidence_grade") == "A"]
             context.update(memory_trigger=matched, memory_mode="fixed", ranking_ids={"fixed": ids},
                            selected_ids=ids, eligible=audit.get("eligible", 0), retrieval_enabled=active,
                            repeated=before.repeated_action, error=before.last_error_type)
@@ -172,10 +184,15 @@ class UnifiedAgentLoop:
                 if tool["name"] == "try_parameters":
                     require_edit_reason(tool)
                     if decision["limit"] is not None:
-                        tool["description"] += f' Submit between 1 and {decision["limit"]} effective changes.'
+                        minimum = decision.get("requirements", {}).get("min_changes", 1)
+                        tool["description"] += f' Submit between {minimum} and {decision["limit"]} effective changes.'
+                        if bundles:
+                            tool["description"] += " Exception: one exact cited memory_bundles alternative."
                     if "allowed" in decision:
                         fields = tool["parameters"]["$defs"]["ModelOverrides"]["properties"]
                         for key in list(fields):
+                            if any(key in edit for edit in bundles.values()):
+                                continue
                             if key not in decision["allowed"]:
                                 del fields[key]
                             elif "choices" in decision["allowed"][key]:
@@ -212,6 +229,7 @@ class UnifiedAgentLoop:
             reason = pop_edit_reason(call.name, arguments)
             raw_citations = arguments.pop("experience_ids", None) if arguments is not None and injected else None
             reported = cited_ids(raw_citations, injected)
+            self.state.po_citations = reported
             self.state.trace("decision", turn=turn, snapshot_id=before.snapshot_id, tool=call.name,
                              arguments=arguments, source=call.source, reason=reason,
                              agent_report={"cited_experience_ids": reported, "raw_citations": raw_citations},

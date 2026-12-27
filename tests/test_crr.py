@@ -107,7 +107,7 @@ def study(tmp_path, monkeypatch):
         if context.get("po_decision", {}).get("rule_id") == "lower":
             return ToolCall("try_parameters", {"overrides": {"learning_rate": .0005}})
         rate = 0.0005 if GOOD in json.dumps(messages) else 0.0007
-        extra = [{}, {"dropout": .2}, {"dropout": .25}, {"batch_size": 128}, {"weight_decay": .001}, {"dropout": .3}]
+        extra = [{}, {"dropout": .2}, {"dropout": .15}, {"batch_size": 128}, {"weight_decay": .001}, {"dropout": .3}]
         return ToolCall("try_parameters", {"overrides": {"learning_rate": rate, **extra[turn - 1]},
                                           "reason": f"Test rate for stability on turn {turn}."})
 
@@ -196,6 +196,7 @@ def test_v1_competition_then_writeback_and_final(study, monkeypatch):
         cited = "fake" if slot == 1 and attempt == 2 else payload["trajectories"][0]["decisions"][0]["id"]
         return json.dumps(dict(decision="PROPOSE", rationale="r", expected_effect="gain",
                                target_behavior=behavior, changes=changes, evidence_ids=[cited],
+                               execution_expectations=[dict(evidence_id=cited, expected="untested")],
                                counterexample_ids=[]))
 
     monkeypatch.setattr("traj_rsi.proposer.call_proposer_llm", propose)
@@ -218,12 +219,16 @@ def test_v1_competition_then_writeback_and_final(study, monkeypatch):
     assert second["acceptance_status"] == "rejected"
     audit = read_json(path.parent / "round-01-candidates.json")
     assert audit["valid_candidates"] == len(decision["competition"]) == 3
+    assert audit["replay_states"] > 0
+    assert any(d["replayable"] for c in first["trajectories"] for d in c["decisions"])
     repair, success, explore = audit["candidates"]
     feedback = audit["hypothesis_feedback"]
     assert [len(f["competition"]) for f in feedback] == [3, 3, 3]
     assert [len(f["recheck"]) for f in feedback] == [3, 0, 0]
     turn = feedback[0]["competition"][0]["observations"][1]
     assert turn["opportunity"] == ["lower"] and turn["fired"] == "lower" and turn["changed"]
+    assert feedback[0]["competition_execution"]["rules"]["lower"]["fired"] == 3
+    assert feedback[0]["recheck_execution"]["rules"]["lower"]["fired"] == 3
     assert all(not o["opportunity"] for pair in feedback[2]["competition"] for o in pair["observations"])
     assert len(audit["replay_overlap"]) == 6
     assert any(len(p["replay_overlap"]) == 3 for p in study.proposals)

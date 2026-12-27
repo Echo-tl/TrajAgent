@@ -81,7 +81,7 @@ def permits(parent, policy, ctx):
     rule = applied(policy)
     return bool("allowed" in rule and edit["parent"] == rule["rule_parent_id"]
                 and (rule["limit"] is None or len(edit["changes"]) <= rule["limit"])
-                and valid_edit(rule["allowed"], edit["changes"]))
+                    and valid_edit(rule["allowed"], edit["changes"], rule.get("requirements")))
 
 
 def replay_summary(parent, candidate, states, higher_is_better):
@@ -110,7 +110,7 @@ def replay_summary(parent, candidate, states, higher_is_better):
         edit = ctx.get("edit")
         if edit and (edit["parent"] != parent_id or
                      (decision["limit"] is not None and len(edit["changes"]) > decision["limit"]) or
-                     (allowed and not valid_edit(allowed, edit["changes"]))):
+                     (allowed and not valid_edit(allowed, edit["changes"], decision.get("requirements")))):
             report["excluded_edits"] += 1
             delta = edit.get("validation_delta")
             if delta is not None and (delta if higher_is_better else -delta) > 0:

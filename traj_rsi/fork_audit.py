@@ -25,7 +25,7 @@ def active(parent, candidate, ctx):
         if not policy.rules or "rule_state" not in ctx:
             return base
         resolved = apply_rules(policy, base, ctx["rule_state"], ctx["fixed_parent_id"], ctx["best_parent_id"])
-        return {k: v for k, v in resolved.items() if k not in ("rule_id", "skipped_rules")}
+        return {k: v for k, v in resolved.items() if k not in ("rule_id", "skipped_rules", "fallback_index")}
 
     if decision(parent) != decision(candidate):
         return True

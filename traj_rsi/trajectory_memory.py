@@ -29,7 +29,8 @@ def compact_steps(rows, baseline, sign):
     for row in rows:
         step = {k: row[k] for k in ("stage", "turn", "tool", "effective_changes", "augmentation",
                                     "outcome", "gain") if row[k] is not None}
-        for field in ("decision_facts", "parent_kind", "tool_source", "retrieval_enabled",
+        for field in ("step_id", "snapshot_id", "decision_facts", "rule_trace", "fallback_index",
+                      "parent_kind", "tool_source", "retrieval_enabled",
                       "reason", "inner_feedback", "outer_feedback", "feedback_consistent", "parent_config_sha256", "parent_augmentation",
                       "rule_id", "skipped_rules", "config_sha256", "validation", "exp_id", "parent_exp_id"):
             if field in row:
@@ -151,7 +152,7 @@ class TrajectoryMemory:
             columns = {r[1] for r in db.execute("PRAGMA table_info(trajectories)")}
             for name, kind in (("selected_config", "TEXT"), ("reference_id", "INTEGER"),
                                ("paired_gain", "REAL"), ("baseline_hash", "TEXT"), ("rank", "INTEGER"), ("llm_seed", "INTEGER"),
-                               ("cr_gain", "REAL"), ("same_search", "INTEGER")):
+                               ("cr_gain", "REAL"), ("same_search", "INTEGER"), ("contexts", "TEXT")):
                 if name not in columns:
                     db.execute(f"ALTER TABLE trajectories ADD COLUMN {name} {kind}")
 
@@ -219,16 +220,29 @@ class TrajectoryMemory:
                             str(root / "trace.jsonl"), json.dumps(steps), selected_config(root, case),
                             case.get("baseline_weights_sha256"), case.get("llm_seed", case["seed"]),
                             pair.get("cr_gain") if role == "recheck_candidate" else None, pair.get("same_search"),
-                            pair.get("gain") if role == "normal" else None))
+                            pair.get("gain") if role == "normal" else None,
+                            json.dumps(case.get("policy_contexts") or [])))
         with closing(sqlite3.connect(self.path)) as db, db:
             db.executemany("""INSERT INTO trajectories
                 (scope,model,dataset,study,round_index,role,accepted,evaluation,run,policy,partition,
                  seed,baseline,score,gain,trace_path,steps,selected_config,baseline_hash,llm_seed,
-                 cr_gain,same_search,paired_gain)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 cr_gain,same_search,paired_gain,contexts)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(scope,evaluation,run) DO NOTHING""", records)
             db.row_factory = sqlite3.Row
             self._rank_round(db, study, index, sign)
+
+    def replay_states(self, groups, index):
+        """Load only the same scoped study that supplied the pre-proposal evidence."""
+        from .policy_replay import collect_states, legacy_contexts
+        wanted = {r["id"] for g in groups for r in g["current"] + g["history"]}
+        contexts = {}
+        with closing(sqlite3.connect(self.path)) as db:
+            for key, evaluation, run, path, saved in db.execute(
+                    "SELECT id,evaluation,run,trace_path,contexts FROM trajectories WHERE scope=?", (self.scope,)):
+                if key in wanted:
+                    contexts[key] = json.loads(saved or "[]") or legacy_contexts(path, evaluation, run)
+        return collect_states(groups, contexts, index, self.suite.model, self.suite.higher_is_better)
 
     def experience_usage(self, *, update_reliability=False):
         """Recompute usage from unique diagnosis steps, including unsuccessful attempts."""

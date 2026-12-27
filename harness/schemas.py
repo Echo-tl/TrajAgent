@@ -105,32 +105,87 @@ class FailureRecovery(CheckedModel):
     action: Literal["llm_decide", "revert_best", "switch_parameter", "reduce_step"] = "llm_decide"
 
 
+PARAMETER_SETS = ("last_parameters", "last_joint_parameters", "best_update_parameters",
+                  "untested_joint_members", "untried_parameters", "available_parameters",
+                  "increase_available", "decrease_available", "adjacent_available", "failed_parameters")
+CATEGORY_SETS = ("last_categories", "best_update_categories", "untried_categories", "available_categories")
+
+
 class RuleCondition(CheckedModel):
     field: Literal["turn", "remaining_budget", "gain_from_parent", "gain_from_best",
                    "best_gain_over_baseline", "stagnation_count", "same_category_streak",
-                   "last_parameter_at_boundary", "untried_count", "last_category", "last_change_count"]
-    operator: Literal["==", "!=", ">", ">=", "<", "<="]
-    value: Union[StrictBool, StrictInt, StrictFloat, ParameterCategory]
+                   "last_parameter_at_boundary", "untried_count", "last_category", "last_change_count",
+                   "last_parameter", "last_direction", "same_parameter_streak", "same_direction_streak",
+                   "same_parameter_loss_streak", "last_edit_type", "gain_from_executed_parent",
+                   "best_update_change_count", "last_parameters", "last_joint_parameters",
+                   "best_update_parameters", "untested_joint_members", "untried_parameters",
+                   "available_parameters", "increase_available", "decrease_available", "adjacent_available",
+                   "failed_parameters", "last_categories", "best_update_categories", "untried_categories",
+                   "available_categories"]
+    operator: Literal["==", "!=", ">", ">=", "<", "<=", "contains", "not_contains", "contains_all", "intersects"]
+    value: Union[StrictBool, StrictInt, StrictFloat, str, Tuple[str, ...]]
 
     @model_validator(mode="after")
     def check_type(self):
-        if self.field in ("last_category", "last_parameter_at_boundary"):
-            expected = str if self.field == "last_category" else bool
+        if self.field in PARAMETER_SETS + CATEGORY_SETS:
+            if self.operator in ("contains", "not_contains"):
+                if not isinstance(self.value, str) or not self.value:
+                    raise ValueError("Membership requires one name.")
+            elif self.operator not in ("contains_all", "intersects") or not isinstance(self.value, tuple) or not self.value:
+                raise ValueError("Set tests require contains_all/intersects and a nonempty array.")
+        elif self.field in ("last_category", "last_parameter_at_boundary", "last_parameter",
+                            "last_direction", "last_edit_type"):
+            expected = bool if self.field == "last_parameter_at_boundary" else str
             if type(self.value) is not expected or self.operator not in ("==", "!="):
                 raise ValueError("Category and boundary conditions require equality with a matching type.")
-        elif type(self.value) not in (float, int):
+            if self.field == "last_direction" and self.value not in ("increase", "decrease"):
+                raise ValueError("Direction must be increase or decrease.")
+            if self.field == "last_edit_type" and self.value not in ("single", "joint", "none"):
+                raise ValueError("Edit type must be single, joint or none.")
+        elif type(self.value) not in (float, int) or self.operator not in ("==", "!=", ">", ">=", "<", "<="):
             raise ValueError("Numeric condition requires a number.")
+        if self.field in CATEGORY_SETS + ("last_category",):
+            from typing import get_args
+            names = self.value if isinstance(self.value, tuple) else (self.value,)
+            if not set(names) <= set(get_args(ParameterCategory)):
+                raise ValueError("Unknown parameter category.")
         return self
 
 
 class RuleAction(CheckedModel):
     parent: Literal["fixed_baseline", "best_config", "previous_config"] = "best_config"
     parameter_selection: Literal["any", "untried_parameters", "last_changed", "exclude_last_changed",
-                                 "untried_categories", "successful_parameters"] = "any"
+                                 "untried_categories", "successful_parameters", "available_parameters",
+                                 "failed_parameters", "exclude_last_category", "last_joint_members",
+                                 "best_update_members", "untested_joint_members", "exclude_repeated_failures"] = "any"
     category: Optional[ParameterCategory] = None
     direction: Literal["llm_decide", "increase", "decrease", "continue", "reverse"] = "llm_decide"
-    step_size: Literal["llm_decide", "adjacent"] = "llm_decide"
+    step_size: Literal["llm_decide", "adjacent", "medium", "large"] = "llm_decide"
     max_changes: Optional[ChangeCount] = None
+    min_changes: ChangeCount = 1
+    required_parameters: Tuple[str, ...] = ()
+    excluded_parameters: Tuple[str, ...] = ()
+    required_categories: Tuple[ParameterCategory, ...] = ()
+    excluded_categories: Tuple[ParameterCategory, ...] = ()
+    loss_threshold: Optional[Annotated[int, Field(strict=True, ge=1)]] = None
+
+    @model_validator(mode="after")
+    def check_action(self):
+        if self.step_size in ("medium", "large") and self.direction == "llm_decide":
+            raise ValueError("Relative steps need an explicit direction.")
+        if (self.parameter_selection == "exclude_repeated_failures") != (self.loss_threshold is not None):
+            raise ValueError("Set loss_threshold only and always for exclude_repeated_failures.")
+        for required, excluded in ((self.required_parameters, self.excluded_parameters),
+                                   (self.required_categories, self.excluded_categories)):
+            if len(set(required + excluded)) != len(required + excluded):
+                raise ValueError("Required and excluded names must be unique and disjoint.")
+            if self.max_changes and len(required) > self.max_changes:
+                raise ValueError("Required names exceed max_changes.")
+        if self.max_changes and self.min_changes > self.max_changes:
+            raise ValueError("min_changes exceeds max_changes.")
+        if self.category and (self.category in self.excluded_categories or set(self.required_categories) - {self.category}):
+            raise ValueError("Conflicting category requirements.")
+        return self
 
 
 RuleTests = Annotated[Tuple[RuleCondition, ...], Field(min_length=1, max_length=8)]
@@ -141,6 +196,7 @@ class SearchRule(CheckedModel):
     priority: int = Field(strict=True, ge=0, le=100)
     condition: Dict[Literal["all", "any"], RuleTests] = Field(min_length=1, max_length=1)
     action: RuleAction
+    fallback: Tuple[RuleAction, ...] = Field(default=(), max_length=2)
 
 
 class OptimizerPolicy(CheckedModel):

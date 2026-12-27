@@ -181,17 +181,19 @@ def build_evidence(groups, categories, higher_is_better):
                 facts = {k: _gain(v) if isinstance(v, float) else v
                          for k, v in step.get("decision_facts", {}).items() if k in STATE_FIELDS}
                 decisions.append(dict(
-                    id=f"T{row['id']}.{turn}", turn=turn, state=facts, reason=step.get("reason"),
+                    id=step.get("decision_id", f"T{row['id']}.{turn}"), turn=turn, state=facts,
+                    reason=step.get("reason"), replayable=step.get("replayable", False),
                     exp_id=step.get("exp_id"), parent_exp_id=step.get("parent_exp_id"),
                     changes=[{k: c.get(k) for k in ("parameter", "before", "after")} for c in changes],
                     inner_score=inner.get("validation"), outer_score=step.get("validation"),
-                    memory=dict(enabled=bool(step.get("retrieval_enabled")), injected=len(links),
+                    memory=dict(enabled=True if links else step.get("retrieval_enabled"), injected=len(links),
                                 cited=sum(x["agent_cited"] for x in links),
                                 matched=sum(x["action_matches"] for x in links),
                                 cited_matches=sum(x["agent_cited"] and x["action_matches"] for x in links)),
                     parent=step.get("parent_kind"), edits=action, result=step.get("outcome", "measured"),
                     assigned=turn == 1 and row["role"] in ("explore_a", "explore_b"),
-                    rule=step.get("rule_id"), inner_parent=_gain(local), inner_best=_gain(best_delta),
+                    rule=step.get("rule_id"), fallback=step.get("fallback_index"),
+                    skipped=step.get("skipped_rules", []), inner_parent=_gain(local), inner_best=_gain(best_delta),
                     outer_parent=_gain(step.get("gain")), outer_best=_gain(step.get("best_gain")),
                     outer_baseline=_gain(sign * (step["validation"] - row["baseline"]))
                     if step.get("validation") is not None else None))
@@ -229,13 +231,19 @@ Compare opposing seeds, failures, ties, short-term and final gains. Avoid attrib
 Infer a falsifiable hypothesis and propose a distinct search policy. Cite visible decision IDs.
 Choose any combination of the listed fields that implements your hypothesis. Nested partial edits preserve siblings.
 When editing rules supply the complete list, with unique ids and priorities. Use short semantic identifiers.
-Historical replay is diagnostic only. A feasible condition need not have occurred before.
+Historical replay checks execution, never predicted gains. A feasible condition need not have occurred before.
+Repeatedly matched rules with negligible unaided effect may be revised then screened before training.
+Check normal_compatibility for positive and negative historical Normal edits excluded by restrictions.
+Only on turn one, a fully cited exact joint edit from an injected positive grade A item can exceed
+the count cap as a single alternative. No partial edits or combination of entries qualify.
 replay_overlap compares earlier proposals in other_candidates order against the parent and each other.
 identical lists [seed,step] with equal parent, legal edits, limit, priorities and strategy action.
 identical_changes lists shared departures from the parent. Prefer a distinct response where useful.
 hypothesis_feedback links the last evaluated proposals to paired outcomes. Check opportunities for changed
-rules, actual firing, skipped rules, edited parameters and first differences. Separate untested conditions
-from failed predictions. Free-text effects and causal attribution are unknown. In rationale explain which
+rules, actual firing, skipped rules, edited parameters and first differences. Compare competition_execution
+and recheck_execution separately. Their gains and behavior changes refer to the entire search. A rule may
+have NO_OPPORTUNITY even in a winning search. A fallback firing does not validate its primary action.
+Separate untested conditions from failed predictions. Free-text effects and causal attribution are unknown. In rationale explain which
 prior prediction you retain or revise using supporting and contrary seeds. Only cite visible decision IDs.
 The inner model selects legal parameter values. Never encode fixed values, schedules, memory or retrieval
 instructions in guidance or identifiers. Leave metrics, budgets, tools, data, DA and safeguards unchanged.
@@ -246,6 +254,13 @@ supporting_evidence, counterexamples, preserve_behavior, causal_hypothesis, trig
 expected_behavior_change, potential_risk, falsification. State which observable result would refute the hypothesis.
 Every slot must propose. If evidence is sparse, propose a tentative, testable alternative, indicate uncertainty,
 and never fabricate outcomes. The reference already represents keeping the policy unchanged.
+Return a nonempty execution_expectations list BEFORE replay. Each object links evidence_id (cited T id)
+to application_id (visible replayable decision, often the NEXT turn after a failure), expected change or
+preserve, kind hard or soft. For hard change specify expected_constraints as a partial RuleAction, e.g.
+{"parent":"best_config","max_changes":1}. Preserve means keep the observed successful edit legal.
+Use {"evidence_id":"<cited id>","expected":"untested"} for genuinely unseen opportunities.
+Soft guidance is tested online. Rule constraints are binding. Keep original predictions fixed during review.
+No hard constraint may depend on an outcome unavailable at decision time. Missing facts do not match.
 """
 
 
@@ -264,7 +279,7 @@ def retention_keys(cards, role):
                                       for d in steps), -gain)
         elif role == "success":
             priority = (gain > 0, gain > 0 and card["role"] == "recheck_candidate",
-                        gain > 0 and not any(d["memory"]["enabled"] for d in steps), gain)
+                        gain > 0 and all(d["memory"]["enabled"] is False for d in steps), gain)
         else:
             path = paths[card["id"]]
             priority = (bool(path), -frequencies[path])

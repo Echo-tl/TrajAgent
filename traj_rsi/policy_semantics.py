@@ -25,7 +25,23 @@ FIELDS = {
               "each trial is compared with the closest earlier configuration of the search, also under fixed_baseline. "
               "remaining_budget includes this turn. last_category requires "
               "a single category, boundary requires one discrete numeric change, successful_parameters uses "
-              "single edits that gained. continue/reverse use last edit direction; adjacent requires discrete choices."),
+              "single edits that gained. continue/reverse use last edit direction; adjacent requires discrete choices. "
+              "For positive lr or learning_rate use step_size medium (2-4x) or large (5-10x) with explicit "
+              "direction. Multiply for increase, divide for decrease. Respect domain bounds and use fallback "
+              "if infeasible. Use these to explore within a short budget, not to encode target values. "
+              "Set facts use contains/not_contains with one name or contains_all/intersects with a nonempty array. "
+              "last_parameter and last_direction (increase/decrease) require single edits, direction numeric. "
+              "last_edit_type is none/single/joint. same_parameter_loss_streak counts consecutive single losses "
+              "on that parameter. same_direction_streak requires the same parameter too. "
+              "gain_from_executed_parent is signed inner gain vs actual parent. best_update tracks the latest new best, "
+              "untested_joint_members tracks the last best-improving joint edit minus later single probes. "
+              "available and directional sets describe legal single edits from best, not untriedness. "
+              "Actions recompute feasibility at their own parent. exclude_repeated_failures requires loss_threshold "
+              "(consecutive losses among each parameter's single probes). Use only tunable parameter names. "
+              "min_changes and required_parameters/categories apply jointly to actual differences. "
+              "Optional fallback holds up to two independent actions tried in order only on infeasibility, "
+              "before the next rule. Do not prescribe values. Never encode IDs or outcomes in rules. "
+              "required_categories requires one changed parameter from each; excluded names are never legal."),
     "parameter_priority": ("soft", "Ordered unique category lists for default, initial, improving, non_improving, regressing, tool_error and final. Empty child inherits default; empty default leaves selection autonomous. Explicit final takes precedence unless recovering; tool errors use tool_error then default. Categories absent from the model are ignored. The list is advice, never a parameter whitelist. Use model_parameter_groups in task_context."),
     "search_strategy": ("mixed", "Choose a phase action. Direction and magnitude are advice, parent choice is enforced."),
     "failure_recovery": ("mixed", "Set trigger_after=1..3 consecutive successful trials missing the historical best and action together. Threshold must be lower than stage_turns. Disable with null and llm_decide."),

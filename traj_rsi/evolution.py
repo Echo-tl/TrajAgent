@@ -772,6 +772,7 @@ def cycle(args):
                 from .policy_evidence import build_evidence
                 from .proposer import model_parameter_groups
                 groups = trajectories.groups(active_evaluation)
+                history_states = trajectories.replay_states(groups, index)
                 policy_evidence = build_evidence(groups,
                                                  model_parameter_groups(selection.model), selection.higher_is_better)
                 from .policy_evidence import concrete_evidence, memory_pairs, parameter_space
@@ -805,6 +806,8 @@ def cycle(args):
             gated_memory = None if v1 else proposer_memory(read_gated(distilled) if distilled else (), selection)
             audit["gated_long_term_memory"] = gated_memory
             states = crr.search_states(evidence_dirs[-1] if evidence_dirs else Path(initial_path).parent) if comparer else ()
+            if v1:
+                audit["replay_states"] = len(history_states)
             for slot in range(1, candidate_count + 1):
                 record = {"slot": slot, "status": "proposing", "attempts": []}
                 if v1:
@@ -817,6 +820,7 @@ def cycle(args):
                         policy_evidence=policy_evidence,
                         sim_ledger=sim_ledger, trace_rows=latest_trace_rows, study_memory=memory,
                         failure_rows=recent_failures, search_states=states,
+                        replay_states=history_states if v1 else None,
                         trajectory_diagnosis=diagnosis, gated_memory=gated_memory,
                         targeted=targeted, full_turns=comparer is not None, inherited_task=getattr(args, "inherited_task", False),
                         proposer_model=proposer_model, proposer_base_url=proposer_base_url,

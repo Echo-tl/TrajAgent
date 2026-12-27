@@ -38,6 +38,7 @@ def load_profiles(catalog=None):
                 task_profile["datasets"].append(dataset)
         parameters = entry.get("parameters", {})
         model_profile = {
+            "divisibility": entry.get("divisibility", []),
             "datasets": list(route["datasets"]),
             "modes": list(route["modes"]),
             "parameters": parameters,

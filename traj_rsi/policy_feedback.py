@@ -10,7 +10,7 @@ def _decision(policy, ctx):
                            ctx["fixed_parent_id"], ctx["best_parent_id"])
     parent = decision.get("rule_parent_id") or (
         ctx["best_parent_id"] if decision["parent_mode"] == "best_overall" else ctx["fixed_parent_id"])
-    return dict(parent=parent, allowed=decision.get("allowed"), limit=decision["limit"],
+    return dict(parent=parent, allowed=decision.get("allowed"), requirements=decision.get("requirements"), limit=decision["limit"],
                 priority=decision["parameter_priority"], action=decision["action"])
 
 
@@ -37,7 +37,7 @@ def replay_overlap(parent, candidates, states):
 
 
 def _observations(row, reference, rules):
-    steps = _steps(row)
+    steps = list({s["turn"]: s for s in _steps(row)}.values())
     ref_steps = {s["turn"]: s for s in _steps(reference)}
     observations = []
     for step in steps:
@@ -53,10 +53,42 @@ def _observations(row, reference, rules):
             changed = (step.get("parent_config_sha256") != prior.get("parent_config_sha256")
                        or edits != prior["effective_changes"])
         observations.append(dict(id=f"T{row['id']}.{turn}", turn=turn, opportunity=opportunities,
+                                 fallback_index=step.get("fallback_index"),
+                                 masked=[key for key in opportunities or [] if key != fired and key not in skipped],
                                  fired=fired, skipped_no_legal_edit=skipped, changed=changed,
                                  parent=step.get("parent_exp_id"), edits=edits, result=step.get("outcome", "measured")))
     return dict(seed=row["seed"], trajectory=row["id"], reference=reference["id"],
                 gain=row["paired_gain"], first_difference=_fork(reference, row), observations=observations)
+
+
+def execution_outcome(pairs, rules, scores):
+    """Keep opportunity, observed action and score separate. Association is not attribution."""
+    steps = [step for pair in pairs for step in pair["observations"]]
+    by_rule = {}
+    for rule in rules:
+        matched = [s for s in steps if rule.id in (s["opportunity"] or ())]
+        fired = [s for s in steps if s["fired"] == rule.id]
+        empty = sum(rule.id in s["skipped_no_legal_edit"] for s in matched)
+        masked = sum(rule.id in s["masked"] for s in matched)
+        if fired:
+            status = "FIRED"
+        elif not matched:
+            status = "NO_OPPORTUNITY" if steps and all(s["opportunity"] is not None for s in steps) else "UNKNOWN"
+        else:
+            status = "EMPTY_DOMAIN" if empty == len(matched) else "PRIORITY_MASKED" if masked == len(matched) else "ALL_SKIPPED"
+        by_rule[rule.id] = dict(status=status, matched=len(matched), empty=empty, masked=masked,
+                                fired=len(fired), fallback=sum(bool(s["fallback_index"]) for s in fired),
+                                changed_at_firing=sum(s["changed"] is True for s in fired))
+    gains = [pair["gain"] for pair in scores.get("pairs", ()) if pair.get("gain") is not None]
+    if not scores.get("complete") or scores.get("mean_gain") is None:
+        outcome = "INCOMPLETE"
+    elif not scores.get("behavior_changed"):
+        outcome = "NO_BEHAVIOR_CHANGE"
+    else:
+        outcome = "POSITIVE_GAIN" if scores["mean_gain"] > 0 else "NONPOSITIVE_GAIN"
+    return dict(rules=by_rule, outcome=outcome, losses=sum(g < 0 for g in gains), ties=sum(g == 0 for g in gains),
+                **{k: scores.get(k) for k in ("complete", "behavior_changed", "changed_seeds",
+                                               "mean_gain", "wins", "standard_error")})
 
 
 def hypothesis_feedback(groups, index, parent, candidates, result):
@@ -69,6 +101,10 @@ def hypothesis_feedback(groups, index, parent, candidates, result):
         winner = result["winner"] == patch.patch_id
         hypothesis = patch.feedback["target_behavior"]
         report = dict(round=index, patch_id=patch.patch_id, policy=policy.policy_version,
+                      evidence_ids=patch.feedback.get("evidence_ids", []),
+                      counterexample_ids=patch.feedback.get("counterexample_ids", []),
+                      execution_expectations=patch.feedback.get("execution_expectations", []),
+                      execution_review=patch.feedback.get("execution_review", {}),
                       hypothesis={k: hypothesis[k] for k in ("causal_hypothesis", "trigger_condition",
                                   "expected_behavior_change", "falsification")},
                       changed_rules=[r.id for r in rules], attribution="unknown",
@@ -85,6 +121,7 @@ def hypothesis_feedback(groups, index, parent, candidates, result):
             report[stage] = [_observations(row, rows[row["reference_id"]], rules)
                              for row in rows.values() if row["role"] == role and row["policy"] == policy.policy_version
                              and row["seed"] in valid and row["reference_id"] in rows]
+            report[stage + "_execution"] = execution_outcome(report[stage], rules, scores)
         if winner:
             report["reasons"] = result["reasons"]
         elif report["competition"]:
@@ -100,6 +137,12 @@ def compact_feedback(reports):
     compact = []
     for report in reports:
         item = dict(report)
+        if item.get("execution_review"):
+            review = item["execution_review"]
+            final = review["final"]
+            item["execution_review"] = dict(selected=review["selected"], issues=review["issues"],
+                reason=review["reason"][:300], unresolved=final["issues"], expectations=final["expectations"],
+                summary=final["summary"], normal_compatibility=final.get("normal_compatibility", {}))
         for stage in ("competition", "recheck"):
             item[stage] = []
             for pair in report[stage]:
@@ -107,6 +150,7 @@ def compact_feedback(reports):
                 observations = summary.pop("observations")
                 summary["events"] = [
                     dict(id=o["id"], opportunity=o["opportunity"], fired=o["fired"],
+                         fallback=o.get("fallback_index"), masked=o.get("masked", []),
                          skipped=o["skipped_no_legal_edit"], changed=o["changed"],
                          parameters=[e["parameter"] for e in o["edits"]], result=o["result"])
                     for o in observations if o["opportunity"] or o["skipped_no_legal_edit"]

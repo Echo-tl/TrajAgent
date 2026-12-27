@@ -1,0 +1,299 @@
+"""Regression coverage for the default trajectory learner. No network or model training."""
+import json
+from copy import deepcopy
+from types import SimpleNamespace as NS
+
+import pytest
+from pydantic import ValidationError
+
+from harness.schemas import OptimizerPolicy, RuleAction, RuleCondition
+from harness.search_rules import domain, enrich, matches, valid_edit
+from harness.search_space import legal_config
+from harness.token_budget import TokenBudget
+from traj_rsi.policy_replay import collect_states, expectations, replay, resolve_at
+from traj_rsi.policy_revision import revise
+from traj_rsi.proposer import conditional_error
+
+PARENT = OptimizerPolicy(policy_version="p")
+SUITE = NS(model="S2TUL", mode="po", higher_is_better=True, budget=NS(stage_turns=4))
+
+
+def context():
+    data = dict(facts=dict(turn=2, gain_from_parent=.2, gain_from_best=.2),
+                space=dict(lr=dict(type="float", choices=[.1, .2, .3]),
+                           hidden_size=dict(type="int", choices=[16, 32, 64])),
+                configs=dict(base=dict(lr=.1, hidden_size=16), best=dict(lr=.2, hidden_size=32)),
+                categories=dict(lr="optimization", hidden_size="capacity"), successful=[],
+                touched=["lr", "hidden_size"], previous="best", last=dict(lr=[.1, .2], hidden_size=[16, 32]))
+    enrich(data, [(data["last"], .2, .2, .2)], "best")
+    return dict(decision_id="T1.2", step_id="optimize_po:2", turn=2, stage_name="optimize_po",
+                signals=dict(progress="improving", final=False, streak=0), memory_enabled=False,
+                rule_state=data, best_parent_id="best", fixed_parent_id="base",
+                edit=dict(parent="best", changes=[dict(parameter="lr", before=.2, after=.3)], validation_delta=.1))
+
+
+def rule(action, priority=5, name="after", **fields):
+    return dict(condition={"all": [dict(field="turn", operator="==", value=2)]},
+                id=name, priority=priority, action=action, **fields)
+
+
+def policy(*rules):
+    return OptimizerPolicy(policy_version="test", rules=list(rules))
+
+
+def test_joint_and_single_credit_never_mixed():
+    data = context()["rule_state"]
+    joint = data["last"]
+    assert set(data["facts"]["untested_joint_members"]) == set(joint)
+    assert not data["facts"]["untried_parameters"]
+    assert data["facts"]["available_parameters"] == ["hidden_size", "lr"]
+    moves = [(joint, .2, .2, .2), (dict(lr=[.2, .25]), -.1, -.1, .1),
+             (dict(lr=[.25, .3]), -.2, -.3, -.3)]
+    data["last"] = moves[-1][0]
+    enrich(data, moves, "best")
+    facts = data["facts"]
+    assert facts["same_parameter_loss_streak"] == facts["same_direction_streak"] == 2
+    assert facts["gain_from_executed_parent"] == -.3
+    assert facts["failed_parameters"] == ["lr"]
+    assert facts["untested_joint_members"] == ["hidden_size"]
+    assert facts["best_update_change_count"] == 2
+    test = dict(field="best_update_categories", operator="contains_all", value=["optimization", "capacity"])
+    check = policy(dict(rule({}), condition={"all": [test]}))
+    assert matches(check.rules[0], facts) and not matches(check.rules[0], {})
+    action = RuleAction(parameter_selection="exclude_repeated_failures", loss_threshold=2)
+    assert list(domain(action, data, data["configs"]["best"], 1)) == ["hidden_size"]
+    moves.append((dict(hidden_size=[32, 16]), -.1, -.2, -.1))
+    data["last"] = moves[-1][0]
+    enrich(data, moves, "best")
+    assert facts["same_parameter_loss_streak"] == 1 and facts["same_direction_streak"] == 1
+
+
+def test_required_members_and_runtime_cap_fallback():
+    action = dict(required_categories=["capacity", "optimization"], min_changes=2, max_changes=2)
+    draft = policy(rule(action, fallback=[dict(max_changes=1, required_parameters=["lr"])]))
+    ctx = context()
+    d = resolve_at(draft, ctx)
+    changes = ctx["edit"]["changes"]
+    assert not valid_edit(d["allowed"], changes, d["requirements"])
+    assert valid_edit(d["allowed"], changes + [dict(parameter="hidden_size", before=32, after=64)], d["requirements"])
+    fallback = resolve_at(draft.model_copy(update=dict(max_effective_changes=1)), ctx)
+    assert fallback["fallback_index"] == 1 and list(fallback["allowed"]) == ["lr"]
+    ctx["rule_state"]["assigned"] = True
+    assert "rule_id" not in resolve_at(draft, ctx)
+
+
+def test_cross_constraints_prevent_unexecutable_action():
+    ctx = context()
+    data = ctx["rule_state"]
+    data.update(space=dict(width=dict(type="int", choices=[16, 17]), heads=dict(type="int", choices=[2, 4])),
+                categories=dict(width="capacity", heads="architecture"), configs=dict(best=dict(width=16, heads=2)),
+                divisibility=[dict(dividend="width", divisor="heads")])
+    d = resolve_at(policy(rule(dict(min_changes=2), fallback=[dict(category="architecture")])), ctx)
+    assert d["fallback_index"] == 1
+    assert not legal_config(data, dict(width=17, heads=4))
+    assert d["allowed"] == {"heads": {"choices": [4]}}
+    data["configs"]["prior"] = dict(width=16, heads=4)
+    assert resolve_at(policy(rule(dict(min_changes=2), fallback=[dict(category="architecture")])), ctx)["skipped_rules"]
+
+
+def test_invalid_names_and_conditions():
+    with pytest.raises(ValidationError):
+        RuleCondition(field="turn", operator="contains", value="lr")
+    with pytest.raises(ValidationError):
+        RuleAction(required_parameters=["lr"], excluded_parameters=["lr"])
+    bad = policy(rule({}, fallback=[dict(required_parameters=["epochs"])]))
+    assert conditional_error(PARENT, bad, SUITE, True)
+    assert conditional_error(PARENT, policy(dict(rule({}), condition={"all": [
+        dict(field="last_parameter", operator="==", value="unknown")]})), SUITE, True)
+
+
+def test_old_context_recovery_and_exclusions():
+    c = context()
+    c["rule_state"]["facts"] = dict(turn=2, gain_from_parent=.2, gain_from_best=.2)
+    first = deepcopy(c)
+    first.update(turn=1, step_id="optimize_po:1", best_parent_id="base")
+    first["rule_state"]["configs"].pop("best")
+    first["rule_state"].update(previous=None, last={}, touched=[], facts=dict(turn=1))
+    steps = [dict(stage="optimize_po", turn=1, exp_id="best", inner_feedback={"gain": .2}),
+             dict(stage="optimize_po", turn=2, outcome="po_change_limit"),
+             dict(stage="optimize_po", turn=2, exp_id="third", effective_changes=c["edit"]["changes"], gain=.1)]
+    row = dict(id=1, role="explore_a", round_index=0, seed=2, steps=steps)
+    future = dict(row, id=2, role="candidate", round_index=3)
+    result = collect_states([dict(current=[row], history=[future])], {1: [first,c], 2: [c]}, 3, "S2TUL", False)
+    assert len(result) == 1 and result[0]["edit"]["validation_delta"] == -.1
+    assert steps[0]["replayable"] is False
+    assert steps[1]["decision_id"] == "T1.2~1" and steps[2]["decision_id"] == "T1.2"
+    assert steps[2]["decision_facts"]["last_edit_type"] == "joint"
+    assert steps[2]["decision_facts"]["gain_from_executed_parent"] == .2
+
+
+def parsed(draft):
+    return dict(evidence_ids=["T1.1"], counterexample_ids=[], changes={"rules":draft.model_dump(mode="json")["rules"]},
+                target_behavior=dict(falsification="loss"), execution_expectations=[
+                    dict(evidence_id="T1.1", application_id="T1.2", expected="change",
+                         expected_constraints=dict(parent="best_config", max_changes=1))])
+
+
+def review(draft, response, predictions=True):
+    calls = []
+    def request(messages):
+        calls.append(messages)
+        assert "replay" in json.loads(messages[-1]["content"])
+        return json.dumps(response)
+    data = parsed(draft)
+    visible = {"T1.1", "T1.2"}
+    space = context()["rule_state"]["space"]
+    targets = expectations(data, visible, space) if predictions else []
+    selected, audit = revise(PARENT, draft, data, targets, SUITE, "repair", [context()], visible, set(), None,
+                             request, TokenBudget(), dict(tunable=space))
+    assert len(calls) <= 1
+    return selected, audit, len(calls)
+
+
+def test_one_review_then_verify_original_intent():
+    broken = policy(rule(dict(parameter_selection="untried_parameters", max_changes=1)))
+    answer = dict(decision="REVISE", reason="no untried parameters", changes=dict(rules=[rule(dict(max_changes=1))]))
+    fixed, audit, calls = review(broken, answer)
+    assert calls == 1 and audit["selected"] == "revised"
+    assert audit["initial"]["expectations"] == ["INTENT_MISMATCH"]
+    assert audit["final"]["expectations"] == ["OK"]
+    assert resolve_at(fixed, context())["rule_id"] == "after"
+    assert review(fixed, answer)[2] == 0
+    for reply in [dict(answer, execution_expectations=[]), dict(answer, changes=dict(rules=[rule(dict(max_changes=3))])),
+                  dict(answer, changes=dict(rules=[rule(dict(required_parameters=["epochs"]))])),
+                  dict(decision="KEEP", reason="tentative"), {}, dict(answer, changes=parsed(broken)["changes"])]:
+        selected, audit, calls = review(broken, reply)
+        assert calls == 1 and audit["selected"] == "draft" and selected == broken
+
+
+def test_non_exposure_and_fallback_do_not_force_revision():
+    no_match = policy(dict(rule({}), condition={"all":[dict(field="turn", operator="==", value=4)]}))
+    assert review(no_match, {}, False)[2] == 0
+    good = policy(rule(dict(parameter_selection="untried_parameters"), fallback=[dict(max_changes=1)]))
+    assert review(good, {})[2] == 0
+    masked = policy(rule(dict(max_changes=1)), rule(dict(max_changes=1), 1, "lower"))
+    result = replay(PARENT, masked, [context()], [], True)
+    assert result["issues"] == ["rule:lower"]
+    assert result["rules"]["lower"]["status"] == "PRIORITY_MASKED"
+    assert result["by_memory"]["unaided"]["states"] == 1
+
+
+def test_preservation_and_soft_guidance():
+    draft = policy(rule(dict(category="capacity")))
+    targets = [dict(application_id="T1.2", expected="preserve"), dict(application_id="T1.2", expected="change", kind="soft")]
+    result = replay(PARENT, draft, [context()], targets, True)
+    assert result["summary"]["excluded_positive"] == 1
+    assert result["expectations"] == ["INTENT_MISMATCH", "ADVICE_UNCHANGED"]
+    assert result["issues"] == ["target:0"]
+
+
+def test_proposer_applies_verified_revision_before_signing_patch():
+    from harness.diagnostic_context import DiagnosticReport
+    from harness.token_budget import estimate
+    from traj_rsi.proposer import policy_diff, propose_with_llm
+    from traj_rsi.strategy import AcceptanceCriteria
+
+    suite = NS(**vars(SUITE), task="classification", dataset="nyc", city="nyc", metric_name="accuracy",
+               llm_model="offline", llm_extra_body={}, model_dump=lambda **kw: {})
+    ctx = context()
+    evidence = dict(contrasts=[], parameter_space=dict(tunable=ctx["rule_state"]["space"]),
+                    trajectories=[dict(id=1, round=1, active=True, role="reference",
+                                        decisions=[dict(id="T1.1"), dict(id="T1.2", replayable=True)])])
+    draft = policy(rule(dict(parameter_selection="untried_parameters", max_changes=1)))
+    proposal = dict(parsed(draft), decision="PROPOSE", rationale="isolate changes", expected_effect="smaller edits")
+    proposal["target_behavior"].update({k: "evidence" for k in (
+        "problem", "supporting_evidence", "counterexamples", "preserve_behavior", "causal_hypothesis",
+        "trigger_condition", "expected_behavior_change", "potential_risk")})
+    calls, audit = [], []
+
+    def request(messages, attempt):
+        calls.append(estimate(messages))
+        if len(calls) == 1:
+            return json.dumps(proposal)
+        review = json.loads(messages[1]["content"])
+        assert review["cases"] and review["cases"][0]["id"] == "T1.2"
+        assert review["replay"]["rules"]["after"]["status"] == "EMPTY_DOMAIN"
+        return json.dumps(dict(decision="REVISE", reason="no untried choices",
+                               changes=dict(rules=[rule(dict(max_changes=1))])))
+
+    patch = propose_with_llm(DiagnosticReport(schema_version=1, findings=[]), suite, PARENT,
+        AcceptanceCriteria(min_mean_net_validation_gain=.01), targeted=True, full_turns=True,
+        policy_evidence=evidence, replay_states=[ctx], search_states=[ctx], audit=audit, llm_callable=request)
+    assert len(calls) == 2 and calls[0] < 48000 and calls[1] <= 12000
+    assert patch.changes.rules[0].action.parameter_selection == "any"
+    assert patch.patch_id == patch.changes.patch_id == audit[0]["patch_id"]
+    assert patch.feedback["policy_diff"] == policy_diff(PARENT, patch.changes)
+    assert patch.feedback["execution_review"]["selected"] == "revised"
+    assert audit[0]["execution_review"]["final"]["expectations"] == ["OK"]
+    assert audit[0]["draft_rule_replay"] != audit[0]["rule_replay"]
+
+
+def test_expectations_require_visible_replayable_targets_and_preserve_rule_identity():
+    broken = policy(rule(dict(parameter_selection="untried_parameters", max_changes=1)))
+    proposal = parsed(broken)
+    visible = {"T1.1", "T1.2"}
+    with pytest.raises(ValueError, match="replayable"):
+        expectations(proposal, visible, {}, {"T1.1"})
+    with pytest.raises(ValueError, match="nonempty"):
+        expectations(dict(proposal, execution_expectations=[]), visible, {})
+    answer = dict(decision="REVISE", reason="replace rule",
+                  changes=dict(rules=[rule(dict(max_changes=1), name="unrelated")]))
+    assert review(broken, answer)[1]["selected"] == "draft"
+
+
+def test_joint_domain_checks_different_divisors_and_independent_availability():
+    data = dict(space=dict(width=dict(type="int", ge=32, le=1024), heads=dict(type="int", choices=[4, 13])),
+                categories={}, configs={"best":dict(width=512, heads=4)}, facts={}, last={}, touched=[], successful=[],
+                divisibility=[dict(dividend="width", divisor="heads")])
+    parent = data["configs"]["best"]
+    assert domain(RuleAction(min_changes=2, direction="increase"), data, parent, 2)
+    assert not domain(RuleAction(min_changes=2, parameter_selection="available_parameters"), data, parent, 2)
+
+
+def test_relative_steps_and_clipping():
+    ctx = context()
+    data = ctx["rule_state"]
+    data["space"]["lr"] = dict(type="float", gt=0, le=1.1)
+    parent = data["configs"]["best"]
+    for size, direction, good, bad in [("medium", "increase", .6, .9), ("large", "decrease", .03, .1)]:
+        allowed = domain(RuleAction(step_size=size, direction=direction), data, parent, 1)
+        assert set(allowed) == {"lr"}
+        assert valid_edit(allowed, [dict(parameter="lr", before=.2, after=good)])
+        assert not valid_edit(allowed, [dict(parameter="lr", before=.2, after=bad)])
+    data["space"]["lr"]["le"] = .9
+    decision = resolve_at(policy(rule(dict(step_size="large", direction="increase"), fallback=[{}])), ctx)
+    assert decision["fallback_index"] == 1
+    with pytest.raises(ValidationError):
+        RuleAction(step_size="large")
+
+
+def test_memory_exception_is_exact_cited_first_turn_only():
+    from harness.search_space import memory_bundles, cited_bundle
+    data = context()["rule_state"]
+    data["facts"]["turn"] = 1
+    changes = [dict(parameter="lr", before=.2, after=.3), dict(parameter="hidden_size", before=32, after=64)]
+    item = dict(source="distilled", evidence_grade="A", direction="positive", experience_id="x",
+                action=dict(changes=changes))
+    bundles = memory_bundles([item], data, "best", 1)
+    assert cited_bundle(bundles, ["x"], changes) == "x"
+    assert not cited_bundle(bundles, [], changes)
+    assert not cited_bundle(bundles, ["x"], changes[:1])
+    assert not cited_bundle(bundles, ["x"], [changes[0], dict(changes[1], after=16)])
+    for other in [dict(item, direction="negative"), dict(item, evidence_grade="B")]:
+        assert not memory_bundles([other], data, "best", 1)
+    assert not memory_bundles([item], data, "base", 1)
+    data["facts"]["turn"] = 2
+    assert not memory_bundles([item], data, "best", 1)
+
+
+def test_memory_replay_and_unaided_screen_are_separate():
+    blocked = policy(rule(dict(parameter_selection="untried_parameters")))
+    cohort = [dict(context(), decision_id=f"T{i}.2", seed=i % 3) for i in range(12)]
+    assert "low_effect" in replay(PARENT, blocked, cohort, [], True)["issues"]
+    assert "low_effect" not in replay(PARENT, blocked, cohort[:3], [], True)["issues"]
+    for state in cohort:
+        state.update(role="normal", memory_enabled=True)
+    report = replay(PARENT, policy(rule(dict(category="capacity"))), cohort, [], True)
+    assert report["normal_compatibility"]["newly_blocked_positive"] == 12
+    assert report["issues"] == ["memory_conflict"]
+    assert "memory_conflict" not in replay(PARENT, policy(rule(dict(category="capacity"))), cohort, [], False)["issues"]

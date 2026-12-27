@@ -155,6 +155,8 @@ def extract_run(root, case_id, version=None, provider_model=None, protocol=None,
         facts = context.get("rule_state", {}).get("facts", {})
         rows.append({
             "decision_facts": facts,
+            "rule_trace": context.get("rule_trace", []),
+            "fallback_index": resolved.get("fallback_index"),
             "retrieval_enabled": context.get("retrieval_enabled"),
             "parent_kind": ("best_config" if parent_id == context.get("best_parent_id") else
                             "fixed_baseline" if parent_id == context.get("fixed_parent_id") else "other"),

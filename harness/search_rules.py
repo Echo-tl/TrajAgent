@@ -2,11 +2,14 @@
 import operator
 
 from .backend import read_model_config
-from .schemas import Stage
+from .schemas import RuleAction, Stage
+from .search_space import attach_constraints, covers, feasible_domain, joint_requirements
 
 
 OPS = {"==": operator.eq, "!=": operator.ne, ">": operator.gt, ">=": operator.ge,
-       "<": operator.lt, "<=": operator.le}
+       "<": operator.lt, "<=": operator.le, "contains": operator.contains,
+       "not_contains": lambda a, b: b not in a, "contains_all": lambda a, b: set(b) <= set(a),
+       "intersects": lambda a, b: bool(set(a).intersection(b))}
 
 
 def matches(rule, facts):
@@ -35,16 +38,19 @@ def snapshot(state, memory):
     sign = 1 if memory.higher_is_better else -1
     baseline = gain = None
     trained = []
+    moves, scores = [], {}
     for record in state.records:
         if record.status != "success":
             continue
         config = read_model_config(state.root, record) or {}
         configs[record.exp_id] = {k: config[k] for k in space if k in config}
         score = record.validation.get(memory.metric)
+        scores[record.exp_id] = score
         if record.stage == Stage.BASELINE:
             baseline = score
         row = (record.artifacts.get("sessions"), configs[record.exp_id], score)
         earlier = [t for t in trained if t[0] == row[0]]
+        best_before = max((sign * t[2] for t in trained), default=None)
         if score is not None:
             trained.append(row)
         if record.stage != Stage.OPTIMIZE_PO:
@@ -53,11 +59,15 @@ def snapshot(state, memory):
         gain = None
         if score is None or not earlier:
             last, category, streak = {}, None, 0
+            moves.append(({}, None, None, None))
             continue
         _, parent, parent_score = closest(configs[record.exp_id], earlier, sign)
         gain = sign * (score - parent_score)
         last = {k: (parent[k], config[k]) for k in parent if k in config and parent[k] != config[k]}
         touched.update(last)
+        actual = scores.get(record.parent_exp_id)
+        moves.append((last, gain, sign * score - best_before,
+                      sign * (score - actual) if actual is not None else None))
         groups = {categories.get(k) for k in last}
         current = next(iter(groups)) if len(groups) == 1 else None
         streak = (streak + 1 if category == current else 1) if current else 0
@@ -77,22 +87,91 @@ def snapshot(state, memory):
                  last_change_count=len(last), untried_count=len(set(space) - touched),
                  best_gain_over_baseline=sign * (memory.best_validation - baseline)
                  if baseline is not None and memory.best_validation is not None else None)
-    return dict(facts=facts, configs=configs, previous=previous, last=last, space=space,
+    data = dict(facts=facts, configs=configs, previous=previous, last=last, space=space,
                 categories=categories, touched=sorted(touched), successful=sorted(successful))
+    attach_constraints(data, state.task.model, getattr(state, "po_profile", {"parameters": {}}))
+    enrich(data, moves, memory.best_exp_id)
+    return data
+
+
+def enrich(data, moves, best_id, complete=True):
+    """Only preceding measured PO moves. A compound observation never credits an individual."""
+    facts, groups = data["facts"], data["categories"]
+    names = set(data["space"])
+    last = data["last"]
+    single = next(iter(last)) if len(last) == 1 else None
+    categories = lambda keys: sorted({groups[k] for k in keys if groups.get(k)})
+    untried = names.difference(data["touched"])
+    facts.update(last_parameters=sorted(last), last_categories=categories(last),
+                 last_parameter=single, last_direction=None,
+                 last_edit_type="joint" if len(last)>1 else "single" if single else "none",
+                 untried_parameters=sorted(untried),
+                 untried_categories=sorted(set(categories(names)) - set(categories(data["touched"]))))
+    failed, pending, joint, best, losses = set(), set(), set(), set(), {}
+    repeat = directional = loss = 0
+    prior_key = prior_dir = direction = None
+    for edits, local, improvement, actual in moves:
+        key = next(iter(edits)) if len(edits) == 1 else None
+        direction = None
+        if key:
+            a, b = edits[key]
+            if type(a) in (int, float) and type(b) in (int, float):
+                direction = "increase" if b > a else "decrease"
+            pending.discard(key)
+            if local is not None:
+                if local < 0:
+                    failed.add(key)
+                losses[key] = losses.get(key, 0) + 1 if local < 0 else 0
+        if len(edits) > 1:
+            joint = set(edits)
+            if improvement is not None and improvement > 0:
+                pending = set(edits)
+        if improvement is not None and improvement > 0:
+            best = set(edits)
+        same = key is not None and key == prior_key
+        repeat = repeat + 1 if same else int(bool(key))
+        directional = (directional + 1 if same and direction == prior_dir else 1) if direction else 0
+        loss = (loss + 1 if same else 1) if key and local is not None and local < 0 else 0
+        prior_key, prior_dir = key, direction
+    if complete:
+        data["loss_counts"] = losses
+        facts.update(last_direction=direction, same_parameter_streak=repeat, same_direction_streak=directional,
+                     same_parameter_loss_streak=loss, last_joint_parameters=sorted(joint),
+                     failed_parameters=sorted(failed), best_update_parameters=sorted(best),
+                     best_update_change_count=len(best), best_update_categories=categories(best),
+                     untested_joint_members=sorted(pending),
+                     gain_from_executed_parent=moves[-1][3] if moves else None)
+    parent = data["configs"].get(best_id)
+    if parent:
+        for name, action in (("available_parameters", RuleAction()), ("increase_available", RuleAction(direction="increase")),
+                             ("decrease_available", RuleAction(direction="decrease")),
+                             ("adjacent_available", RuleAction(step_size="adjacent"))):
+            facts[name] = sorted(domain(action, data, parent, 1))
+        facts["available_categories"] = categories(facts["available_parameters"])
 
 
 def domain(action, data, parent, cap):
     groups, last, space = data["categories"], data["last"], data["space"]
     seen_groups = {groups.get(k) for k in data["touched"]}
     names = set(parent)
+    facts = data["facts"]
     selected = {
         "any": names, "untried_parameters": names.difference(data["touched"]),
+        "available_parameters": names,
+        "failed_parameters": set(facts.get("failed_parameters", ())),
+        "exclude_last_category": {k for k in names if groups.get(k) not in facts.get("last_categories", ())},
+        "last_joint_members": set(facts.get("last_joint_parameters", ())),
+        "best_update_members": set(facts.get("best_update_parameters", ())),
+        "untested_joint_members": set(facts.get("untested_joint_members", ())),
+        "exclude_repeated_failures": {k for k in names if "loss_counts" in data and
+                                      data["loss_counts"].get(k, 0) < (action.loss_threshold or 1)},
         "last_changed": set(last), "exclude_last_changed": names.difference(last),
         "successful_parameters": set(data["successful"]),
         "untried_categories": {k for k in names if groups.get(k) not in seen_groups},
     }[action.parameter_selection]
     allowed = {}
-    selected = {k for k in selected & names if not action.category or groups.get(k) == action.category}
+    selected = {k for k in selected & names if (not action.category or groups.get(k) == action.category)
+                and k not in action.excluded_parameters and groups.get(k) not in action.excluded_categories}
     for key in sorted(selected):
         direction = action.direction
         if direction in ("continue", "reverse"):
@@ -104,6 +183,20 @@ def domain(action, data, parent, cap):
         spec = space[key]
         choices = spec.get("choices")
         numeric = spec["type"] in ("int", "float")
+        if action.step_size in ("medium", "large"):
+            if key not in ("lr", "learning_rate", "learning-rate") or not numeric or value <= 0:
+                continue
+            low, high = (2, 4) if action.step_size == "medium" else (5, 10)
+            lo, hi = ((value * low, value * high) if direction == "increase"
+                      else (value / high, value / low))
+            if choices is None:
+                lo = max(lo, spec.get("ge", lo))
+                hi = min(hi, spec.get("le", hi))
+                if lo > hi:
+                    continue
+                allowed[key] = dict(direction=direction, ge=lo, le=hi)
+                continue
+            choices = [v for v in choices if lo <= v <= hi]
         if action.step_size == "adjacent":
             if not choices or not numeric:
                 continue
@@ -123,7 +216,10 @@ def domain(action, data, parent, cap):
             continue
         else:
             allowed[key] = dict(direction=direction)
-    return allowed
+    if action.parameter_selection == "available_parameters" and cap != 1:
+        # Independently legal probes at the selected parent, even for a joint action.
+        allowed = feasible_domain(data, parent, allowed, 1, {})
+    return feasible_domain(data, parent, allowed, cap, joint_requirements(action, groups))
 
 
 def permitted(before, after, direction):
@@ -134,7 +230,9 @@ def permitted(before, after, direction):
     return after != before
 
 
-def valid_edit(allowed, changes):
+def valid_edit(allowed, changes, requirements=None):
+    if not covers(requirements or {}, [c["parameter"] for c in changes]):
+        return False
     for edit in changes:
         spec = allowed.get(edit["parameter"])
         if not spec:
@@ -142,26 +240,37 @@ def valid_edit(allowed, changes):
         if "choices" in spec:
             if edit["after"] not in spec["choices"]:
                 return False
-        elif not permitted(edit["before"], edit["after"], spec["direction"]):
+        elif (not permitted(edit["before"], edit["after"], spec["direction"])
+              or ("ge" in spec and not spec["ge"] <= edit["after"] <= spec["le"])):
             return False
     return True
 
 
-def apply_rules(policy, decision, data, fixed_id, best_id):
+def apply_rules(policy, decision, data, fixed_id, best_id, trace=None):
+    if data.get("assigned"):
+        return decision
     skipped = []
     for rule in sorted(policy.rules, key=lambda r: -r.priority):
         if not matches(rule, data["facts"]):
             continue
-        action = rule.action
-        parent_id = {"fixed_baseline": fixed_id, "best_config": best_id,
-                     "previous_config": data["previous"]}[action.parent]
-        limits = [v for v in (decision["limit"], action.max_changes) if v is not None]
-        limit = min(limits, default=None)
-        allowed = domain(action, data, data["configs"].get(parent_id, {}), limit)
-        if not allowed:
-            skipped.append(rule.id)
-            continue
-        return dict(decision, rule_id=rule.id, skipped_rules=skipped, allowed=allowed,
-                    parent_mode="fixed_baseline" if action.parent == "fixed_baseline" else "best_overall",
-                    rule_parent_id=parent_id, limit=limit, action="llm_decide", source="rules")
+        for index, action in enumerate((rule.action, *rule.fallback)):
+            parent_id = {"fixed_baseline": fixed_id, "best_config": best_id,
+                         "previous_config": data["previous"]}[action.parent]
+            limits = [v for v in (decision["limit"], action.max_changes) if v is not None]
+            limit = min(limits, default=None)
+            allowed = domain(action, data, data["configs"].get(parent_id, {}), limit)
+            if trace is not None:
+                trace.append(dict(rule=rule.id, branch=index, parent=parent_id,
+                                  status="selected" if allowed else "empty_domain" if parent_id else "missing_parent"))
+            if not allowed:
+                continue
+            result = dict(decision, rule_id=rule.id, skipped_rules=skipped, allowed=allowed,
+                          parent_mode="fixed_baseline" if action.parent == "fixed_baseline" else "best_overall",
+                          rule_parent_id=parent_id, limit=limit, action="llm_decide", source="rules")
+            if index:
+                result["fallback_index"] = index
+            if req := joint_requirements(action, data["categories"]):
+                result["requirements"] = req
+            return result
+        skipped.append(rule.id)
     return dict(decision, skipped_rules=skipped) if skipped else decision

@@ -4,6 +4,7 @@ from pydantic import create_model
 
 from .conditional_policy import resolve
 from .search_rules import valid_edit
+from .search_space import cited_bundle, legal_config
 from .backend import TrainingBackend, config_diff, read_model_config
 from .env_runner import ExecutionError
 from .profile import parameter_schema, parameter_groups
@@ -15,6 +16,7 @@ from .tool_base import Tool
 def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
     state = registry.state
     state.parameter_groups = parameter_groups(model_profile)
+    state.po_profile = model_profile
     state.po_space = {
         name: {k: spec[k] for k in ("type", "default", "choices", "gt", "ge", "lt", "le") if k in spec}
         for name, spec in model_profile["parameters"].items() if spec.get("tunable", True)
@@ -55,7 +57,7 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
                 state.trace("augmentation_end", exp_id=exp_id, **outcome.data)
                 sessions = destination
             pool = getattr(state, "baseline_pool", None)
-            if pool is not None and state.stage == Stage.BASELINE and not (action or parent or overrides):
+            if pool is not None and state.stage == Stage.BASELINE and not (action or parent):
                 validation, test, trained_artifacts = pool.train(state, backend, exp_id, sessions)
             elif pool is not None and state.stage == Stage.OPTIMIZE_PO and augmentation is None:
                 validation, test, trained_artifacts = pool.train_po(state, backend, exp_id, sessions, overrides)
@@ -109,13 +111,17 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
                               summary="The parent model configuration is required for PO.")
         config = backend.model_configuration(effective_overrides)
         changes = config_diff(before, config)
+        bundle = cited_bundle(decision.get("memory_bundles", {}), getattr(state, "po_citations", ()), changes)
         error = None
         if not changes:
             error = "po_no_change"
-        elif "allowed" in decision and not valid_edit(decision["allowed"], changes):
+        elif bundle and legal_config(state.po_rule_state, config):
+            state.trace("memory_bundle_used", experience_id=bundle, effective_changes=changes, limit=limit)
+        elif "allowed" in decision and (not valid_edit(decision["allowed"], changes, decision.get("requirements"))
+                                        or not legal_config(state.po_rule_state, config)):
             state.trace("rule_violation", rule_id=decision["rule_id"], effective_changes=changes)
             return ToolResult(ok=False, error_type="po_rule_violation",
-                              summary="The proposal violates po_decision.allowed. Follow the listed parameters and values.")
+                              summary="Follow po_decision.allowed, requirements and the model's joint constraints.")
         elif limit is not None and len(changes) > limit:
             error = "po_change_limit"
         state.trace("po_proposal_check", parent_exp_id=parent.exp_id, effective_changes=changes,

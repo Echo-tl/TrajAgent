@@ -144,7 +144,19 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
             payload["po_decision"] = {**signals(working), **decision}
             system += " Follow po_decision and the effective change limit relative to po_parent_configuration. "
             system += GUIDANCE.get(decision["action"], "")
+            if decision.get("memory_bundles"):
+                system += (" First-turn exception: you may instead execute one complete memory_bundles edit "
+                           "exactly and cite its experience_id in experience_ids. Only this exact alternative "
+                           "overrides the rule whitelist and count cap. Do not mix bundles.")
+            if any("ge" in option for option in decision.get("allowed", {}).values()):
+                system += " Relative step bounds ge and le are inclusive absolute values after the change."
             if "allowed" in decision:
+                if "requirements" in decision:
+                    system += (" Satisfy po_decision.requirements jointly on effective changes: include every"
+                               " required parameter and at least one member of EACH required category;"
+                               " satisfy min_changes even when the parent already has some submitted values.")
+                if decision.get("memory_bundles"):
+                    system += " The following limits apply only to ordinary edits."
                 system += (" Only change parameters in po_decision.allowed. Follow each listed choice set or"
                            " direction relative to po_parent_configuration. These restrictions take priority.")
             groups = getattr(state, "parameter_groups", {})

@@ -59,7 +59,7 @@ def outer_usage(path):
     with path.open(encoding="utf8") as stream:
         for line in stream:
             record = json.loads(line)
-            if record.get("kind") not in ("outer_proposer", "trajectory_diagnosis", "experience_synthesis"):
+            if record.get("kind") not in ("outer_proposer", "trajectory_diagnosis", "experience_synthesis", "policy_revision"):
                 continue
             group = totals.setdefault(str(record.get("round")), {})
             row = group.setdefault(record["kind"], dict(calls=0, retries=0, truncated=0,
