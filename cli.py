@@ -107,6 +107,8 @@ def main(argv=None):
     evolve.add_argument("--comparison-patience", type=int,
                         help="Stop after this many epochs without validation improvement.")
     evolve.add_argument("--save-weights", action=argparse.BooleanOptionalAction, default=True)
+    evolve.add_argument("--no-final-test", action="store_true",
+                        help="Freeze the formal workflow without starting the sealed four-arm test.")
     args = parser.parse_args(argv)
     previous_wait = os.environ.get("TRAJAGENT_BALANCE_WAIT_SECONDS")
     if getattr(args, "balance_wait_seconds", None) is not None:

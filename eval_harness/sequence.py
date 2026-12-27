@@ -131,6 +131,7 @@ def suites(args, task):
     from harness.budgets import budget_for
     plan = budget_for(task.model, task.dataset)
     budget = dict(epochs=1 if args.pilot else plan.formal_epochs,
+                  sample_sequences=(plan.screen_samples or plan.formal_samples) if args.pilot else plan.formal_samples,
                   early_stopping_patience=None if args.pilot else plan.patience,
                   stage_turns=1 if args.pilot else plan.stage_turns,
                   threads=4, timeout_seconds=None, total_seconds=None)

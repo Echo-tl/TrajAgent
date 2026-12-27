@@ -200,7 +200,7 @@ MulT-TTE 支持 Porto 和成都单次运行，仅 Porto 已接入外层演化。
 在项目根目录运行 `python -m harness.splits --data-root ../data` 检查所有可执行组合；可加 `--model TrajGPT --dataset geolife`。命令只读训练和验证输入，显示目录、内外层数量、模型参数和预算。正式部署连同数据复制 `input_format/_splits_v2`。只给旧版目录时会沿用历史划分，部署后务必先运行此检查。
 
 - 以 [catalog.json](specs/catalog.json) 的启用状态、Harness 路由、参数默认值为准。按模型与数据集读取 [training_budgets.json](specs/training_budgets.json) 中的 `split`，其中 `source` 相对 input_format，`manifest` 相对 _splits_v2。索引与原文件共同决定分区，validation 子目录的实体副本仅供核查。不要改动冻结的索引。
-- 数据根可传 data、dataset 或 input_format。检测到 _splits_v2 后，缺失清单或摘要不匹配即报错。单次 baseline、PO 和校准均只读内层验证，外层专供策略演化，终测由冻结工作流单独执行。新版成都 MulT-TTE 自动定位隔离副本，仅支持单次运行及校准。
+- 数据根可传 data、dataset 或 input_format。检测到 _splits_v2 后，缺失清单或摘要不匹配即报错。单次 baseline、PO 和校准均只读内层验证，外层专供策略演化，正式嵌套验证和 Porto MulT-TTE 进化成功冻结后自动执行四组终测，相同配置复用得分。用 `--no-final-test` 延后终测，试跑和控制组检查不自动终测。新版成都 MulT-TTE 自动定位隔离副本，仅支持单次运行及校准。
 - 接入新模型时注册模型卡和后端，逐数据集提供预算、分区清单文件名、相对路径、索引单位、输入角色及 SHA256。新格式还需实现后端的加载、验证和外层评分。先执行 `python -m harness.selection` 和上述数据检查，再开展校准。参考路径清单 model_paths.json 不自动授权执行。
 
 [预算表](specs/training_budgets.json)按模型和数据集管理。以下为默认上限，正式比较的 Baseline、Reference、Candidate 共用规则。校准和预筛均不用于最终测试。

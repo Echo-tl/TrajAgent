@@ -206,7 +206,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     optimizer = torch.optim.Adam(
         model.parameters(), lr=float(cfg["learning_rate"]), weight_decay=float(cfg["L2"])
     )
-    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=20, gamma=float(cfg["gamma"]))
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=5, gamma=float(cfg["gamma"]))
 
     epochs = int(cfg["epochs"])
     patience = cfg.get("early_stopping_patience")
@@ -215,8 +215,10 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     best_metrics = None
     best_weights = None
     history = []
+    learning_rates = []
 
     for epoch in range(epochs):
+        learning_rates.append(optimizer.param_groups[0]["lr"])
         model.train()
         kl_weight = min(1.0, (epoch + 1) / 5.0) * 0.01
         for indices in train_loader:
@@ -277,6 +279,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             "num_cats": state["num_cats"],
             "best_epoch": best_epoch + 1,
             "epochs_run": len(history),
+            "learning_rates": learning_rates,
             "epochs_budgeted": epochs,
             "steps_per_epoch": len(train_loader),
             "history": history,

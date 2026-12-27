@@ -260,8 +260,8 @@ def test_volunteer_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
         "L2": 1e-5,
         "gamma": 0.5,
         "batchsize": 8,
-        "epochs": 2,
-        "early_stopping_patience": 2,
+        "epochs": 6,
+        "early_stopping_patience": 6,
     }
     files = {"train": str(root / "train.csv"), "val": str(root / "val.csv")}
     data = {
@@ -277,7 +277,8 @@ def test_volunteer_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
     split_info = json.loads((work / "split_info.json").read_text(encoding="utf8"))
     assert 0.0 <= val_metrics["JSD"] <= np.log(2.0) + 1e-6
     assert val_metrics["NLL"] >= 0.0
-    assert split_info["epochs_run"] == 2
+    assert split_info["epochs_run"] == 6
+    assert split_info["learning_rates"] == pytest.approx([0.005] * 5 + [0.0025])
     assert (work / "weights.pt").is_file()
 
     outer_data = {**data, "validation_ids": [7, 8, 9, 10]}

@@ -114,11 +114,11 @@ def test_evolve_two_rounds(legacy_catalog, monkeypatch, toggle):
         monkeypatch.setattr(workflow, "DEFAULT_MEMORY_ROOT", Path(directory) / "shared")
         assert cli.main(["evolve", "--shared-evolve", "--query", "joint NYC", "--llm-model", "offline", "--pilot",
                          "--data-root", directory, "--output-dir", directory, "--rounds", "2"]) == 0
-        manifest = json.loads(next(Path(directory).rglob("workflow.json")).read_text())
+        manifest = json.loads(next(Path(directory).rglob("workflow.json")).read_bytes())
         assert manifest["completed"] and not manifest["final_test_run"]
         from traj_rsi.task_memory import TaskMemory
         root = Path(directory)
-        protocol = json.loads(next(root.rglob("workflow.json")).with_name("protocol.json").read_text())
+        protocol = json.loads(next(root.rglob("workflow.json")).with_name("protocol.json").read_bytes())
         protocol.update(device=987, source="changed", endpoint_hash="new")
         shared = TaskMemory(root / "shared", protocol)
         assert shared.previous["round_index"] == 2
@@ -128,7 +128,7 @@ def test_evolve_two_rounds(legacy_catalog, monkeypatch, toggle):
         assert len((restored / "evolution_memory.jsonl").read_text(encoding="utf8").splitlines()) == 2
         assert (restored / "gated.json").is_file()
         assert (restored / "trajectories.sqlite3").is_file()
-        study = json.loads(Path(manifest["study"]).read_text())
+        study = json.loads(Path(manifest["study"]).read_bytes())
         assert len(diagnoses) == 2
         with closing(sqlite3.connect(manifest["trajectory_memory"])) as db:
             assert dict(db.execute("SELECT role, count(*) FROM trajectories GROUP BY role")) == {

@@ -7,7 +7,7 @@ from statistics import mean, stdev
 from uuid import uuid4
 
 from eval_harness.report import read_jsonl
-from eval_harness.runner import run_case
+from eval_harness.runner import run_case, run_with_retry
 from eval_harness.suite import digest_file
 from harness.policy_registry import read_json
 from harness.llm_provider import ToolCall
@@ -178,8 +178,8 @@ def comparison(reference, candidate, sign):
         trial = trials.get(ref["seed"])
         if trial is None:
             continue
-        if any(r["status"] != "done" or r["training_failures"] or r.get("validation") is None
-               or not isfinite(r["validation"]) for r in (ref, trial)):
+        if any(r["status"] != "done" or any(r.get(k) is None or not isfinite(r[k])
+               for k in ("validation", "baseline_validation")) for r in (ref, trial)):
             errors.append(f"Invalid search on seed {ref['seed']}")
             continue
         if not ref.get("baseline_weights_sha256") or any(
@@ -189,6 +189,8 @@ def comparison(reference, candidate, sign):
             continue
         gain = sign * (trial["validation"] - ref["validation"])
         pairs.append(dict(seed=ref["seed"], reference=ref["validation"], candidate=trial["validation"],
+                          reference_training_failures=ref["training_failures"],
+                          candidate_training_failures=trial["training_failures"],
                           reference_run=ref["run_dir"], candidate_run=trial["run_dir"],
                           same_search=same_search(ref, trial), gain=gain, cr_gain=gain))
     gains = [pair["gain"] for pair in pairs]
@@ -256,9 +258,11 @@ class Comparer:
         def run(seed):
             case = self.suite.cases[0].model_copy(update=dict(seed=seed, case_id=f"search-{seed}"))
             llm_seed = seed
-            args = Namespace(**options, distilled_experiences=distilled, llm_seed=llm_seed,
-                             shared_prefix=SharedPrefix(matched[seed], parent, policy) if seed in matched else None)
-            row = run_case(args, self.suite, case, self.data, directory, evaluation, self.suite.llm_model, policy)
+            args = Namespace(**options, distilled_experiences=distilled, llm_seed=llm_seed)
+            def attempt():
+                args.shared_prefix = SharedPrefix(matched[seed], parent, policy) if seed in matched else None
+                return run_case(args, self.suite, case, self.data, directory, evaluation, self.suite.llm_model, policy)
+            row = run_with_retry(args, case, directory, attempt)
             if isolated and (row["retrieval_hits"] or any(
                     ctx.get("retrieval_enabled") or ctx.get("injected") for ctx in row["policy_contexts"])):
                 raise ValueError("Long-term memory detected during isolated trajectory-policy evaluation.")

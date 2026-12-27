@@ -1,4 +1,4 @@
-"""One bounded strategy study, with no final-test execution."""
+"""Run a bounded strategy study and evaluate the frozen result on sealed data."""
 import argparse
 import json
 from pathlib import Path
@@ -298,12 +298,10 @@ def run_workflow(args):
         llm_base_url=args.llm_base_url, experience_retrieval=True, distilled_experiences=prior,
         compare_to=None, output_dir=output / "diagnosis", save_weights=args.save_weights,
         baseline_pool=BaselinePool() if comparison == "crr" else None, parallel=parallel)
-    if explore:
-        options.validate_exploration = lambda c: c["status"] == "done" and not c["training_failures"] and bool(first_edit(c))
     report, directory = evaluate_suite(options, parent)
     branches = []
     if explore:
-        missing = [c["seed"] for c in report["cases"] if not options.validate_exploration(c)]
+        missing = [c["seed"] for c in report["cases"] if c["status"] != "done"]
         if missing:
             write_json(output / "initial_collection.json", dict(missing_reference_seeds=missing,
                        collected=len(report["cases"]) - len(missing), expected=3 * len(report["cases"])))
@@ -311,6 +309,9 @@ def run_workflow(args):
         tried = list(report["cases"])
         plans = {"reference": {c["case_id"]: first_edit(c) for c in tried}}
         for branch in ("explore_a", "explore_b"):
+            if not any(first_edit(c) for c in tried):
+                print("Skipping optional exploration: no successful first edit.", flush=True)
+                break
             plan = propose_start(provider, suites[0], parent, tried, output / "llm_calls.jsonl", branch)
             plans[branch] = plan["overrides"]
             write_json(output / "initial_branches.json", plans)
@@ -321,7 +322,7 @@ def run_workflow(args):
             branch_options.initial_overrides = edit
             branch_options.initial_reason = plan["reason"]
             def valid_start(case):
-                return (case["status"] == "done" and not case["training_failures"]
+                return (case["status"] == "done"
                         and case["baseline_reused"] and first_edit(case) == edit)
 
             branch_options.validate_exploration = valid_start
@@ -434,4 +435,9 @@ def run_workflow(args):
         "best_weights_by_case": weights, "final_test_run": False,
     })
     print(f"Workflow result: {output / 'workflow.json'}", flush=True)
+    if success and not args.pilot and (porto or nested) and not getattr(args, "no_final_test", False):
+        from .final import evaluate
+        evaluate(argparse.Namespace(workflow=output / "workflow.json", data_root=args.data_root,
+                                    llm_base_url=provider.base_url, ablation=True, automatic=True))
+        print(f"Final comparison: {output / 'final/comparison.json'}", flush=True)
     return 0 if success else 1

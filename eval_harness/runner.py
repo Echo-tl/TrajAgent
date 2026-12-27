@@ -72,9 +72,17 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
     print(f"{case.case_id} seed={case.seed} run={harness.state.root}", flush=True)
     start = monotonic()
     error = None
+    scoring = False
     try:
         harness.run()
         if args.backend == "real" and (suite.model == "MulT-TTE" or sequence.nested_validation(suite)):
+            if suite.purpose == "final_test":
+                # Never open the sealed set for a search missing a required training stage.
+                from harness.orchestrator import OPTIMIZATION_STAGES
+                successful = {r.stage for r in harness.state.records if r.status == "success"}
+                if not set(OPTIMIZATION_STAGES[harness.effective_mode]) <= successful:
+                    raise ValueError("Incomplete search before sealed scoring.")
+            scoring = True
             scorer = porto.score if suite.model == "MulT-TTE" else sequence.score
             pool = getattr(harness.state, "baseline_pool", None)
             if pool is None:
@@ -83,7 +91,29 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
                 pool.score(harness, suite, case, source, scorer)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"[:1200]
-    return collect_case(harness.state.root, case, suite, monotonic() - start, error)
+    row = collect_case(harness.state.root, case, suite, monotonic() - start, error)
+    if scoring and suite.purpose == "final_test":
+        row["sealed_scoring_started"] = True
+    return row
+
+
+def run_with_retry(args, case, output, attempt):
+    """Retry one incomplete training seed, never a completed search or sealed score."""
+    failed = attempt()
+    validate = getattr(args, "validate_exploration", None)
+    invalid_start = validate and not validate(failed)
+    incomplete = failed["status"] != "done" and failed.get("training_failures", 0)
+    if (args.backend != "real" or failed.get("sealed_scoring_started")
+            or not (incomplete or invalid_start)):
+        return failed
+    write_json(output / f"failed_{case.case_id}.json", failed)
+    row = attempt()
+    row["retry_of"] = failed.get("run_dir")
+    row["retry_training_failures"] = failed.get("training_failures", 0)
+    for key in ("train_attempts", "physical_train_calls", "seconds"):
+        if key in row:
+            row[key] += failed.get(key, 0)
+    return row
 
 
 def evaluate_suite(args, policy=None):
@@ -178,16 +208,8 @@ def evaluate_suite(args, policy=None):
     with patch.dict(BACKENDS, eval_mock=lambda state, runner, profile, model_profile:
                     MockBackend(state, args.mock_fault, model_profile)):
         def run_one(case):
-            row = run_case(args, suite, case, source, output, evaluation_id, llm_model, policy)
-            validate = getattr(args, "validate_exploration", None)
-            if validate and not validate(row):
-                write_json(output / f"failed_seed_{case.seed}.json", row)
-                failed = row
-                row = run_case(args, suite, case, source, output, evaluation_id, llm_model, policy)
-                row["retry_of"] = failed.get("run_dir")
-                for key in ("train_attempts", "physical_train_calls"):
-                    if key in row:
-                        row[key] += failed.get(key, 0)
+            row = run_with_retry(args, case, output, lambda: run_case(
+                args, suite, case, source, output, evaluation_id, llm_model, policy))
             print(f"{case.case_id}: {row['status']}", flush=True)
             return row
         workers = (getattr(args, "parallel", None) or 1) if args.backend == "real" else 1

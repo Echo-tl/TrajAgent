@@ -425,6 +425,8 @@ def pilot_suite(diagnosis, index):
         plan = budget_for(diagnosis.model, diagnosis.dataset)
         updates = dict(epochs=min(plan.screen_epochs, budget.epochs),
                        stage_turns=min(plan.screen_turns, budget.stage_turns))
+        if plan.screen_samples is not None:
+            updates["sample_sequences"] = min(plan.screen_samples, budget.sample_sequences or plan.screen_samples)
     elif diagnosis.model != "MulT-TTE":
         updates = {**updates, "early_stopping_patience": None}
     if diagnosis.screen_turns is not None:
@@ -489,7 +491,9 @@ def measured_screen(args, output, suite, candidates, distilled, audit, index, pa
         if (report["suite_purpose"] != "diagnosis" or
                 report["suite_config_sha256"] != digest_json(suite.model_dump(mode="json")) or
                 len(rows) != len(report["cases"]) or set(rows) != {c.case_id for c in suite.cases} or
-                any(c["status"] != "done" or c["training_failures"] or
+                any(c["status"] != "done" or
+                    (c["training_failures"] and not any(t["status"] == "success"
+                                                       for t in c.get("po_trials", []))) or
                     any(v is None or not isfinite(v) for v in (c["validation"], c["baseline_validation"]))
                     for c in rows.values())):
             continue

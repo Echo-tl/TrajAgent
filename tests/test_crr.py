@@ -34,6 +34,12 @@ def test_acceptance_needs_new_seed_gain_and_consistent_paired_wins():
                 for i, v in enumerate(values)]
 
     refs = cohort([0, 0, 0], "a")
+    recovered = cohort([1, 2, 3], "b")
+    recovered[0]["training_failures"] = 1
+    paired = crr.comparison(refs, recovered, 1)
+    assert paired["complete"] and paired["pairs"][0]["candidate_training_failures"] == 1
+    recovered[0]["validation"] = None
+    assert not crr.comparison(refs, recovered, 1)["complete"]
 
     def judge(first, second, edit="b", sign=1):
         results = [crr.comparison(refs, list(reversed(cohort(v, edit))), sign) for v in (first, second)]
@@ -139,16 +145,39 @@ def study(tmp_path, monkeypatch):
     monkeypatch.setattr("traj_rsi.trajectory_memory.call_proposer_llm", diagnose)
     monkeypatch.setattr("traj_rsi.proposer.call_proposer_llm", propose)
 
-    def run(next_reply, *extra):
+    def run(next_reply, *extra, auto_final=False):
         replies["next"] = next_reply
         code = cli.main(["evolve", "--query", "TrajBERT Porto", "--llm-model", "offline", "--llm-base-url", "http://x",
                          "--data-root", str(tmp_path), "--output-dir", str(tmp_path / "out"),
-                         "--memory-root", str(tmp_path / "memory"), *extra])
+                         "--memory-root", str(tmp_path / "memory"), *([] if auto_final else ["--no-final-test"]), *extra])
         study_path, = (tmp_path / "out").rglob("study.json")
         return code, study_path, json.loads(study_path.read_text(encoding="utf-8"))
     run.diagnoses = diagnoses
     run.trained, run.proposals, run.root = trained, proposals, tmp_path
     return run
+
+
+def test_automatic_final_after_transient_baseline_failure(study, monkeypatch):
+    original = SequenceBackend.train
+    failures = []
+
+    def transient(self, exp_id, sessions, overrides):
+        if self.config.seed == 10 and not overrides and not failures:
+            failures.append(exp_id)
+            raise RuntimeError("transient training error")
+        return original(self, exp_id, sessions, overrides)
+
+    monkeypatch.setattr(SequenceBackend, "train", transient)
+    np.savez(next(study.root.rglob("TrajBERT_porto_train.npz")).with_name("TrajBERT_porto_test.npz"),
+             traj=np.zeros((10, 2, 4)))
+    code, _, _ = study(lambda *_: "KEEP_POLICY", "--rounds", "1", auto_final=True)
+    path = next(study.root.rglob("workflow.json"))
+    manifest = json.loads(path.read_bytes())
+    assert failures and code == 0 and manifest["completed"] and manifest["final_test_run"]
+    summary = json.loads((path.parent / manifest["final_comparison"]).read_bytes())
+    assert set(summary["scores"]) == set("ABCD")
+    assert all(set(scores) == {"100", "101", "102"} for scores in summary["scores"].values())
+    assert len(list(path.parent.rglob("failed_diagnosis-0-10.json"))) == 1
 
 
 def test_v1_competition_then_writeback_and_final(study, monkeypatch):
@@ -723,3 +752,35 @@ def test_retry_only_failed_exploration_seed(study, monkeypatch):
     assert code == 0 and sorted(seeds) == [10, 11, 11, 12]
     data = json.loads(next(study.root.rglob("initial_collection.json")).read_text(encoding="utf-8"))
     assert data["collected"] == 9
+
+
+def test_one_failed_candidate_preserves_completed_reference(study, monkeypatch):
+    original = SequenceBackend.train
+    failed = []
+
+    def train(self, exp_id, sessions, overrides):
+        if self.config.seed == 10 and exp_id == "exp-003" and not failed:
+            failed.append(exp_id)
+            raise RuntimeError("one unstable candidate")
+        return original(self, exp_id, sessions, overrides)
+
+    monkeypatch.setattr(SequenceBackend, "train", train)
+    code, _, _ = study(lambda *_: "KEEP_POLICY", "--rounds", "1")
+    assert failed and code == 0
+    report = json.loads(next(study.root.glob("out/*/workflows/*/diagnosis/*/report.json")).read_bytes())
+    case = next(c for c in report["cases"] if c["seed"] == 10)
+    assert case["training_failures"] == 1 and case["status"] == "done" and "retry_of" not in case
+    assert case["po_trials"][-1]["status"] == "success"
+
+
+def test_retry_is_bounded_and_never_repeats_sealed_scoring(tmp_path):
+    from types import SimpleNamespace as N
+    from eval_harness.runner import run_with_retry
+    for sealed, expected in [(False, 2), (True, 1)]:
+        calls = []
+        def attempt():
+            calls.append(1)
+            return dict(status="failed", training_failures=1, physical_train_calls=1,
+                        sealed_scoring_started=sealed)
+        row = run_with_retry(N(backend="real"), N(case_id="case"), tmp_path, attempt)
+        assert len(calls) == row["physical_train_calls"] == expected

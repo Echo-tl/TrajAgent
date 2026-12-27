@@ -689,7 +689,7 @@
         "poi_weight": {"category": "optimization", "type": "float", "ge": 0, "le": 1, "default": 0.1, "description": "POI 相关损失权重。提高权重可强化该目标的训练信号，但可能挤压其他目标。降低权重可缓解目标冲突，但该项监督可能不足。"},
         "learning_rate": {"category": "optimization", "type": "float", "gt": 0, "le": 0.01, "default": 0.00015, "description": "学习率。步长较大时可能更快降低损失，也可能越过较优解而震荡。较小步长有利于细调，但有限轮数内可能收敛不足。"},
         "L2": {"category": "regularization", "type": "float", "ge": 0, "le": 0.1, "default": 1e-05, "description": "L2 正则化系数。加大衰减可限制权重增长，也可能压低有效特征的贡献。减小衰减放宽拟合空间，但可能加重过拟合。"},
-        "gamma": {"category": "optimization", "type": "float", "gt": 0, "le": 1, "default": 0.5, "description": "StepLR 学习率衰减系数。系数较小时学习率衰减较快，可减少后期震荡，但可能过早停滞。系数较大时保留较大步长，但后期精调可能受限。"},
+        "gamma": {"category": "optimization", "type": "float", "gt": 0, "le": 1, "default": 0.5, "description": "本地 Harness 每 5 轮将学习率乘以 gamma，第 6 轮首次使用衰减值。实际学习率记录在 split_info.json 的 learning_rates 中。系数较小时学习率衰减较快，可减少后期震荡，但可能过早停滞。系数较大时保留较大步长，但后期精调可能受限。"},
         "batchsize": {"category": "training", "type": "int", "ge": 1, "le": 128, "default": 32, "description": "每步训练批大小（本地默认 32，官方为 1）。较大批次可降低梯度噪声，但占用更多显存且每轮更新较少。较小批次可增加更新次数，但波动可能更大。"}
       }
     },

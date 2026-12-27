@@ -82,7 +82,16 @@ python cli.py evolve --llm-model self-hosted/deepseek-v4.1-flash-1017 \
 
 Nested studies use 60% of validation for inner search and the full remaining 40%
 for diagnosis, screening and paired policy selection. See `evolve_suite.json` for
-the shared outer IDs. The final test stays sealed. Joint76 retains its predefined cohorts.
+the shared outer IDs. Joint76 retains its predefined cohorts.
+Formal nested studies and Porto MulT-TTE automatically run sealed evaluation after
+freezing the policy and memory. The four arms compare initial and frozen policies
+with initial and frozen memory. Trajectory-policy V1 disables retrieval for A and B.
+Identical arms can reuse scores. See `final/comparison.json` and `workflow.json`.
+Pilot and control runs skip this step. To defer testing, use `--no-final-test`
+and later run `python -m traj_rsi.final --workflow PATH --data-root ROOT --ablation`.
+Each incomplete training seed can retry once before sealed scoring. Completed
+searches retain their valid scores and failed trial records. Never rerun a seed
+based on its test score.
 Use `--separate-evolve` to split the outer cohort in half for a separate selection set.
 Only use `--shared-evolve` to replay legacy candidate-only screening and budgets.
 

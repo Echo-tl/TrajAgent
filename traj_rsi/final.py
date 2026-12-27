@@ -129,12 +129,15 @@ def evaluate(args):
     same_memory = ((memories["initial"] or {}).get("entries", []) == (memories["frozen"] or {}).get("entries", []))
     if v1:
         same_memory = not (memories["frozen"] or {}).get("entries")
-    if not v1 and same_policy and (same_memory or not ablation):
+    automatic = getattr(args, "automatic", False)
+    if not automatic and not v1 and same_policy and (same_memory or not ablation):
         print("Final evaluation skipped: the policy did not change"
               + (" and neither did the memory." if ablation else ". Use --ablation to test the memory."))
         return {"skipped": "unchanged_policy"}
     # Identical arms would only repeat the same search, so they share one evaluation.
     reused = {"B": "A", "D": "C"} if ablation and same_policy else {}
+    if automatic and ablation and not v1 and memories["initial"] == memories["frozen"]:
+        reused.update(C="A", D="A" if same_policy else "B")
     output = folder / "final"
     def held_out_hash():
         if len(test_files) == 1:

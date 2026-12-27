@@ -16,6 +16,29 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+@pytest.mark.parametrize("model", ["STHR", "MMTEC", "MM-STGED", "MobilityGPT"])
+@pytest.mark.parametrize("dataset", ["porto", "chengdu"])
+def test_sequence_evolution_sample_budgets(model, dataset, monkeypatch, tmp_path):
+    from harness.schemas import TaskSpec
+    from traj_rsi.workflow import prepare_suites
+    from traj_rsi.evolution import pilot_suite
+
+    entry = load_catalog()["models"][model]
+    route = entry["harness"]
+    task = TaskSpec(model=model, dataset=dataset, city=dataset.title(), task=entry["task"],
+                    mode="po", metric_name=route["metric_name"], higher_is_better=route["higher_is_better"])
+    args = SimpleNamespace(data_root=tmp_path, pilot=False, llm_model="offline",
+                           llm_tool_mode="auto", llm_extra_body={})
+    monkeypatch.setattr(sequence, "fingerprint", lambda *_: "a" * 64)
+    monkeypatch.setattr(sequence, "partitions", lambda *_: {"evolve": [[1, 2, 3, 4]]})
+    diagnosis, selection, final = prepare_suites(args, task)
+    formal, screen = (20000, 10000) if dataset == "porto" else (None, None)
+    assert all(s.budget.sample_sequences == formal for s in (diagnosis, selection, final))
+    assert pilot_suite(diagnosis, 1).budget.sample_sequences == screen
+    args.pilot = True
+    assert prepare_suites(args, task)[0].budget.sample_sequences == screen
+
+
 def test_mhsa_geolife_user_time_split(tmp_path):
     from harness.mhsa_data import geolife_validation_groups
     from pathlib import Path
