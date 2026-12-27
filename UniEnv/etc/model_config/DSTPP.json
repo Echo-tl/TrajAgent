@@ -2,7 +2,7 @@
 "batch_size":64,
 "d_inner":64,
 "n_layers":4,
-"learning_rate":0.001,
-"dropout":0.1,
+"learning_rate":0.0004,
+"dropout":0.25,
 "weight_decay":0.01
 }

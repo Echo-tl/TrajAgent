@@ -80,7 +80,8 @@ def test_pool_shares_po_and_baseline_and_never_used_for_test(tmp_path, monkeypat
     assert audit_result["summary"]["same_as_reference"] == 1
     assert audit_result["summary"]["exceeds_rr_gap"] == 0
     # C proposes the default value: an invalid action keeps the incumbent and still counts.
-    proposals = iter([0.0005, 0.0001])
+    default_rate = load_catalog()["models"][model]["parameters"]["learning_rate"]["default"]
+    proposals = iter([0.0005, default_rate])
     monkeypatch.setattr(runner, "OpenAICompatibleProvider", lambda *a: OfflineProvider(
         {}, {"default_proposals": [{"learning_rate": next(proposals)}]}))
     invalid = audit(args, suite, {"cases": [first]}, parent, initial, tmp_path / "invalid")

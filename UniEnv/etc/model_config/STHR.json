@@ -7,7 +7,7 @@
   "st_total_value_depth": 24,
   "day_embedding_dim": 4,
   "time_embedding_dim": 2,
-  "lamb": 0.5,
+  "lamb": 0.8,
   "train_batch_size": 500,
-  "lr": 0.001
+  "lr": 0.0004
 }

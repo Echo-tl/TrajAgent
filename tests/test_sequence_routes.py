@@ -228,7 +228,7 @@ def test_trajbert_training_parameters():
     entry = load_catalog()["models"]["TrajBERT"]
     defaults = {name: spec["default"] for name, spec in entry["parameters"].items()}
     assert defaults == {"hidden_size": 128, "num_attention_heads": 4, "num_hidden_layers": 2,
-                        "learning_rate": 1e-4, "batch_size": 256, "dropout": 0.1, "weight_decay": 1e-5}
+                        "learning_rate": 4e-5, "batch_size": 256, "dropout": 0.25, "weight_decay": 1e-5}
     validate_parameters(entry, {"learning_rate": 5e-4, "batch_size": 64, "dropout": 0.2, "weight_decay": 0})
     for bad in ({"learning_rate": 1e-2}, {"batch_size": 32}, {"dropout": 0.5}, {"weight_decay": -1e-5},
                 {"dropout": float("nan")}):
@@ -247,7 +247,7 @@ def test_dstpp_training_parameters():
     entry = load_catalog()["models"]["DSTPP"]
     defaults = {name: spec["default"] for name, spec in entry["parameters"].items()}
     assert defaults == {"batch_size": 64, "d_inner": 64, "n_layers": 4,
-                        "learning_rate": 1e-3, "dropout": 0.1, "weight_decay": 0.01}
+                        "learning_rate": 4e-4, "dropout": 0.25, "weight_decay": 0.01}
     validate_parameters(entry, {"learning_rate": 5e-4, "dropout": 0.2, "weight_decay": 0})
     for bad in ({"learning_rate": 1e-2}, {"learning_rate": 0}, {"dropout": 0.5}, {"weight_decay": 0.5}):
         with pytest.raises(ValueError):
