@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from .sequence_train import save, step
-from .volunteer_data import build_training_state, compute_jsd_metrics, encode_sessions, read_sessions
+from .volunteer_data import select_training_users, build_training_state, compute_jsd_metrics, encode_sessions, read_sessions
 
 
 def _load_volunteer_module():
@@ -84,7 +84,12 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
 
     files = {key: Path(path) for key, path in data["files"].items()}
     limit = data.get("sample_sequences")
+    user_limit = data.get("sample_users")
     train_sessions = read_sessions(files["train"], limit=limit)
+    if user_limit:
+        # Preserve complete histories and keep sampling independent of the validation split.
+        users = select_training_users(train_sessions, user_limit)
+        train_sessions = [row for row in train_sessions if row[0] in users]
     state = build_training_state(train_sessions)
     encoded_train = encode_sessions(train_sessions, state, strict_train=True)
     if not encoded_train:
@@ -196,7 +201,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     if checkpoint is not None:
         model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
         if final:
-            test_sessions = read_sessions(files["test"], limit=limit)
+            test_sessions = read_sessions(files["test"], allowed_users=users if user_limit else None)
             encoded_test = encode_sessions(test_sessions, state, strict_train=False)
             if not encoded_test:
                 raise ValueError("VOLUNTEER test split has no sessions covered by training users and POIs.")
@@ -266,7 +271,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     if weights:
         torch.save(best_weights, "weights.pt")
     if "test" in files:
-        test_sessions = read_sessions(files["test"], limit=limit)
+        test_sessions = read_sessions(files["test"], allowed_users=users if user_limit else None)
         encoded_test = encode_sessions(test_sessions, state, strict_train=False)
         save("test", evaluate(VOLUNTEERTensors(encoded_test, dev)))
     save(

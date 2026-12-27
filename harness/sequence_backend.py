@@ -26,7 +26,9 @@ class SequenceBackend:
             raise ValueError("Expected Porto evolution protocol.")
         cohort = self.config.fixed_partition and self.config.evaluation_purpose in ("diagnosis", "policy_selection") and not outer
         sealed = self.config.fixed_partition and self.config.evaluation_purpose == "final_test"
-        if self.config.sample_users or (self.config.fixed_partition and not (outer or cohort or sealed)):
+        if self.task.model == "VOLUNTEER" and self.config.sample_users and self.config.sample_sequences:
+            raise ValueError("Choose either --sample-users or --sample-sequences for VOLUNTEER.")
+        if (self.config.sample_users and self.task.model != "VOLUNTEER") or (self.config.fixed_partition and not (outer or cohort or sealed)):
             raise ValueError("These sequence files have no Joint76 user IDs. Use --sample-sequences.")
         files = self.files(self.config.formatted_input)
         nested = getattr(self.config, "sequence_outer_validation", False)
@@ -47,6 +49,8 @@ class SequenceBackend:
                 raise ValueError(f"Missing sequence input: {path}")
         self.validation_only = not any(k == "test" or k.startswith("test_") for k in files)
         metadata = {}
+        if self.task.model == "VOLUNTEER" and self.config.sample_users:
+            metadata["sample_users"] = self.config.sample_users
         if saved:
             from .budgets import budget_for
             plan = budget_for(self.task.model, self.task.dataset)
@@ -54,8 +58,7 @@ class SequenceBackend:
                 files[k].name != v for k, v in plan.split.files.items() if k != "test" and not k.startswith("test_")
             ):
                 raise ValueError("Backend files differ from the registered split")
-            metadata = dict(split_sha256=saved["split_sha256"],
-                            budget=plan.model_dump())
+            metadata.update(split_sha256=saved["split_sha256"], budget=plan.model_dump())
         write_json(self.baseline, {"validation_ids": inner_ids, **metadata,
                                    **({"calibration": True} if getattr(self.config, "calibration", False) else {}),
                                    "files": {k: str(v) for k, v in files.items()},

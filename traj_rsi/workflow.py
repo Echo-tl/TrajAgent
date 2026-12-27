@@ -97,11 +97,19 @@ def prepare_suites(args, task):
     if (turns is not None or screen is not None) and (args.pilot or task.mode != "po"
             or route["backend"] not in ("generation", "recovery", "trajgpt", "getnext", "s2tul", "trajcl", "mhsa", "sthr", "mmstged", "mobilitygpt", "volunteer", "cacsr", "mmtec", "travel_time")):
         raise ValueError("Search budget overrides require a formal sequence or MulT-TTE PO study.")
+    user_count = getattr(args, "sample_users", None)
+    if user_count is not None and task.model != "VOLUNTEER":
+        raise ValueError("--sample-users during evolution requires VOLUNTEER.")
     if route["backend"] in ("generation", "recovery", "trajgpt", "getnext", "s2tul", "trajcl", "mhsa", "sthr", "mmstged", "mobilitygpt", "volunteer", "cacsr", "mmtec"):
         from eval_harness.sequence import suites as sequence_suites
         evolve, _, final = sequence_suites(args, task)
         evolve = comparison_budget(args, evolve)
         final = final.model_copy(update={"budget": evolve.budget})
+        if task.model == "VOLUNTEER":
+            count = 1000 if user_count is None else user_count
+            search = type(evolve.budget).model_validate({**evolve.budget.model_dump(), "sample_users": count})
+            evolve = evolve.model_copy(update={"budget": search})
+            final = final.model_copy(update={"budget": search})
         prepared = split_suites(args, evolve, final)
         check_suite_roles(*prepared)
         return prepared

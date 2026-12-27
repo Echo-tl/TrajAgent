@@ -446,9 +446,9 @@
       "stage_turns": 4,
       "screen_turns": 2,
       "split": {
-        "source": "_splits_v2/input_format/foursquare/GETNext",
-        "manifest": "foursquare_GETNext.json",
-        "sha256": "09909da26b70698ff94e4de9f8d80b260b8690745fa288c032ddb0ccd2736e8a",
+        "source": "foursquare/NYC",
+        "manifest": "foursquare_VOLUNTEER.json",
+        "sha256": "56010e00de6e5f6ed1ea5e5a16d97dac9b21f10abdb26450166b08e54f592da4",
         "files": {
           "train": "train.csv",
           "val": "val.csv",

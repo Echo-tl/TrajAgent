@@ -10,7 +10,7 @@
 - **Baseline 角色**：POI 人类活动轨迹生成的**首选**模型（KDD 2023，清华 FIB Lab，OpenAlex 引用 97）。GPS 方向对应 [TrajGPT](TrajGPT.md)。
 - **论文模式与接入候选**：TrajAgent 论文未报告该模型，`baseline` / `po` 为接入候选。
 - **评测指标**：`JSD`（越低越好）。官方仓库不含评测脚本，论文指标未核实，接入口径建议沿用 JSD。
-- **当前接入状态**：已接入当前 Harness（`volunteer` 后端：`UniEnv/model_lib/VOLUNTEER/model.py`、`harness/volunteer_data.py`、`harness/volunteer_train.py`，共享 `foursquare_GETNext.json` 冻结用户分区）。官方仓库：[tsinghua-fib-lab/VOLUNTEER](https://github.com/tsinghua-fib-lab/VOLUNTEER)。
+- **当前接入状态**：已接入当前 Harness（`volunteer` 后端：`UniEnv/model_lib/VOLUNTEER/model.py`、`harness/volunteer_data.py`、`harness/volunteer_train.py`，使用 `foursquare/NYC` 和独立的 `foursquare_VOLUNTEER.json`。保留原 train/val/test，验证用户按种子 42 分成 3907/2605。单次 run 可用 `--sample-users 1000` 固定抽取完整用户历史，evolve 默认固定抽取 1000 名训练用户，可用 --sample-users 修改。终测沿用同一批用户，仅对其封存会话评分。部署时将仓库 _splits_v2 下该清单复制到数据 input_format/_splits_v2 目录）。官方仓库：[tsinghua-fib-lab/VOLUNTEER](https://github.com/tsinghua-fib-lab/VOLUNTEER)。
 
 ---
 

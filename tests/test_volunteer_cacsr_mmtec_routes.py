@@ -309,6 +309,12 @@ def test_volunteer_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
     assert evolve == selection and len(evolve.cases) == 3
     sequence.verify(root, evolve)
     assert sequence.held_out_file("VOLUNTEER", "foursquare") == "test.csv"
+    from traj_rsi.evolution import pilot_suite
+    assert evolve.budget.sample_users == pilot_suite(evolve, 1).budget.sample_users == 1000
+    args.sample_users = 500
+    diagnosis, selection, final = prepare_suites(args, task)
+    assert diagnosis.budget.sample_users == selection.budget.sample_users == 500
+    assert final.budget.sample_users == 500
 
 
 @pytest.mark.parametrize("dataset,city,include_cat", [
@@ -511,3 +517,12 @@ def test_mmtec_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
     assert evolve == selection and len(evolve.cases) == 3
     sequence.verify(root, evolve)
     assert sequence.held_out_file("MMTEC", "porto") == "test.npy"
+
+
+def test_volunteer_user_sample_is_stable_and_nested():
+    from harness.volunteer_data import select_training_users
+    rows = [(u, str(i), []) for u in range(20) for i in range(3)]
+    chosen = select_training_users(rows, 5)
+    assert len(chosen) == 5
+    assert chosen == select_training_users(reversed(rows), 5)
+    assert chosen < select_training_users(rows, 10)

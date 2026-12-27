@@ -107,6 +107,7 @@ def main(argv=None):
     evolve.add_argument("--comparison-patience", type=int,
                         help="Stop after this many epochs without validation improvement.")
     evolve.add_argument("--save-weights", action=argparse.BooleanOptionalAction, default=True)
+    evolve.add_argument("--sample-users", type=int, help="VOLUNTEER training users during search (default 1000). Final evaluation uses the same users.")
     evolve.add_argument("--no-final-test", action="store_true",
                         help="Freeze the formal workflow without starting the sealed four-arm test.")
     args = parser.parse_args(argv)

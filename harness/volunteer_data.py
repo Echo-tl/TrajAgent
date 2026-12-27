@@ -336,3 +336,10 @@ def compute_jsd_metrics(
         "JSD_distance": jsd_distance,
         "JSD_cat": jsd_cat,
     }
+
+
+def select_training_users(sessions, count):
+    """Use a stable, nested sample independent of training seed and CSV order."""
+    import hashlib
+    users = {row[0] for row in sessions}
+    return set(sorted(users, key=lambda uid: hashlib.sha256(f"volunteer-nyc:{uid}".encode()).digest())[:count])

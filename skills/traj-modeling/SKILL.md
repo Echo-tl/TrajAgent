@@ -94,7 +94,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 | MM-STGED · Porto/Chengdu · po | 与 STHR / MulT-TTE 共享冻结行程分区（60% 内层 + 40% 外层，1/16 固定稀疏掩码，宏观转移仅训练集拟合） | 封存 test.npy | Acc@1 增加 0.01 | 0.03 |
 | TrajBERT · Porto/Chengdu · po | 训练归档中固定留出的 10% 轨迹分成 4 组 | 原始测试归档 | 初始平均基线 MAE 的 1% | 初始平均基线 MAE 的 3% |
 | MobilityGPT · Porto/Chengdu · po | 与 STHR / MulT-TTE 共享冻结行程分区（60% 内层 + 40% 外层，纯自回归无 RCM logit 偏置） | 封存 test.npy | Acc@1 增加 0.01 | 0.03 |
-| VOLUNTEER · Foursquare（NYC）· po | 与 GETNext 共享冻结用户分区（280 内层用户 + 187 外层用户），仅用训练集拟合空间网格与用户画像，确定性采样评估分布 JSD | 封存 test.csv | 初始平均基线 JSD 的 1% | 初始平均基线 JSD 的 3% |
+| VOLUNTEER · Foursquare（NYC）· po | 独立使用 foursquare/NYC（6512 用户，3907 内层 + 2605 外层），仅用训练集拟合空间网格与用户画像，确定性采样评估分布 JSD | 封存 test.csv | 初始平均基线 JSD 的 1% | 初始平均基线 JSD 的 3% |
 | TrajGPT · GeoLife（默认）/Porto · po | 按完整停留点序列分组，将验证序列分为 4 组 | 封存 test.csv | Acc@5 增加 0.01 | 0.03 |
 | CACSR · Foursquare（NYC）/ Gowalla · po / joint | Foursquare 与 GETNext 共享冻结用户分区（280 内层 + 187 外层）；Gowalla 按相同 500 活跃用户 train-only 规则冻结（496 训练用户，验证 410 用户按 60%/40% 分为内层 246 + 外层 164）；支持 10 项签到 DA | 封存 test.csv | Acc@5 增加 0.01 | 0.03 |
 | MMTEC · Porto/Chengdu · po | 与 STHR / MM-STGED / MobilityGPT 共享冻结行程分区（60% 内层 + 40% 外层），离散诱导注意力 + 连续 Neural CDE 双视角 MEC 自监督预训练 + 分离式在线目的地探针 | 封存 test.npy | Acc@1 增加 0.01 | 0.03 |
