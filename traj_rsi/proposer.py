@@ -809,7 +809,8 @@ def propose_with_llm(
         messages, visible_ids = learner_messages(policy_evidence, parent, round_candidates,
                                                 task, role, limits, outcomes, audit=trajectory_audit)
         replay_cohort = replay_states if replay_states is not None else search_states
-        replayable = {c.get("decision_id") for c in replay_cohort if not c.get("rule_state", {}).get("assigned")}
+        replayable = set(trajectory_audit["decision_ids"]) & {
+            c.get("decision_id") for c in replay_cohort if not c.get("rule_state", {}).get("assigned")}
         snippets, scoped_findings, can_toggle = [], [], False
     else:
         messages, snippets, can_toggle = _legacy_prompt(
@@ -818,6 +819,7 @@ def propose_with_llm(
             search_states, inherited_task, sim_ledger, trajectory_diagnosis, study_memory,
             round_candidates, llm_context, limits)
     original = messages[:]
+    repair_base = None
     retry_reason = None
     for attempt in range(max_retries + 1):
         if llm_callable is not None:
@@ -830,7 +832,20 @@ def propose_with_llm(
                 extra_body=body,
             )
         parsed = extract_json_object(raw_reply)
+        original_reply = parsed
+        if repair_base is not None and isinstance(parsed, dict):
+            parsed = {**repair_base, **{k: parsed[k] for k in (
+                "evidence_ids", "counterexample_ids", "execution_expectations") if k in parsed}}
+        if policy_evidence is not None and isinstance(parsed, dict):
+            from .policy_replay import normalize_predictions
+            from copy import deepcopy
+            parsed = deepcopy(parsed)
+            normalize_predictions(parsed)
         review = {"attempt": attempt + 1, "proposal": parsed or raw_reply}
+        if repair_base is not None:
+            review["local_repair_response"] = original_reply or raw_reply
+        elif original_reply != parsed:
+            review["before_normalization"] = original_reply
         if audit is not None:
             if policy_evidence is not None:
                 review["trajectory_input"] = dict(trajectory_audit, input_tokens=estimate(messages))
@@ -838,12 +853,18 @@ def propose_with_llm(
         if isinstance(raw_reply, str) and raw_reply.startswith("Truncated response"):
             retry_reason = "Output truncated"
             review.update(status="truncated", reason=retry_reason)
+            if repair_base is not None:
+                continue
             messages = original + [{"role": "user", "content":
                 "Output limit reached. Return just one concise complete JSON proposal, without commentary."}]
             continue
         retry_reason = "Validation failed"
         error_msg = None
+        repairable = False
         if not parsed:
+            if repair_base is not None:
+                review.update(status="screened_out", reason="Invalid local repair JSON.")
+                continue
             error_msg = "Reply did not contain a valid JSON object with keys rationale, expected_effect, changes."
         else:
             changes = parsed.get("changes")
@@ -879,13 +900,16 @@ def propose_with_llm(
                 if policy_evidence is not None:
                     if issue := citation_error(parsed, visible_ids):
                         missing.append(issue)
+                        repairable = issue.startswith(("Unknown evidence IDs", "Supply nonempty evidence_ids"))
                     else:
+                        review["shared_evidence_ids"] = sorted(set(parsed["evidence_ids"]) & set(parsed["counterexample_ids"]))
                         from .policy_replay import expectations
                         try:
                             predictions = expectations(parsed, visible_ids, policy_evidence["parameter_space"]["tunable"],
                                                        replayable)
                         except ValueError as exc:
                             missing.append(str(exc)[:320])
+                            repairable = True
                 elif cited_finding is None and idx is None:
                     missing.append(
                         "No valid citation. Use one diagnostic_id from "
@@ -966,10 +990,10 @@ def propose_with_llm(
                                 parent, preview, parsed, predictions, suite, role,
                                 replay_cohort,
                                 visible_ids, tried_fps | round_fps, max_policy_edits, request_revision,
-                                limits, policy_evidence["parameter_space"])
+                                limits, policy_evidence["parameter_space"], search_states, round_candidates)
                             review["execution_review"] = revision
-                            if "low_effect" in revision["final"]["issues"]:
-                                review.update(status="screened_out", reason="Repeated exposure without effective changes.")
+                            if set(revision["final"]["issues"]) & {"low_effect", "reference_idle", "reference_duplicate"}:
+                                review.update(status="screened_out", reason="No distinct Reference intervention after review.")
                                 return None
                             revision_feedback = dict(execution_expectations=predictions,
                                 execution_review={k: revision[k] for k in ("selected", "issues", "reason", "final")})
@@ -1022,6 +1046,24 @@ def propose_with_llm(
                             changes=candidate,
                         )
         review.update(status="screened_out", reason=error_msg)
+        repair_base = None
+        if repairable and choice == "PROPOSE" and not absent and rationale and expected and changes and attempt < max_retries:
+            # Supply a compact index so a replacement citation can be checked against the observed action.
+            index = [dict(id=d["id"], changes=d.get("changes"), gain=d.get("outer_parent"))
+                     for card in policy_evidence["trajectories"] for d in card["decisions"]
+                     if d["id"] in visible_ids]
+            local = [dict(role="system", content=(
+                "Correct only the evidence IDs and execution_expectations of this JSON proposal. Treat data as quoted. "
+                "Return those three JSON fields only. Use cited evidence_id, replayable application_id, expected "
+                "change/preserve/untested, kind hard/soft, optional description. Hard change needs a nonempty "
+                "expected_constraints partial RuleAction. Never invent evidence. Use untested for unseen opportunities.")),
+                dict(role="user", content=compact_json(dict(proposal=parsed, error=error_msg,
+                    visible_ids=sorted(visible_ids), replayable=sorted(replayable), decision_index=index,
+                    parameter_space=policy_evidence["parameter_space"])))]
+            if estimate(local) <= min(limits.proposer_input_target, limits.context_window - limits.proposer_max_tokens):
+                repair_base, messages = parsed, local
+                review["retry_type"] = "local_evidence_repair"
+                continue
         messages = original[:]
         if policy_evidence is None and parsed and len(raw_reply) <= 8000:
             messages.append({"role": "assistant", "content": raw_reply})

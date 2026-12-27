@@ -1,0 +1,12 @@
+{
+  "d_model": 64,
+  "num_heads": 8,
+  "anchor_length": 4,
+  "hidden_size": 128,
+  "output_size": 64,
+  "n": 5,
+  "eps": 512.0,
+  "batch_size": 512,
+  "lr": 0.03,
+  "teacher_momentum": 0.996
+}

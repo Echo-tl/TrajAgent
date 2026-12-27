@@ -4,6 +4,8 @@ import math
 import os
 from pathlib import Path
 
+from .backend import Augmentation
+from .schemas import PaperAugmentationArgs, augmentation_args
 from .state import write_json
 
 
@@ -32,7 +34,7 @@ class SequenceBackend:
         saved = manifest(self.config.formatted_input, model=self.task.model, dataset=self.task.dataset)
         if saved:
             inner_ids = saved["inner"]
-        elif nested or (getattr(self.config, "calibration", False) and self.task.model in ("TrajBERT", "TrajGPT", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR", "MM-STGED", "MobilityGPT")):
+        elif nested or (getattr(self.config, "calibration", False) and self.task.model in ("TrajBERT", "TrajGPT", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR", "MM-STGED", "MobilityGPT", "VOLUNTEER", "CACSR", "MMTEC")):
             from eval_harness.sequence import partitions
             inner_ids = partitions(self.config.formatted_input, self.task.model)["inner"]
         else:
@@ -276,4 +278,68 @@ class MobilityGPTBackend(SequenceBackend):
         config = super().model_configuration(overrides)
         if config["n_embd"] % config["n_head"] != 0:
             raise ValueError("n_embd must be divisible by n_head.")
+        return config
+
+
+class VOLUNTEERBackend(SequenceBackend):
+    supported_datasets = ("foursquare",)
+    split = "prepared check-in activity sessions in separate train/val/test CSV files with user-group validation splits"
+
+    def files(self, root):
+        return {split: root / f"{split}.csv" for split in ("train", "val", "test")}
+
+
+class CACSRBackend(SequenceBackend):
+    supported_datasets = ("foursquare", "gowalla")
+    split = "prepared check-in sequences with user-group validation splits and optional train-only check-in DA"
+    augmentation = Augmentation("trajectory_da", PaperAugmentationArgs)
+
+    def __init__(self, state, runner, profile, model_profile):
+        super().__init__(state, runner, profile, model_profile)
+        self.augmentation = Augmentation("trajectory_da", augmentation_args(getattr(self.config, "policy", None)))
+
+    def files(self, root):
+        return {split: root / f"{split}.csv" for split in ("train", "val", "test")}
+
+    def preprocess(self):
+        stats, artifacts = super().preprocess()
+        if self.baseline.is_file():
+            manifest = json.loads(self.baseline.read_text(encoding="utf8"))
+            train_path = Path(manifest["files"]["train"])
+            if train_path.is_file():
+                from .cacsr_data import compute_training_profile, read_sessions
+                train_sessions = read_sessions(train_path, limit=self.config.sample_sequences)
+                stats["training_profile"] = compute_training_profile(train_sessions)
+        return stats, artifacts
+
+    def augment(self, source, output, action):
+        from .cacsr_data import augment_checkin_csv
+
+        manifest = json.loads(Path(source).read_text(encoding="utf8"))
+        files = dict(manifest["files"])
+        vocab_train = files.get("vocab_train", files["train"])
+        augmented_csv = Path(output).parent / "train_augmented.csv"
+        outcome = augment_checkin_csv(Path(files["train"]), augmented_csv, action, seed=self.config.seed)
+        files["vocab_train"] = vocab_train
+        files["train"] = str(augmented_csv.resolve())
+        updated = {**manifest, "files": files, "augmentation": action.model_dump(mode="json", exclude_none=True)}
+        write_json(output, updated)
+        return outcome
+
+
+class MMTECBackend(SequenceBackend):
+    supported_datasets = ("porto", "chengdu")
+    split = "road-network journeys with dual discrete/continuous views and destination prediction probing"
+
+    def files(self, root):
+        city = self.task.dataset
+        network = root / f"network-{city}"
+        return {**{s: root / f"{s}.npy" for s in ("train", "val", "test")},
+                "edges": network / f"{city}_edges_new_simplify.pkl",
+                "nodes": network / f"{city}_nodes_new.pkl"}
+
+    def model_configuration(self, overrides):
+        config = super().model_configuration(overrides)
+        if config["d_model"] % config["num_heads"] != 0:
+            raise ValueError("d_model must be divisible by num_heads.")
         return config

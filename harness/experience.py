@@ -309,7 +309,8 @@ class ExperienceMemory:
             return (relevant, seen_problem, entry.validation_status != "provisional", len(entry.evidence))
 
         distilled = [entry for entry in self.distilled
-                     if entry.evidence_grade != "C" and (entry.scope.task, entry.scope.dataset, entry.scope.city, entry.scope.model,
+                     if not entry.usage.get("positive_suspended") and entry.evidence_grade != "C"
+                     and (entry.scope.task, entry.scope.dataset, entry.scope.city, entry.scope.model,
                          entry.scope.metric, entry.scope.higher_is_better) == scope
                      and entry.stage == memory.stage
                      and entry.conditions.get("parent_augmentation") == memory.parent_augmentation]

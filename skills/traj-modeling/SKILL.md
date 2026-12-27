@@ -6,7 +6,7 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 
 # TrajRSI 轨迹建模选型与优化 Skill
 
-当前 Skill 开放 11 个可执行模型，共 20 个模型与数据集组合。先检查[目录](specs/catalog.json)的 `skill_enabled`（缺省为 true），再核对 `harness`。禁用条目不推荐、不执行，也不返回为参考候选。用户明确指定时返回 `needs_input` 并说明暂时停用，禁止自动替换。
+当前 Skill 开放 14 个可执行模型，共 25 个模型与数据集组合。先检查[目录](specs/catalog.json)的 `skill_enabled`（缺省为 true），再核对 `harness`。禁用条目不推荐、不执行，也不返回为参考候选。用户明确指定时返回 `needs_input` 并说明暂时停用，禁止自动替换。
 
 文档链接均位于 Skill 包内。命令、配置和源码路径从包含 `cli.py` 和 `harness/` 的 TrajRSI 项目根目录解析。单独安装 Skill 时可查阅卡片和生成选型，执行与校验需要项目环境。
 
@@ -35,9 +35,9 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 |                                         | 轨迹用户关联 `Trajectory_User_Linkage`     | `checkin`    | `foursquare`、`brightkite`                        | 备选 [MainTUL](references/models/MainTUL.md)   | `baseline` / `po`（内置长期增强）           | `Acc@5`（↑）       | `[参考待接入]` |
 | **4. 轨迹生成** `Trajectory_Generation`     | 路网轨迹生成 `Trajectory_Generation`       | `gps` + 路网   | `porto`（默认）、`chengdu`（论文另用 Beijing、SF-Taxi）   | 首选 [MobilityGPT](references/models/MobilityGPT.md)（低方差快训） | `baseline` / `po`                   | `Acc@1`（↑，路段生成） | `[已可执行]`  |
 |                                         | 可控轨迹生成 `Trajectory_Generation`       | `gps`        | `geolife`、`porto`                                | 备选 [TrajGPT](references/models/TrajGPT.md)   | `baseline` / `po`                   | `Acc@5`（↑，区域预测）  | `[已可执行]`  |
-|                                         | 活动轨迹生成 `Trajectory_Generation`       | `checkin`    | `foursquare`                                     | [VOLUNTEER](references/models/VOLUNTEER.md)  | `baseline` / `po`                   | `JSD`（↓）         | `[参考待接入]` |
-| **5. 轨迹表示** `Trajectory_Representation` | 签到轨迹表征 `Trajectory_Representation`   | `checkin`    | `foursquare`、`gowalla`                           | [CACSR](references/models/CACSR.md)          | `baseline` / `da` / `po` / `joint`  | `Acc@5`（↑）       | `[参考待接入]` |
-|                                         | GPS 轨迹表征 `Trajectory_Representation` | `gps` + 路段序列 | `porto`、`chengdu`                                | [MMTEC](references/models/MMTEC.md)          | `baseline` / `po`                   | `Acc@1`（↑，目的地预测） | `[参考待接入]` |
+|                                         | 活动轨迹生成 `Trajectory_Generation`       | `checkin`    | `foursquare`                                     | [VOLUNTEER](references/models/VOLUNTEER.md)  | `baseline` / `po`                   | `JSD`（↓）         | `[已可执行]`  |
+| **5. 轨迹表示** `Trajectory_Representation` | 签到轨迹表征 `Trajectory_Representation`   | `checkin`    | `foursquare`、`gowalla`                           | [CACSR](references/models/CACSR.md)          | `baseline` / `da` / `po` / `joint`  | `Acc@5`（↑）       | `[已可执行]`  |
+|                                         | GPS 轨迹表征 `Trajectory_Representation` | `gps` + 路段序列 | `porto`、`chengdu`                                | [MMTEC](references/models/MMTEC.md)          | `baseline` / `po`                   | `Acc@1`（↑，目的地预测） | `[已可执行]`  |
 | **6. 轨迹检索** `Trajectory_Retrieval`      | 轨迹相似度检索 `Trajectory_Retrieval`       | `gps`        | `porto`、`chengdu`                                | 首选 [TrajCL](references/models/TrajCL.md)     | `baseline` / `po`（内置对比增强）           | `Hit@5`（↑）       | `[已可执行]`  |
 |                                         | 长轨迹相似度检索 `Trajectory_Retrieval`      | `gps`        | `porto`、`chengdu`                                | 备选 [TrajGAT](references/models/TrajGAT.md)   | `baseline` / `po`                   | `HR@10`（↑）       | `[参考待接入]` |
 
@@ -94,7 +94,10 @@ description: 为 TrajRSI 轨迹预测、恢复、分类、生成、表示和检�
 | MM-STGED · Porto/Chengdu · po | 与 STHR / MulT-TTE 共享冻结行程分区（60% 内层 + 40% 外层，1/16 固定稀疏掩码，宏观转移仅训练集拟合） | 封存 test.npy | Acc@1 增加 0.01 | 0.03 |
 | TrajBERT · Porto/Chengdu · po | 训练归档中固定留出的 10% 轨迹分成 4 组 | 原始测试归档 | 初始平均基线 MAE 的 1% | 初始平均基线 MAE 的 3% |
 | MobilityGPT · Porto/Chengdu · po | 与 STHR / MulT-TTE 共享冻结行程分区（60% 内层 + 40% 外层，纯自回归无 RCM logit 偏置） | 封存 test.npy | Acc@1 增加 0.01 | 0.03 |
+| VOLUNTEER · Foursquare（NYC）· po | 与 GETNext 共享冻结用户分区（280 内层用户 + 187 外层用户），仅用训练集拟合空间网格与用户画像，确定性采样评估分布 JSD | 封存 test.csv | 初始平均基线 JSD 的 1% | 初始平均基线 JSD 的 3% |
 | TrajGPT · GeoLife（默认）/Porto · po | 按完整停留点序列分组，将验证序列分为 4 组 | 封存 test.csv | Acc@5 增加 0.01 | 0.03 |
+| CACSR · Foursquare（NYC）/ Gowalla · po / joint | Foursquare 与 GETNext 共享冻结用户分区（280 内层 + 187 外层）；Gowalla 按相同 500 活跃用户 train-only 规则冻结（496 训练用户，验证 410 用户按 60%/40% 分为内层 246 + 外层 164）；支持 10 项签到 DA | 封存 test.csv | Acc@5 增加 0.01 | 0.03 |
+| MMTEC · Porto/Chengdu · po | 与 STHR / MM-STGED / MobilityGPT 共享冻结行程分区（60% 内层 + 40% 外层），离散诱导注意力 + 连续 Neural CDE 双视角 MEC 自监督预训练 + 分离式在线目的地探针 | 封存 test.npy | Acc@1 增加 0.01 | 0.03 |
 | DSTPP · Earthquake · po | 新版保留 30 条内层，剩余 20 条分 4 组 | 原始测试序列 | 初始平均基线 MAE 的 1% | 初始平均基线 MAE 的 3% |
 
 每轮用两个轮换分区各一个种子默认预筛 3 个提案，选 1 个与当前策略配对。正式演进使用四分区各两个种子。接受后复用候选轨迹。
@@ -217,6 +220,9 @@ MulT-TTE 支持 Porto 和成都单次运行，仅 Porto 已接入外层演化。
 | STHR | porto、chengdu | 30 | 8 | 20 | 20 | 5 | 2/4 | 待校准 |
 | S2TUL | foursquare、brightkite | 200 | 10 | 200 | 200 | 无 | 2/4 | 待校准 |
 | TrajCL | porto、chengdu | 30 | 8 | 20 | 20 | 5 | 2/4 | 待校准 |
+| VOLUNTEER | foursquare | 40 | 8 | 20 | 20 | 5 | 2/4 | 待校准 |
+| CACSR | foursquare、gowalla | 50 | 8 | 20 | 20 | 6 | 2/4 | 待校准 |
+| MMTEC | porto、chengdu | 40 | 10 | 25 | 25 | 6 | 2/4 | 待校准 |
 
 1. 单次运行显式指定模型，默认使用正式预算。`--epochs` 和 `--stage-turns` 可覆盖本次设置。历史固定套件与 `--pilot` 独立，不能用来证明收敛。
 2. 校准示例为 `python cli.py run --model TrajBERT --dataset porto --mode baseline --budget calibration --data-root DATA --seed 10`。固定数据版本、分区和样本数，分别使用种子 10、11、12。新版 MulT-TTE Porto 默认对齐正式规模 20,000 条。不启用参数搜索或常规早停，默认不限时，只读取训练和验证数据。

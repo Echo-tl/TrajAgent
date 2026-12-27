@@ -98,6 +98,7 @@ def evaluate_suite(args, policy=None):
         "travel_time": porto, "generation": sequence, "recovery": sequence, "trajgpt": sequence,
         "getnext": sequence, "s2tul": sequence, "trajcl": sequence, "mhsa": sequence, "sthr": sequence,
         "mmstged": sequence, "mobilitygpt": sequence,
+        "volunteer": sequence, "cacsr": sequence, "mmtec": sequence,
     }.get(
         load_profile(suite.task, suite.dataset, suite.model, mode=suite.mode)[0]["backend"])
     source_digest = adapter.fingerprint if adapter else digest_file

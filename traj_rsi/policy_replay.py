@@ -103,6 +103,25 @@ def collect_states(groups, contexts, index, model, higher_is_better):
     return result
 
 
+def normalize_predictions(parsed):
+    import re
+    rows = parsed.get("execution_expectations")
+    if not isinstance(rows, list):
+        return
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("expected"), str):
+            continue
+        raw = row["expected"].strip()
+        match = re.fullmatch(r"(change|preserve|untested)(?:\s*[:：]\s*(.+)|\s+(the\s+.+))?", raw, re.I)
+        if match and not re.search(r"\b(or|and)\s+(change|preserve|untested)\b", raw, re.I):
+            row["expected"] = match[1].lower()
+            if row["expected"] == "untested":
+                # No application is asserted. Keep the original only in the raw proposal audit.
+                row.pop("application_id", None)
+            if match[2] or match[3]:
+                row.setdefault("description", raw)
+
+
 def expectations(parsed, visible, space, replayable=None):
     """Validate new proposals before replay. Legacy policies and stored feedback need no predictions."""
     rows = parsed.get("execution_expectations")
@@ -115,6 +134,8 @@ def expectations(parsed, visible, space, replayable=None):
         if not isinstance(row.get("evidence_id"), str) or row["evidence_id"] not in cited:
             raise ValueError("Reference a cited evidence_id in each expectation.")
         if row["expected"] == "untested":
+            if row.get("application_id") is not None:
+                raise ValueError("Omit application_id for untested predictions.")
             continue
         key = row.get("application_id")
         if not isinstance(key, str) or key not in visible or (replayable is not None and key not in replayable):
@@ -260,6 +281,9 @@ def replay(parent, candidate, states, predictions, higher_is_better):
             if winner == rule.id:
                 stats["fired"] += 1
                 stats["fallback"] += int(bool(after.get("fallback_index")))
+                stats["primary_fired"] += int(not after.get("fallback_index"))
+                if after.get("fallback_index"):
+                    tags.append(rule.id + "/fallback")
                 stats["hard_change"] += int(change)
             else:
                 status = "empty" if rule.id in after.get("skipped_rules", ()) else "masked"
@@ -289,11 +313,16 @@ def replay(parent, candidate, states, predictions, higher_is_better):
                     winner=winner, trace=trace, before=old, after=new, edit=edit,
                     parent_config=data["configs"].get(new["parent"]))
     for name, stats in counts.items():
+        stats["primary_execution_rate"] = stats["primary_fired"] / stats["matched"] if stats["matched"] else None
+        stats["fallback_rate"] = stats["fallback"] / stats["matched"] if stats["matched"] else None
         if not stats["matched"]:
             stats["status"] = "NO_OPPORTUNITY"
         elif not stats["fired"]:
             stats["status"] = ("EMPTY_DOMAIN" if not stats["masked"] else
                                "PRIORITY_MASKED" if not stats["empty"] else "ALL_SKIPPED")
+            issues.append("rule:" + name)
+        elif not stats["primary_fired"]:
+            stats["status"] = "FALLBACK_ONLY"
             issues.append("rule:" + name)
         else:
             stats["status"] = "EFFECTIVE_CHANGE" if stats["hard_change"] else "FIRED_NO_HARD_CHANGE"

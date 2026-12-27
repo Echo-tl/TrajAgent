@@ -1,8 +1,13 @@
-
 {
-"loc_emb_size": 256,
-"tim_emb_size": 256,
-"user_emb_size": 256,
-"hidden_size": 256,
-"num_layers": 3 
+  "loc_emb_size": 256,
+  "tim_emb_size": 256,
+  "user_emb_size": 256,
+  "num_layers": 3,
+  "hidden_size": 128,
+  "dropout_rate": 0.5,
+  "lr": 0.0004,
+  "batch_size": 32,
+  "self_weight": 0.05,
+  "tau": 4.0,
+  "adv_eps": 0.5
 }

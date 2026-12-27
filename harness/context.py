@@ -14,6 +14,7 @@ PO_CONSTRAINTS = {
     "STHR": "st_total_key_depth, st_total_value_depth and global_num_hidden must be even.",
     "MM-STGED": "hidden_dim must be divisible by num_heads.",
     "MobilityGPT": "n_embd must be divisible by n_head.",
+    "MMTEC": "d_model must be divisible by num_heads.",
 }
 
 

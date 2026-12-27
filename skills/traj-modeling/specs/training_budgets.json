@@ -435,5 +435,113 @@
         "unit": "journey_id"
       }
     }
+  },
+  "VOLUNTEER": {
+    "foursquare": {
+      "status": "pending",
+      "calibration_epochs": 40,
+      "screen_epochs": 8,
+      "formal_epochs": 20,
+      "patience": 5,
+      "stage_turns": 4,
+      "screen_turns": 2,
+      "split": {
+        "source": "_splits_v2/input_format/foursquare/GETNext",
+        "manifest": "foursquare_GETNext.json",
+        "sha256": "09909da26b70698ff94e4de9f8d80b260b8690745fa288c032ddb0ccd2736e8a",
+        "files": {
+          "train": "train.csv",
+          "val": "val.csv",
+          "test": "test.csv"
+        },
+        "unit": "user_id"
+      }
+    }
+  },
+  "CACSR": {
+    "foursquare": {
+      "status": "pending",
+      "calibration_epochs": 50,
+      "screen_epochs": 8,
+      "formal_epochs": 20,
+      "patience": 6,
+      "stage_turns": 4,
+      "screen_turns": 2,
+      "split": {
+        "source": "_splits_v2/input_format/foursquare/GETNext",
+        "manifest": "foursquare_GETNext.json",
+        "sha256": "09909da26b70698ff94e4de9f8d80b260b8690745fa288c032ddb0ccd2736e8a",
+        "files": {
+          "train": "train.csv",
+          "val": "val.csv",
+          "test": "test.csv"
+        },
+        "unit": "user_id"
+      }
+    },
+    "gowalla": {
+      "status": "pending",
+      "calibration_epochs": 50,
+      "screen_epochs": 8,
+      "formal_epochs": 20,
+      "patience": 6,
+      "stage_turns": 4,
+      "screen_turns": 2,
+      "split": {
+        "source": "_splits_v2/input_format/gowalla/CACSR",
+        "manifest": "gowalla_CACSR.json",
+        "sha256": "e09d45c31d1252441f05397e86993706e44c238de85347efcbe7ad88f3c15a9f",
+        "files": {
+          "train": "train.csv",
+          "val": "val.csv",
+          "test": "test.csv"
+        },
+        "unit": "user_id"
+      }
+    }
+  },
+  "MMTEC": {
+    "porto": {
+      "status": "pending",
+      "calibration_epochs": 40,
+      "screen_epochs": 10,
+      "formal_epochs": 25,
+      "patience": 6,
+      "stage_turns": 4,
+      "screen_turns": 2,
+      "split": {
+        "source": "porto/MulTTTE",
+        "manifest": "porto_MulTTTE.json",
+        "sha256": "acd759878e8604b91c4f2dfea61b0fd50eacd34d4531e8b0b23c8e19674aec0a",
+        "files": {
+          "train": "train.npy",
+          "val": "val.npy",
+          "test": "test.npy"
+        },
+        "unit": "journey_id"
+      },
+      "formal_samples": 20000,
+      "screen_samples": 10000
+    },
+    "chengdu": {
+      "status": "pending",
+      "calibration_epochs": 40,
+      "screen_epochs": 10,
+      "formal_epochs": 25,
+      "patience": 6,
+      "stage_turns": 4,
+      "screen_turns": 2,
+      "split": {
+        "source": "_splits_v2/input_format/chengdu/MulTTTE",
+        "manifest": "chengdu_MulTTTE.json",
+        "sha256": "23af27669339d0f913844968c44f0a0d5c1c34db6bb258f8653ca8c924045116",
+        "files": {
+          "train": "train.npy",
+          "val": "val.npy",
+          "test": "test.npy"
+        },
+        "unit": "journey_id"
+      }
+    }
   }
 }

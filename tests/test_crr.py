@@ -158,6 +158,11 @@ def test_v1_competition_then_writeback_and_final(study, monkeypatch):
 
     def propose(messages, **kwargs):
         payload = json.loads(messages[1]["content"])
+        if kwargs["context"].get("kind") == "policy_revision":
+            return json.dumps(dict(decision="KEEP", reason="no applicable opportunity"))
+        if "proposal" in payload:
+            return json.dumps(dict(evidence_ids=[payload["replayable"][0]], counterexample_ids=[],
+                                   execution_expectations=[dict(evidence_id=payload["replayable"][0], expected="untested")]))
         study.proposals.append(payload)
         examples = payload["config_examples"]
         assert "learning_rate" in examples["selected_by_inner"][0]["selected_parameters"]
@@ -218,19 +223,19 @@ def test_v1_competition_then_writeback_and_final(study, monkeypatch):
     decision, second = summary["rounds"]
     assert second["acceptance_status"] == "rejected"
     audit = read_json(path.parent / "round-01-candidates.json")
-    assert audit["valid_candidates"] == len(decision["competition"]) == 3
+    assert audit["valid_candidates"] == len(decision["competition"]) == 2
     assert audit["replay_states"] > 0
     assert any(d["replayable"] for c in first["trajectories"] for d in c["decisions"])
     repair, success, explore = audit["candidates"]
     feedback = audit["hypothesis_feedback"]
-    assert [len(f["competition"]) for f in feedback] == [3, 3, 3]
-    assert [len(f["recheck"]) for f in feedback] == [3, 0, 0]
+    assert [len(f["competition"]) for f in feedback] == [3, 3]
+    assert [len(f["recheck"]) for f in feedback] == [3, 0]
     turn = feedback[0]["competition"][0]["observations"][1]
     assert turn["opportunity"] == ["lower"] and turn["fired"] == "lower" and turn["changed"]
     assert feedback[0]["competition_execution"]["rules"]["lower"]["fired"] == 3
     assert feedback[0]["recheck_execution"]["rules"]["lower"]["fired"] == 3
-    assert all(not o["opportunity"] for pair in feedback[2]["competition"] for o in pair["observations"])
-    assert len(audit["replay_overlap"]) == 6
+    assert "reference_idle" in explore["attempts"][-1]["execution_review"]["final"]["issues"]
+    assert len(audit["replay_overlap"]) == 3
     assert any(len(p["replay_overlap"]) == 3 for p in study.proposals)
     previous = study.proposals[-1]["hypothesis_feedback"]
     assert previous[0]["hypothesis"]["causal_hypothesis"] == "observed"

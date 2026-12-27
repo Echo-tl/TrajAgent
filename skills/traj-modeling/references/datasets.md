@@ -47,11 +47,12 @@ TrajBERT 论文另用 CDR（运营商基站记录，位置是离散基站 ID）�
 
 下列规模是协议或历史记录。使用前在实际数据根目录核验文件与分区。校准只用训练和验证数据，新版常规 run 只评估内层验证集，旧目录的独立常规 run 还会评估测试集。
 
-- `_splits_v2/input_format/foursquare/GETNext/{train,val,test}.csv`（GETNext）由 `foursquare/NYC` 仅在训练集上按 TrajAgent 规则（`threshold=500` 活跃用户、`user_freq>=10`、`loc_freq>=10`、`min_session_len=2`）筛选生成，包含 500 / 467 / 462 名用户、23,857 / 2,493 / 2,193 条会话与 5,607 个 POI（原始 `foursquare/NYC` 保持不变）。`_splits_v2/foursquare_GETNext.json` 按用户 ID 将验证集 467 名用户划分为 280 名内层用户（60%，1,449 会话）与 1 组外层演进用户（40%，187 名，1,044 会话），词表与全局 POI 转移图仅从 `train.csv` 构建。
+- `_splits_v2/input_format/foursquare/GETNext/{train,val,test}.csv`（GETNext / MHSA-Foursquare / VOLUNTEER / CACSR-Foursquare 共享）由 `foursquare/NYC` 仅在训练集上按 TrajAgent 规则（`threshold=500` 活跃用户、`user_freq>=10`、`loc_freq>=10`、`min_session_len=2`）筛选生成，包含 500 / 467 / 462 名用户、23,857 / 2,493 / 2,193 条会话与 5,607 个 POI（原始 `foursquare/NYC` 保持不变）。`_splits_v2/foursquare_GETNext.json` 按用户 ID 将验证集 467 名用户划分为 280 名内层用户（60%，1,449 会话）与 1 组外层演进用户（40%，187 名，1,044 会话），词表与图统计仅从 `train.csv` 构建。
+- `_splits_v2/input_format/gowalla/CACSR/{train,val,test}.csv`（CACSR-Gowalla）由 `gowalla/global` 仅在训练集上按相同 500 活跃用户规则（`user_freq>=10`、`loc_freq>=10`、`min_session_len=2`）筛选生成，包含 496 / 410 / 378 名用户、30,652 / 2,898 / 2,565 条会话与 6,653 个 POI。`_splits_v2/gowalla_CACSR.json` 按用户 ID 将验证集 410 名用户划分为 246 名内层用户（60%，1,709 会话）与 1 组外层演进用户（40%，164 名，1,189 会话）。
 - `{porto,chengdu}/TrajCL/`（TrajCL）各包含 16,000 条训练轨迹（`train.csv`，与 `GPS/standard/train.csv` 摘要一致）及 2,000 条验证/测试奇偶配对检索集（`{val,test}_{queries,gallery}.jsonl` 与 `{val,test}_pairs.csv`）。`_splits_v2/{porto,chengdu}_TrajCL.json` 按查询 ID 将 2,000 条验证查询划分为内层 1,200 条（60%）与 1 组外层 800 条（40%），候选库固定为全部 2,000 条，网格空间与词表仅从训练集拟合。
 - `{geolife,porto}/TrajGPT/{train,val,test}.csv` 分别为 96 / 1,668 / 1,709 和 16,167 / 2,340 / 2,437 条序列。按序列 ID 隔离，GeoLife 的重叠窗口风险见 [TrajGPT 模型卡](models/TrajGPT.md)。
 
-- `{porto,chengdu}/MulTTTE/` 使用原始 train.npy、val.npy、test.npy 和城市路网。按训练、验证、测试顺序，Porto 为 93,817、11,837、11,840 条，Chengdu 为 95,361、11,933、11,911 条。目录结构和参数见 [MulT-TTE 模型卡](models/MulT-TTE.md)。
+- `{porto,chengdu}/MulTTTE/`（MulT-TTE / STHR / MM-STGED / MobilityGPT / MMTEC 共享）使用原始 train.npy、val.npy、test.npy 和城市路网。按训练、验证、测试顺序，Porto 为 93,817、11,837、11,840 条，Chengdu（隔离版 `_splits_v2/input_format/chengdu/MulTTTE`）为 94,717、11,742、11,911 条。MMTEC 同步读取路段序列前缀与路网坐标/长度构成离散与连续双视角，预测最后一段目标路段 `links[-1]`。目录结构和参数见 [MulT-TTE 模型卡](models/MulT-TTE.md)与 [MMTEC 模型卡](models/MMTEC.md)。
 
 - `Earthquake/data_{train,val,test}.pkl` 为 950、50、50 条时空事件序列，按既有边界读取。事件为时间、经度、纬度。
 - `{porto,chengdu}/TrajBERT/TrajBERT_{dataset}_{train,test}.npz` 每个城市各有 16,000 条训练序列和 4,000 条测试序列。使用 NumPy default_rng(42) 排列训练行，前 1,600 条作验证，其余 14,400 条训练。新演进套件将验证集按 60% 内层（960 条）和 40% 外层（640 条）切分，外层为四组各 160 条。历史 v1 套件保留原分区。文件不提供用户 ID，无法据此保证按用户隔离。

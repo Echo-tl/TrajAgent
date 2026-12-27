@@ -1,0 +1,15 @@
+{
+  "loc_emb_size": 256,
+  "tim_emb_size": 256,
+  "usr_emb_size": 128,
+  "d_model": 64,
+  "encoder_rnn_hidden_size": 512,
+  "decoder_rnn_hidden_size": 512,
+  "latent_size": 512,
+  "dropout": 0.35,
+  "poi_weight": 0.1,
+  "learning_rate": 0.00015,
+  "L2": 1e-05,
+  "gamma": 0.5,
+  "batchsize": 32
+}

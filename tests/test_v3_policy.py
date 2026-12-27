@@ -170,7 +170,7 @@ def test_non_exposure_and_fallback_do_not_force_revision():
     no_match = policy(dict(rule({}), condition={"all":[dict(field="turn", operator="==", value=4)]}))
     assert review(no_match, {}, False)[2] == 0
     good = policy(rule(dict(parameter_selection="untried_parameters"), fallback=[dict(max_changes=1)]))
-    assert review(good, {})[2] == 0
+    assert review(good, {})[1]["initial"]["rules"]["after"]["status"] == "FALLBACK_ONLY"
     masked = policy(rule(dict(max_changes=1)), rule(dict(max_changes=1), 1, "lower"))
     result = replay(PARENT, masked, [context()], [], True)
     assert result["issues"] == ["rule:lower"]
@@ -187,7 +187,8 @@ def test_preservation_and_soft_guidance():
     assert result["issues"] == ["target:0"]
 
 
-def test_proposer_applies_verified_revision_before_signing_patch():
+@pytest.mark.parametrize("broken_reply", [None, "Truncated response", "not JSON"])
+def test_proposer_applies_verified_revision_before_signing_patch(broken_reply):
     from harness.diagnostic_context import DiagnosticReport
     from harness.token_budget import estimate
     from traj_rsi.proposer import policy_diff, propose_with_llm
@@ -209,8 +210,11 @@ def test_proposer_applies_verified_revision_before_signing_patch():
     def request(messages, attempt):
         calls.append(estimate(messages))
         if len(calls) == 1:
-            return json.dumps(proposal)
+            return json.dumps(dict(proposal, evidence_ids=["T99.1"]) if broken_reply else proposal)
         review = json.loads(messages[1]["content"])
+        if broken_reply and len(calls) in (2, 3):
+            assert review["proposal"]["changes"] == proposal["changes"]
+            return broken_reply if len(calls) == 2 else json.dumps(dict(evidence_ids=["T1.1"], changes={}))
         assert review["cases"] and review["cases"][0]["id"] == "T1.2"
         assert review["replay"]["rules"]["after"]["status"] == "EMPTY_DOMAIN"
         return json.dumps(dict(decision="REVISE", reason="no untried choices",
@@ -219,13 +223,13 @@ def test_proposer_applies_verified_revision_before_signing_patch():
     patch = propose_with_llm(DiagnosticReport(schema_version=1, findings=[]), suite, PARENT,
         AcceptanceCriteria(min_mean_net_validation_gain=.01), targeted=True, full_turns=True,
         policy_evidence=evidence, replay_states=[ctx], search_states=[ctx], audit=audit, llm_callable=request)
-    assert len(calls) == 2 and calls[0] < 48000 and calls[1] <= 12000
+    assert len(calls) == (4 if broken_reply else 2) and calls[0] < 48000 and calls[-1] <= 12000
     assert patch.changes.rules[0].action.parameter_selection == "any"
-    assert patch.patch_id == patch.changes.patch_id == audit[0]["patch_id"]
+    assert patch.patch_id == patch.changes.patch_id == audit[-1]["patch_id"]
     assert patch.feedback["policy_diff"] == policy_diff(PARENT, patch.changes)
     assert patch.feedback["execution_review"]["selected"] == "revised"
-    assert audit[0]["execution_review"]["final"]["expectations"] == ["OK"]
-    assert audit[0]["draft_rule_replay"] != audit[0]["rule_replay"]
+    assert audit[-1]["execution_review"]["final"]["expectations"] == ["OK"]
+    assert audit[-1]["draft_rule_replay"] != audit[-1]["rule_replay"]
 
 
 def test_expectations_require_visible_replayable_targets_and_preserve_rule_identity():
@@ -297,3 +301,96 @@ def test_memory_replay_and_unaided_screen_are_separate():
     assert report["normal_compatibility"]["newly_blocked_positive"] == 12
     assert report["issues"] == ["memory_conflict"]
     assert "memory_conflict" not in replay(PARENT, policy(rule(dict(category="capacity"))), cohort, [], False)["issues"]
+
+
+def test_reference_idle_sparse_duplicate_and_repair_inputs():
+    from traj_rsi.policy_revision import reference_check
+    from traj_rsi.policy_replay import normalize_predictions
+    from traj_rsi.policy_evidence import citation_error
+    c = [dict(context(), seed=i) for i in range(3)]
+    candidate = policy(rule(dict(category="capacity")))
+    def check(peers=()):
+        report = dict(issues=[], examples={})
+        reference_check(report, PARENT, candidate, c, peers)
+        return report["issues"]
+    assert check() == []
+    assert check([NS(changes=candidate, patch_id="first")]) == ["reference_duplicate"]
+    for ctx in c[:2]:
+        ctx["rule_state"]["facts"]["turn"] = 1
+    assert check() == ["reference_sparse"]
+    c[2]["rule_state"]["facts"]["turn"] = 1
+    assert check() == ["reference_idle"]
+    data = parsed(candidate)
+    data["counterexample_ids"] = ["T1.1"]
+    assert not citation_error(data, {"T1.1"})
+    row = data["execution_expectations"][0]
+    row["expected"] = "Change: isolate one move"
+    normalize_predictions(data)
+    assert row["expected"] == "change" and "isolate" in row["description"]
+    assert citation_error(data, {"T2.1"})
+
+
+def test_untested_ids_cannot_leak_into_feedback():
+    from traj_rsi.policy_replay import normalize_predictions
+    p = parsed(policy(rule({})))
+    p["execution_expectations"] = [dict(evidence_id="T1.1", expected="untested", application_id=["T9.1"])]
+    normalize_predictions(p)
+    assert "application_id" not in expectations(p, {"T1.1"}, {})[0]
+
+
+def test_reference_repair_requires_real_rule_fork():
+    from traj_rsi.policy_revision import reference_check, improves
+    states = [dict(context(), seed=i) for i in range(3)]
+    for ctx in states[:2]:
+        ctx["rule_state"]["facts"]["turn"] = 1
+    draft = policy(dict(rule({}), condition={"all":[dict(field="turn", operator="==", value=4)]}))
+    def check(candidate):
+        report = dict(issues=[], examples={})
+        reference_check(report, PARENT, candidate, states, [])
+        return report
+    text_only = draft.model_copy(update=dict(system_guidance="Explore carefully."))
+    assert not improves(check(draft), check(text_only), states, PARENT, draft, text_only)
+    one = policy(rule(dict(max_changes=1)))
+    assert improves(check(draft), check(one), states, PARENT, draft, one)
+
+
+def test_feedback_citations_cannot_be_used_as_hidden_application_targets():
+    from traj_rsi.policy_evidence import learner_messages
+    evidence = dict(trajectories=[dict(id=1, round=1, active=True, role="reference", decisions=[dict(id="T1.1")])],
+        contrasts=[], recorded_ids=["T1.1", "T2.1"],
+        hypothesis_feedback=[dict(competition=[dict(events=[dict(id="T2.1"),dict(id="T99.1")])])])
+    audit = {}
+    _, ids = learner_messages(evidence, PARENT, [], {}, "repair", TokenBudget(), [], audit)
+    assert ids == {"T1.1", "T2.1"} and audit["decision_ids"] == ["T1.1"]
+    data = parsed(policy(rule({})))
+    data["execution_expectations"][0]["application_id"] = "T2.1"
+    with pytest.raises(ValueError, match="replayable"):
+        expectations(data, ids, {}, set(audit["decision_ids"]))
+
+
+def test_memory_suspension_and_recovery_from_new_unaided_seeds(tmp_path):
+    import sqlite3
+    from traj_rsi.trajectory_memory import TrajectoryMemory
+    memory = object.__new__(TrajectoryMemory)
+    memory.path, memory.scope = tmp_path / "memory.db", "study"
+    item = NS(experience_id="m", supporting_evidence=[NS(validation_gain=.1, run_id="old", seed=9,
+              partition_sha256="p")], counterexamples=[], usage={})
+    def check():
+        return memory.experience_usage(update_reliability=True, catalog=[item])["m"]
+    with sqlite3.connect(memory.path) as db:
+        db.execute("CREATE TABLE trajectories(scope,run,steps,partition,seed,role,paired_gain)")
+        for seed in (1, 1, 2, 3):
+            links = [dict(experience_id="m", agent_cited=True, action_matches=True,
+                          experience_type="positive", feedback="adopted_regressed")]
+            steps = [dict(stage="optimize_po", turn=1, gain=-.1, experience_feedback=links)]
+            db.execute("INSERT INTO trajectories VALUES (?,?,?,?,?,?,?)",
+                       ("study", str(seed), json.dumps(steps), "p", seed, "normal", .1))
+        db.commit()
+        assert check()["positive_suspended"] and check()["measured_seeds"] == 3
+        for seed in (4, 5):
+            db.execute("INSERT INTO trajectories VALUES (?,?,?,?,?,?,?)",
+                       ("study", str(seed), "[]", "p", seed, "reference", None))
+            item.supporting_evidence.append(NS(run_id=str(seed), validation_gain=.2, seed=seed, partition_sha256="p"))
+        db.commit()
+        assert not check()["positive_suspended"]
+    db.close()

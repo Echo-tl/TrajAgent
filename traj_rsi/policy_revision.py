@@ -14,6 +14,9 @@ to evidence at t-1. Distinguish no exposure, empty domain, priority masking and 
 Fix the cause without broadening unrelated rules, losing successes or copying any parameter values,
 IDs, schedules, memory, seeds or external outcomes into the policy. Do not optimize trigger count.
 Address low_effect by changing actual search constraints on observed unaided opportunities.
+For reference_idle, reference_sparse or reference_duplicate seek a distinct earlier intervention on the
+current unaided reference. FALLBACK_ONLY means the proposed primary action never ran. Check that
+medium/large only apply to learning rates. Preserve the hypothesis, do not merely delete the rule.
 For memory_conflict preserve successful Normal edits where possible. Counts are retrospective, not causal.
 Each candidate action and fallback is independent. Fallback is tried only on infeasibility, before
 lower priorities. Observed validation_delta is retrospective, never a decision input.
@@ -60,8 +63,14 @@ def compact(report):
 def improves(original, updated, states, parent, draft, candidate):
     """Require a concrete repaired target or intervention, not a renamed/deleted dormant rule."""
     old, new = set(original["issues"]), set(updated["issues"])
-    if not old or new:
+    # A single real fork is advisory. Do not discard a verified zero-to-one repair.
+    if not old or new - {"reference_sparse"} or new == old:
         return False
+    if old.intersection({"reference_idle", "reference_duplicate", "reference_sparse"}):
+        ref = updated.get("reference", {})
+        if (not ref.get("rule_forks") or ref.get("rule_duplicate_of")
+                or ("reference_sparse" in old and ref["rule_forks"] <= 1)):
+            return False
     # A deleted rule or a new, unrelated winner must not count as fixing a blocked rule.
     rules = {r.id: r for r in draft.rules}
     if "low_effect" in old and updated["by_memory"].get("unaided", {}).get("changed", 0) <= 1:
@@ -77,7 +86,7 @@ def improves(original, updated, states, parent, draft, candidate):
             if not ctx.get("decision_id") or not matches(rules[name], ctx["rule_state"]["facts"]):
                 continue
             result = resolve_at(candidate, ctx)
-            if result.get("rule_id") != name:
+            if result.get("rule_id") != name or result.get("fallback_index"):
                 continue
             action = signature(result, ctx)
             if (action != signature(resolve_at(parent, ctx), ctx)
@@ -88,10 +97,46 @@ def improves(original, updated, states, parent, draft, candidate):
     return True
 
 
+def reference_check(report, parent, candidate, reference, peers):
+    from .crr import triggered, SEEDS
+    from .proposer import policy_diff
+    rows = [c for c in reference if c.get("rule_state") and not c.get("retrieval_enabled")
+            and not c["rule_state"].get("assigned")]
+    seeds = {c.get("seed") for c in rows}
+    if not rows or len(rows) != len(reference) or None in seeds or len(seeds) < SEEDS:
+        return
+    changed = [c for c in rows if triggered(parent, candidate, c)]
+    summary = report["reference"] = dict(states=len(rows), changed=len(changed),
+        changed_seeds=sorted({c["seed"] for c in changed}), duplicate_of=[])
+    def behavior(policy):
+        return (policy.system_guidance, policy.tool_description_hint,
+                [(signature(d, c), d["action"], d["parameter_priority"])
+                 for c in rows for d in [resolve_at(policy, c)]])
+    result = behavior(candidate)
+    summary["duplicate_of"] = [p.patch_id for p in peers if result == behavior(p.changes)]
+    # Check the actual rule contribution independently of any new prose in a revision.
+    isolated = parent.model_copy(update={"rules": candidate.rules})
+    summary["rule_forks"] = sum(triggered(parent, isolated, c) for c in rows)
+    isolated_result = behavior(isolated)
+    summary["rule_duplicate_of"] = [p.patch_id for p in peers if isolated_result == behavior(p.changes)]
+    if set(policy_diff(parent, candidate)) != {"rules"}:
+        summary["advisory_only"] = True
+        return
+    issue = ("reference_idle" if not changed else "reference_duplicate" if summary["duplicate_of"]
+             else "reference_sparse" if len(changed) == 1 else None)
+    if issue:
+        report["issues"].append(issue)
+        ctx = (changed or rows)[0]
+        report["examples"][issue] = dict(id=f"reference-{ctx['seed']}-{ctx['turn']}",
+            facts=ctx["rule_state"]["facts"], before=signature(resolve_at(parent, ctx), ctx),
+            after=signature(resolve_at(candidate, ctx), ctx), edit=ctx.get("edit"))
+
+
 def revise(parent, draft, parsed, predictions, suite, role, states, visible, seen, max_edits,
-           request, limits, space):
+           request, limits, space, reference=(), peers=()):
     from .proposer import conditional_error, extract_json_object, normalize_edits, policy_diff, policy_fingerprint
     original = replay(parent, draft, states, predictions, suite.higher_is_better)
+    reference_check(original, parent, draft, reference, peers)
     audit = dict(selected="draft", issues=original["issues"], reason="No demonstrated conflict.",
                  initial=original, final=compact(original))
     if not original["issues"]:
@@ -129,6 +174,7 @@ def revise(parent, draft, parsed, predictions, suite, role, states, visible, see
         if issue := conditional_error(parent, candidate, suite, True):
             raise ValueError(issue)
         revised = replay(parent, candidate, states, predictions, suite.higher_is_better)
+        reference_check(revised, parent, candidate, reference, peers)
         audit["revised"] = revised
         if improves(original, revised, states, parent, draft, candidate):
             audit.update(selected="revised", final=compact(revised))

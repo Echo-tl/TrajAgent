@@ -244,16 +244,18 @@ class TrajectoryMemory:
                     contexts[key] = json.loads(saved or "[]") or legacy_contexts(path, evaluation, run)
         return collect_states(groups, contexts, index, self.suite.model, self.suite.higher_is_better)
 
-    def experience_usage(self, *, update_reliability=False):
+    def experience_usage(self, *, update_reliability=False, catalog=()):
         """Recompute usage from unique diagnosis steps, including unsuccessful attempts."""
         stats = {}
         matched = defaultdict(lambda: defaultdict(list))
         paired = defaultdict(lambda: defaultdict(dict))
+        runs, last_use = {}, {}
         seen = set()
         with closing(sqlite3.connect(self.path)) as db:
             records = db.execute("""SELECT run, steps, partition, seed, role, paired_gain
-                                    FROM trajectories WHERE scope=?""", (self.scope,))
+                                    FROM trajectories WHERE scope=? ORDER BY rowid""", (self.scope,))
             for run, steps, partition, seed, role, paired_gain in records:
+                runs[run] = (len(runs), role)
                 for step in json.loads(steps):
                     for link in step.get("experience_feedback", []):
                         eid = link["experience_id"]
@@ -278,6 +280,7 @@ class TrajectoryMemory:
                                 usage["matched_gains"].append(step["gain"])
                                 direction = link["experience_type"]
                                 if direction in ("positive", "negative") and seed is not None:
+                                    last_use[eid] = runs[run][0]
                                     matched[eid][partition, seed].append(
                                         step["gain"] if direction == "positive" else -step["gain"])
         for eid, usage in stats.items():
@@ -296,7 +299,30 @@ class TrajectoryMemory:
                 signs = [mean(values) for values in matched[eid].values()]
                 support, conflict = sum(x > 0 for x in signs), sum(x < 0 for x in signs)
                 usage.update(confirmed_seeds=support, conflicting_seeds=conflict,
+                             measured_seeds=len(signs), mean_seed_gain=mean(signs),
                              direction_reliability=(support + 1) / (support + conflict + 2))
+        if update_reliability:
+            for entry in catalog:
+                eid = entry.experience_id
+                usage = stats.get(eid, {})
+                if entry.usage.get("positive_suspended") and eid not in last_use:
+                    usage = {**entry.usage, **usage, "positive_suspended": True}
+                if not entry.supporting_evidence or any(e.validation_gain < 0 for e in entry.supporting_evidence):
+                    continue
+                if not (usage.get("positive_suspended") or (usage.get("measured_seeds", 0) >= 3
+                        and usage["conflicting_seeds"] > usage["confirmed_seeds"] and usage["mean_seed_gain"] < 0)):
+                    continue
+                fresh = defaultdict(list)
+                for e in entry.supporting_evidence + entry.counterexamples:
+                    position, role = runs.get(e.run_id, (-1, None))
+                    key = (e.partition_sha256, e.seed)
+                    if (role in ("reference", "recheck_reference") and e.seed is not None and
+                            position > last_use.get(eid, -1) and key not in matched[eid]):
+                        fresh[key].append(e.validation_gain)
+                votes = [mean(values) for values in fresh.values()]
+                usage.update(recovery_seeds=len(votes),
+                             positive_suspended=not (len(votes) >= 2 and min(votes) > 0))
+                stats[eid] = usage
         return stats
 
     def experience_rows(self):

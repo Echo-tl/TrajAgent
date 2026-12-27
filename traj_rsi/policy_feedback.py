@@ -70,14 +70,16 @@ def execution_outcome(pairs, rules, scores):
         fired = [s for s in steps if s["fired"] == rule.id]
         empty = sum(rule.id in s["skipped_no_legal_edit"] for s in matched)
         masked = sum(rule.id in s["masked"] for s in matched)
+        primary = sum(not s["fallback_index"] for s in fired)
         if fired:
-            status = "FIRED"
+            status = "FIRED" if primary else "FALLBACK_ONLY"
         elif not matched:
             status = "NO_OPPORTUNITY" if steps and all(s["opportunity"] is not None for s in steps) else "UNKNOWN"
         else:
             status = "EMPTY_DOMAIN" if empty == len(matched) else "PRIORITY_MASKED" if masked == len(matched) else "ALL_SKIPPED"
         by_rule[rule.id] = dict(status=status, matched=len(matched), empty=empty, masked=masked,
-                                fired=len(fired), fallback=sum(bool(s["fallback_index"]) for s in fired),
+                                fired=len(fired), primary_fired=primary, fallback=len(fired) - primary,
+                                primary_execution_rate=primary / len(matched) if matched else None,
                                 changed_at_firing=sum(s["changed"] is True for s in fired))
     gains = [pair["gain"] for pair in scores.get("pairs", ()) if pair.get("gain") is not None]
     if not scores.get("complete") or scores.get("mean_gain") is None:
@@ -142,7 +144,8 @@ def compact_feedback(reports):
             final = review["final"]
             item["execution_review"] = dict(selected=review["selected"], issues=review["issues"],
                 reason=review["reason"][:300], unresolved=final["issues"], expectations=final["expectations"],
-                summary=final["summary"], normal_compatibility=final.get("normal_compatibility", {}))
+                summary=final["summary"], normal_compatibility=final.get("normal_compatibility", {}),
+                reference=final.get("reference"))
         for stage in ("competition", "recheck"):
             item[stage] = []
             for pair in report[stage]:

@@ -215,6 +215,15 @@ def score_saved(data, cfg, device, seed, checkpoint, final):
     if data["model"] == "MobilityGPT":
         from .mobilitygpt_train import train
         return train(data, cfg, device, False, checkpoint=checkpoint, final=final)
+    if data["model"] == "VOLUNTEER":
+        from .volunteer_train import train
+        return train(data, cfg, device, False, checkpoint=checkpoint, final=final)
+    if data["model"] == "CACSR":
+        from .cacsr_train import train
+        return train(data, cfg, device, False, checkpoint=checkpoint, final=final)
+    if data["model"] == "MMTEC":
+        from .mmtec_train import train
+        return train(data, cfg, device, False, checkpoint=checkpoint, final=final)
     build = {"TrajBERT": recovery, "DSTPP": generation}[data["model"]]
     model, _, val, test_loader, run, _ = build(
         data["files"], cfg, data["sample_sequences"], device, data.get("validation_ids"))
@@ -257,6 +266,15 @@ def main(manifest, device, seed, weights):
         return train(data, cfg, device, weights)
     if data["model"] == "MobilityGPT":
         from .mobilitygpt_train import train
+        return train(data, cfg, device, weights)
+    if data["model"] == "VOLUNTEER":
+        from .volunteer_train import train
+        return train(data, cfg, device, weights)
+    if data["model"] == "CACSR":
+        from .cacsr_train import train
+        return train(data, cfg, device, weights)
+    if data["model"] == "MMTEC":
+        from .mmtec_train import train
         return train(data, cfg, device, weights)
     build = {"TrajBERT": recovery, "DSTPP": generation}[data["model"]]
     model, train, val, test_loader, run, info = build(

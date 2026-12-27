@@ -280,6 +280,7 @@ TASK_NAMES = {
     "Trajectory_Recovery": ("轨迹恢复", "轨迹补全"),
     "Trajectory_Retrieval": ("轨迹检索",),
     "Trajectory_Generation": ("轨迹生成",),
+    "Trajectory_Representation": ("轨迹表征", "轨迹表示", "签到轨迹表征", "GPS轨迹表征"),
 }
 CITY_NAMES = {"NewYork": ("New York", "NYC", "纽约"), "Tokyo": ("东京",),
               "Beijing": ("北京",), "Chengdu": ("成都",), "Porto": ("波尔图",)}
@@ -321,7 +322,7 @@ def catalog_selection(catalog, *, model, dataset, task=None, city=None, mode=Non
         city = resolve(city, cities, "city", CITY_NAMES)
     elif len(cities) == 1:
         city = cities[0]
-    elif model == "S2TUL" and dataset == "foursquare":
+    elif model in ("S2TUL", "VOLUNTEER", "CACSR") and dataset == "foursquare":
         city = "NewYork"
     else:
         raise ValueError(f"Specify a city for {dataset}: {cities}")
@@ -345,11 +346,11 @@ def explicit_query(query, catalog):
     model, dataset, task = models.pop(), datasets.pop(), tasks.pop()
     cities = mentioned(query, {c for d in catalog["datasets"].values() for c in d["cities"]}, CITY_NAMES)
     modes = mentioned(query, MODE_NAMES, MODE_NAMES)
-    metrics = set(re.findall(r"(?<![a-z0-9])(?:[a-z]+@\d+|mae|rmse|mse|mape|accuracy)(?![a-z0-9])",
+    metrics = set(re.findall(r"(?<![a-z0-9])(?:[a-z]+@\d+|mae|rmse|mse|mape|accuracy|jsd)(?![a-z0-9])",
                              query.casefold()))
     if any(len(items) > 1 for items in (cities, modes, metrics)):
         return None
-    if not cities and len(catalog["datasets"][dataset]["cities"]) > 1 and model != "S2TUL":
+    if not cities and len(catalog["datasets"][dataset]["cities"]) > 1 and model not in ("S2TUL", "VOLUNTEER", "CACSR"):
         return None
     return catalog_selection(catalog, model=model, dataset=dataset, task=task, query=query,
                              city=next(iter(cities), None), mode=next(iter(modes), None),

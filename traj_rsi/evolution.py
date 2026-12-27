@@ -364,7 +364,8 @@ def write_back(initial, rows, args, llm_model, output, index, trajectories=None,
     if trajectories is not None:
         from .lessons import directional_rules, general_rules
         combined.extend([*directional_rules(combined), *general_rules(combined)])
-        usage = trajectories.experience_usage(update_reliability=getattr(args, "trajectory_policy", False))
+        usage = trajectories.experience_usage(update_reliability=getattr(args, "trajectory_policy", False),
+                                               catalog=combined)
         for entry in combined:
             entry.usage = usage.get(entry.experience_id, {})
     if synthesis:
@@ -417,7 +418,7 @@ def pilot_suite(diagnosis, index):
         from eval_harness.porto import protocol, tier_for
         updates = protocol()[tier_for(diagnosis)]["screen"]
         updates["epochs"] = min(updates["epochs"], diagnosis.budget.epochs)
-    if diagnosis.model in ("TrajBERT", "TrajGPT", "DSTPP", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR", "MM-STGED", "MobilityGPT"):
+    if diagnosis.model in ("TrajBERT", "TrajGPT", "DSTPP", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR", "MM-STGED", "MobilityGPT", "VOLUNTEER", "CACSR", "MMTEC"):
         # Use the calibrated model budget, retaining early stopping and explicit smaller caps.
         budget = diagnosis.budget
         from harness.budgets import budget_for
@@ -430,7 +431,7 @@ def pilot_suite(diagnosis, index):
         updates["stage_turns"] = diagnosis.screen_turns
     elif "stage_turns" in updates:
         updates["stage_turns"] = min(updates["stage_turns"], diagnosis.budget.stage_turns)
-    if (diagnosis.model in ("TrajBERT", "TrajGPT", "MulT-TTE", "DSTPP", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR", "MM-STGED", "MobilityGPT")
+    if (diagnosis.model in ("TrajBERT", "TrajGPT", "MulT-TTE", "DSTPP", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR", "MM-STGED", "MobilityGPT", "VOLUNTEER", "CACSR", "MMTEC")
             and len({c.partition.sha256 for c in cases}) == 1):
         return diagnosis.model_copy(update={
             "cases": [cases[0].model_copy(update={"seed": seed, "case_id": f"screen-0-{seed}"})

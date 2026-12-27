@@ -87,7 +87,8 @@ def harness_source():
              "UniEnv/model_lib/MulT-TTE", "UniEnv/model_lib/DSTPP", "UniEnv/model_lib/TrajBERT",
              "UniEnv/model_lib/TrajCL", "UniEnv/model_lib/TrajGPT", "UniEnv/model_lib/GETNext", "UniEnv/model_lib/S2TUL",
              "UniEnv/model_lib/MHSA", "UniEnv/model_lib/STHR",
-             "UniEnv/model_lib/MM-STGED", "UniEnv/model_lib/MobilityGPT"]
+             "UniEnv/model_lib/MM-STGED", "UniEnv/model_lib/MobilityGPT",
+             "UniEnv/model_lib/VOLUNTEER", "UniEnv/model_lib/CACSR", "UniEnv/model_lib/MMTEC"]
     excluded = {"__pycache__", "log", "logs", "cache", "tmp"}
     files = [
         path for name in roots for path in (REPO / name).rglob("*")

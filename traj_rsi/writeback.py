@@ -76,6 +76,8 @@ def gate(entries, *, llm_model, allowed_quality=None, min_mean_abs_gain=None, ad
         # Recompute on each write, including inherited evidence and previously rejected edits.
         entry.applicability_type = entry.action_type()
         entry.evidence_grade = "C" if reasons else admitted_grade(entry)
+        if entry.usage.get("positive_suspended") and entry.evidence_grade == "A":
+            entry.evidence_grade = "B"
         if reasons:
             rejected.append({"experience_id": entry.experience_id, "reasons": reasons,
                              "evidence_grade": "C", "applicability_type": entry.applicability_type})

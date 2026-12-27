@@ -10,7 +10,7 @@
 - **Baseline 角色**：POI 人类活动轨迹生成的**首选**模型（KDD 2023，清华 FIB Lab，OpenAlex 引用 97）。GPS 方向对应 [TrajGPT](TrajGPT.md)。
 - **论文模式与接入候选**：TrajAgent 论文未报告该模型，`baseline` / `po` 为接入候选。
 - **评测指标**：`JSD`（越低越好）。官方仓库不含评测脚本，论文指标未核实，接入口径建议沿用 JSD。
-- **当前接入状态**：参考选型，尚未注册到当前 Harness。官方仓库：[tsinghua-fib-lab/VOLUNTEER](https://github.com/tsinghua-fib-lab/VOLUNTEER)。
+- **当前接入状态**：已接入当前 Harness（`volunteer` 后端：`UniEnv/model_lib/VOLUNTEER/model.py`、`harness/volunteer_data.py`、`harness/volunteer_train.py`，共享 `foursquare_GETNext.json` 冻结用户分区）。官方仓库：[tsinghua-fib-lab/VOLUNTEER](https://github.com/tsinghua-fib-lab/VOLUNTEER)。
 
 ---
 
@@ -56,14 +56,14 @@ VOLUNTEER 采用“用户级 VAE + 轨迹级 VAE”的双层变分架构。
 | `encoder_rnn_hidden_size` | `int` | `512` | 编码 RNN 隐层维度。加宽可容纳更多特征，但增加计算量和过拟合风险。缩窄可节省资源，但可能限制复杂模式的表达。 |
 | `decoder_rnn_hidden_size` | `int` | `512` | 解码 RNN 隐层维度。加宽可容纳更多特征，但增加计算量和过拟合风险。缩窄可节省资源，但可能限制复杂模式的表达。 |
 | `latent_size` | `int` | `512` | VAE 隐变量维度。增大维度可能保留更多潜在因素，也可能编码样本噪声。减小维度加强压缩，但可能损失重建细节。 |
-| `dropout` | `float` | `0.2` | Dropout 比例。提高丢弃率可能缓解过拟合，也可能削弱有效信号。降低丢弃率保留更多特征，但可能增加对训练样本的依赖。 |
+| `dropout` | `float` | `0.35` | Dropout 比例。提高丢弃率可能缓解过拟合，也可能削弱有效信号。降低丢弃率保留更多特征，但可能增加对训练样本的依赖。 |
 | `poi_weight` | `float` | `0.1` | POI 相关损失权重。提高权重可强化该目标的训练信号，但可能挤压其他目标。降低权重可缓解目标冲突，但该项监督可能不足。 |
-| `learning_rate` | `float` | `0.00001` | 学习率。步长较大时可能更快降低损失，也可能越过较优解而震荡。较小步长有利于细调，但有限轮数内可能收敛不足。 |
+| `learning_rate` | `float` | `0.00015` | 学习率。步长较大时可能更快降低损失，也可能越过较优解而震荡。较小步长有利于细调，但有限轮数内可能收敛不足。 |
 | `L2` | `float` | `0.00001` | L2 正则化系数。加大衰减可限制权重增长，也可能压低有效特征的贡献。减小衰减放宽拟合空间，但可能加重过拟合。 |
 | `gamma` | `float` | `0.5` | StepLR 学习率衰减系数。系数较小时学习率衰减较快，可减少后期震荡，但可能过早停滞。系数较大时保留较大步长，但后期精调可能受限。 |
-| `batchsize` | `int` | `1` | 每步训练批大小，官方为 1。较大批次可降低梯度噪声，但占用更多显存且每轮更新较少。较小批次可增加更新次数，但波动可能更大。 |
+| `batchsize` | `int` | `32` | 每步训练批大小（本地默认 32，官方为 1）。较大批次可降低梯度噪声，但占用更多显存且每轮更新较少。较小批次可增加更新次数，但波动可能更大。 |
 
-`epoches` 默认 30，属于预算项，不放入 PO 白名单。
+注意：本地 `UniEnv/etc/model_config/VOLUNTEER.json` 默认 `batchsize=32`、`learning_rate=0.00015`（官方 `main.py` 为逐用户 `batchsize=1`、`learning_rate=1e-5`），作为较保守的 PO 起点，PO 仍允许在合法范围内搜索。`epoches` 默认由预算表控制，不放入 PO 白名单。
 
 ---
 

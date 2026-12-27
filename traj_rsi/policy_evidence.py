@@ -87,14 +87,19 @@ def memory_pairs(groups, index, catalog):
                             "paired_reliability")))
                         match["turns"].append(step["turn"])
             fork = _fork(ref, row)
-            def action_at(branch):
-                step = next((s for s in _steps(branch) if s["turn"] == fork), None)
+            def action_at(branch, turn=fork):
+                step = next((s for s in reversed(_steps(branch)) if s["turn"] == turn), None)
                 if step is None:
                     return None
-                return dict(id=f"T{branch['id']}.{fork}", parent_exp_id=step.get("parent_exp_id"),
+                return dict(id=step.get("decision_id", f"T{branch['id']}.{turn}"), parent_exp_id=step.get("parent_exp_id"),
                             changes=step.get("effective_changes"), inner_parent=(step.get("inner_feedback") or {}).get("gain"),
                             outer_parent=step.get("gain"))
-            pairs.append(dict(normal_action=action_at(row), reference_action=action_at(ref), seed=row["seed"], normal=row["id"], reference=ref["id"],
+            followup = []
+            for turn in sorted({t for match in matches.values() for t in match["turns"]}):
+                if action_at(row, turn + 1):
+                    followup.append(dict(after=action_at(row, turn)["id"], normal=action_at(row, turn + 1),
+                                         reference=action_at(ref, turn + 1)))
+            pairs.append(dict(after_memory=followup, normal_action=action_at(row), reference_action=action_at(ref), seed=row["seed"], normal=row["id"], reference=ref["id"],
                               gain=row["paired_gain"], first_difference=_fork(ref, row), cited_matches=matches))
     return sorted(pairs, key=lambda p: p["seed"])
 
@@ -112,6 +117,8 @@ def concrete_evidence(catalog, groups, higher_is_better):
     selected.sort(key=lambda r: r["outer_validation"], reverse=higher_is_better)
     examples = []
     for entry in catalog:
+        if entry.usage.get("positive_suspended"):
+            continue
         changes = entry.action.get("changes")
         if entry.stage.value != "optimize_po" or not changes:
             continue
@@ -204,7 +211,9 @@ def build_evidence(groups, categories, higher_is_better):
                               policy=row.get("policy"), step_count=len(steps), shared_prefix=len(steps)-len(decisions),
                               prefix_reference=ref["id"] if paired else None,
                               final_gain=_gain(row["gain"]), decisions=decisions))
-    return dict(trajectories=cards, contrasts=contrasts)
+    return dict(trajectories=cards, contrasts=contrasts,
+                recorded_ids=[s.get("decision_id", f"T{r['id']}.{s['turn']}") for g in groups
+                              for r in g["current"] + g["history"] for s in _steps(r)])
 
 
 SYSTEM = """Infer a reusable PO search strategy from historical decision contrasts.
@@ -217,6 +226,14 @@ memory_effect.pairs gives full-search Normal minus Reference gains (positive is 
 Compare first differences and matched turns across winning, losing and tied seeds. Paired reliability
 is a smoothed association across searches, never a causal gain of any experience or unaided policy.
 Treat injected, cited, matched and cited_matches as distinct. Memory-assisted actions are hypotheses only.
+Trace what happened AFTER a cited match. Compare the next edits with the unaided reference and
+opposing seeds. Explain in the rationale when to refine, switch or recover after a memory-assisted
+move. Transfer only observable inner signals into executable rules. Keep a testable unaided effect.
+For a shared support/counterexample ID explain both aspects in target_behavior.counterexamples.
+Count it once. Feedback IDs may support claims, but application_id must be a replayable card step.
+Use exactly "change", "preserve" or "untested" for expected. Put explanations in description.
+Example: {"evidence_id":"T1.1","application_id":"T1.2","expected":"change","kind":"hard",
+"expected_constraints":{"max_changes":1},"description":"isolate the next edit"}.
 Do not attribute their results to the unaided policy. Favor independent replication in memory-free searches.
 All positive gains are better. Compare actual parent vs prior best and final selected model vs baseline.
 Only inner feedback available BEFORE a decision may cause it. Outer validation is retrospective.
@@ -339,15 +356,38 @@ def learner_messages(evidence, parent, candidates, task, role, limits, outcomes,
                                              if d.get(k) in (None, [])])])
         if audit["input_tokens"] > limit:
             audit["over_target"] = "Protected evidence exceeds target"
-    return messages, {d["id"] for c in cards for d in c["decisions"]}
+    visible_ids = {d["id"] for c in cards for d in c["decisions"]}
+    # Only structured references, never IDs in quoted prose or model-generated explanations.
+    extra = set()
+    for report in payload["hypothesis_feedback"]:
+        for field in ("evidence_ids", "counterexample_ids"):
+            extra.update(report.get(field, []))
+        for row in report.get("execution_expectations", []):
+            extra.update(v for v in (row.get("application_id"), row.get("evidence_id")) if isinstance(v, str))
+        for phase in ("competition", "recheck"):
+            for pair in report.get(phase, []):
+                extra.update(event["id"] for event in pair.get("events", []))
+    for pair in (payload["memory_effect"] or {}).get("pairs", []):
+        for follow in pair.get("after_memory", []):
+            extra.add(follow["after"])
+            extra.update(follow[k]["id"] for k in ("normal", "reference") if follow.get(k))
+        for field in ("normal_action", "reference_action"):
+            if pair.get(field):
+                extra.add(pair[field]["id"])
+    known = set(evidence.get("recorded_ids", [])) | {d["id"] for c in evidence["trajectories"] for d in c["decisions"]}
+    extra = (extra & known) - visible_ids
+    if audit is not None:
+        audit["feedback_only_ids"] = sorted(extra)
+    return messages, visible_ids | extra
 
 
 def citation_error(parsed, available):
     ids, opposing = parsed.get("evidence_ids"), parsed.get("counterexample_ids")
     if (not isinstance(ids, list) or not ids or not isinstance(opposing, list)
-            or any(not isinstance(i, str) or i not in available for i in ids + opposing)
-            or set(ids).intersection(opposing)):
-        return "Cite visible decision IDs in evidence_ids and distinct counterexample_ids (possibly [])."
+            or any(not isinstance(i, str) for i in ids + opposing)):
+        return "Supply nonempty evidence_ids and a counterexample_ids list of decision IDs."
+    if missing := set(ids + opposing) - available:
+        return "Unknown evidence IDs: " + ", ".join(sorted(missing))[:220]
     hypothesis = parsed.get("target_behavior")
     if not isinstance(hypothesis, dict) or not isinstance(hypothesis.get("falsification"), str) or not hypothesis["falsification"].strip():
         return "Include a testable falsification statement in target_behavior."

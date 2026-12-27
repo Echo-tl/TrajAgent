@@ -42,6 +42,7 @@ DeepMove / Foursquare NewYork 的 `da` 和 `joint` 默认开放下列十种操�
 ### 路网增强和其他模型边界
 
 - TrajAgent 论文的几何感知流程先对轨迹降采样，再在路网约束下注入定位扰动，校验时间一致性后与训练数据合并。GraphMM / Tencent 的论文表 1 有 DA 和 JO 结果。当前 Harness 尚无这个后端与算子族。 [TrajAgent §2.4.2 与表 1](https://proceedings.neurips.cc/paper_files/paper/2025/file/1f170d33c836cbebde939fb49c4e7d6e-Paper-Conference.pdf#page=6)
-- GETNext、S2TUL、CACSR 的论文签到增强属于参考组合。ActSTD 的旧脚本有增强开关，其当前目录模式是接入候选。为 GETNext 构建转移图时，先切分再用训练数据构图。
+- CACSR 已原生接入上述 10 项签到 DA 算子（`harness/cacsr_data.py:augment_checkin_csv` 与 `CACSRBackend.augment`），支持 `da` / `joint` 模式；增强仅作用于 `train.csv` 并固定原始训练词表（含独立 `<MASK_POI>` 占位），同时内置隐空间对抗扰动（`adv_eps`）。GETNext、S2TUL 的论文签到增强仍属参考组合。ActSTD 的旧脚本有增强开关，其当前目录模式是接入候选。为 GETNext 构建转移图时，先切分再用训练数据构图。
+- VOLUNTEER（活动轨迹生成）与 MMTEC（双视角自监督表征）均不建议且未开放外部 DA：VOLUNTEER 需忠实拟合真实活动分布，外部增删改会直接扭曲分布并抬高 JSD；MMTEC 以离散路段序列与连续轨迹流形天然双视角替代人工增强。
 - DeepTTE、TrajBERT、GM-VSAE 的目录默认提供基线和 PO 候选。TrajAgent 表 7 还报告了 GPS 上的 JO 结果。当前签到算子无对应的 GPS 训练入口。TrajBERT 掩码构造属于模型输入与监督。
 - TrajCL 使用模型内部对比视图。DSTPP 输入为时空事件序列。LIMP 的 PRO 对提示与示例迭代。三者均无当前 Harness 外部签到增强路由。
