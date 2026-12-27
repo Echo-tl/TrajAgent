@@ -19,6 +19,30 @@ TIME_SLOTS = 48
 DURATION_SLOTS = 48
 
 
+def geolife_validation_groups(path):
+    """Reproduce MHSA's frozen GeoLife indices from val.csv only, in first-seen sequence order."""
+    sequences = {}
+    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            seq = row["sequence_id"].strip()
+            sequences.setdefault(seq, []).append(float(row["arrival_time"]))
+    users = {}
+    for index, (seq, times) in enumerate(sequences.items()):
+        if len(times) < 2 or max(times) != times[-1]:
+            raise ValueError(f"Invalid MHSA prediction target in {seq}")
+        users.setdefault(seq.split("-")[0], []).append((times[-1], index))
+    inner, outer = [], []
+    for user, targets in users.items():
+        targets.sort()
+        cut = max(1, min(len(targets) - 1, round(len(targets) * 0.6)))
+        if len(targets) < 2 or targets[cut - 1][0] >= targets[cut][0]:
+            raise ValueError(f"No strictly chronological split for {user}")
+        inner.extend(i for _, i in targets[:cut])
+        outer.extend(i for _, i in targets[cut:])
+    # Continue rotating across user boundaries to balance both users and shard sizes.
+    return dict(inner=inner, evolve=[outer[i::4] for i in range(4)])
+
+
 def detect_format(path: Path) -> str:
     """Detect whether a CSV is stay-point ('staypoint', e.g. GeoLife) or check-in ('checkin', e.g. Foursquare)."""
     with Path(path).open(encoding="utf-8-sig", newline="") as stream:

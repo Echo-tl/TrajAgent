@@ -110,7 +110,7 @@ def evaluate(args):
             or suite.model_dump(mode="json") != protocol["suites"][-1]
             or protocol["source"] != harness_source()
             or protocol["endpoint_hash"] != digest_json(args.llm_base_url)
-            or adapter.fingerprint(root) != suite.data_sha256):
+            or (adapter.fingerprint(root) if travel else sequence.fingerprint(root, suite.model)) != suite.data_sha256):
         raise ValueError("Final protocol, code, endpoint or data mismatch.")
     adapter.verify(root, suite)
     policies = {arm: OptimizerPolicy.model_validate(snapshot(arm + "_policy"))

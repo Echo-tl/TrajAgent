@@ -101,6 +101,9 @@ def evaluate_suite(args, policy=None):
     }.get(
         load_profile(suite.task, suite.dataset, suite.model, mode=suite.mode)[0]["backend"])
     source_digest = adapter.fingerprint if adapter else digest_file
+    if adapter is sequence:
+        from functools import partial
+        source_digest = partial(sequence.fingerprint, model=suite.model)
     code = harness_source()
     if args.version == "H0":
         if policy is not None:

@@ -273,8 +273,8 @@
       "screen_turns": 2,
       "split": {
         "source": "geolife/TrajGPT",
-        "manifest": "geolife_TrajGPT.json",
-        "sha256": "ad253c61fa9eeff5316a38b13aff854d2d560a75d96b4769def822ef3774bdb0",
+        "manifest": "geolife_MHSA.json",
+        "sha256": "6564e847c2ab9c435433d3912b7a51eb958023a974b7193b2d51187388f11141",
         "files": {
           "train": "train.csv",
           "val": "val.csv",

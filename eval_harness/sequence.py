@@ -19,7 +19,7 @@ def source_dir(root, task):
     return splits.resolve_source(root, task.model, task.dataset)
 
 
-def fingerprint(root):
+def fingerprint(root, model=None):
     if root.name == "TrajCL" or (root / "val_queries.jsonl").is_file():
         files = [root / "train.csv", root / "val_queries.jsonl", root / "val_gallery.jsonl", root / "val_pairs.csv"]
     elif (root / "train.npy").is_file() and (root / "val.npy").is_file():
@@ -30,7 +30,7 @@ def fingerprint(root):
         files = [root / "data_train.pkl", root / "data_val.pkl"]
     else:
         files = [root / f"TrajBERT_{root.parent.name}_train.npz"]
-    return splits.fingerprint(root, digest_json({path.name: digest_file(path) for path in files}))
+    return splits.fingerprint(root, digest_json({path.name: digest_file(path) for path in files}), model=model)
 
 
 NESTED_MODELS = ("TrajBERT", "TrajGPT", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR", "MM-STGED", "MobilityGPT")
@@ -127,7 +127,7 @@ def verify(root, suite):
 
 def suites(args, task):
     root = source_dir(args.data_root, task)
-    digest = fingerprint(root)
+    digest = fingerprint(root, task.model)
     from harness.budgets import budget_for
     plan = budget_for(task.model, task.dataset)
     budget = dict(epochs=1 if args.pilot else plan.formal_epochs,

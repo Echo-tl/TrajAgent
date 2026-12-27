@@ -16,6 +16,26 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def test_mhsa_geolife_user_time_split(tmp_path):
+    from harness.mhsa_data import geolife_validation_groups
+    from pathlib import Path
+    val = tmp_path / "val.csv"
+    val.write_text("sequence_id,arrival_time\n" + "".join(
+        f"{user}-{t},0\n{user}-{t},{t}\n" for user in ("u", "v") for t in (5, 2, 1, 4, 3)))
+    groups = geolife_validation_groups(val)
+    assert groups == {"inner": [2, 1, 4, 7, 6, 9], "evolve": [[3], [0], [8], [5]]}
+    plans = registry()
+    mhsa = plans["MHSA"]["geolife"].split
+    gpt = plans["TrajGPT"]["geolife"].split
+    assert mhsa.source == gpt.source and mhsa.manifest != gpt.manifest
+    folder = Path(__file__).resolve().parents[1] / "_splits_v2"
+    raw = (folder / mhsa.manifest).read_bytes()
+    assert sha(raw) == mhsa.sha256
+    data = json.loads(raw)
+    assert data["sha256"] == json.loads((folder / gpt.manifest).read_bytes())["sha256"]
+    assert len(data["inner"]) == 1005 and sorted(data["inner"] + sum(data["evolve"], [])) == list(range(1668))
+
+
 @pytest.fixture
 def managed(tmp_path, monkeypatch):
     inputs = tmp_path / "dataset/input_format"
