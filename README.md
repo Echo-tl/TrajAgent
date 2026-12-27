@@ -17,7 +17,9 @@ Use `--formatted-input /path/to/target_foursquare_NewYork.csv` to supply the che
 CSV directly. The supported modes are `baseline`, `da`, `po`, and `joint`. The CLI
 defaults to CPU and a local proposal policy. With `openai` installed, use
 `--llm-model MODEL` to enable native tool calling with
-`TRAJAGENT_LLM_API_KEY` and optional `TRAJAGENT_LLM_BASE_URL`.
+`TRAJAGENT_LLM_API_KEY` and optional `TRAJAGENT_LLM_BASE_URL`. To switch automatically when
+the key is rejected, out of balance or rate limited, or the endpoint is down, also set
+`TRAJAGENT_LLM_FALLBACK_MODEL`, `TRAJAGENT_LLM_FALLBACK_BASE_URL` and `TRAJAGENT_LLM_FALLBACK_API_KEY`.
 
 Each run writes `summary.json`, `ledger.jsonl`, `trace.jsonl`, and per-trial
 configs, metrics, and logs under `runs/<run_id>/`. Trial selection uses validation

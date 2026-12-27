@@ -267,3 +267,43 @@ def test_exhausted_balance_waits_for_a_top_up():
         states[:] = [402] * 3
         with patch.object(llm_provider, "BALANCE_LIMIT", llm_provider.BALANCE_RETRY), pytest.raises(Balance):
             llm_provider.create_with_fallback(request, "http://local", 30)
+
+
+@pytest.mark.parametrize("status,switches", [(401, True), (402, True), (403, True), (429, True), (400, False)])
+def test_rejected_key_switches_to_a_spare_key_on_the_same_endpoint(status, switches):
+    from harness import llm_provider
+    module, _ = fake_openai("{}")
+    sent, bad = [], {"first-key"}
+
+    class Rejected(module.OpenAIError):
+        status_code = status
+
+    class Client:
+        def __init__(self, api_key=None, **_):
+            def create(**request):
+                sent.append((api_key, request["timeout"]))
+                if api_key in bad:
+                    raise Rejected()
+                return "reply"
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=create))
+
+    module.OpenAI = Client
+    env = {"TRAJAGENT_LLM_API_KEY": "first-key", "TRAJAGENT_LLM_FALLBACK_MODEL": "m",
+           "TRAJAGENT_LLM_FALLBACK_BASE_URL": "http://same", "TRAJAGENT_LLM_FALLBACK_API_KEY": "spare-key",
+           "TRAJAGENT_LLM_FALLBACK2_MODEL": "", "TRAJAGENT_BALANCE_WAIT_SECONDS": "0"}
+    with patch.dict(sys.modules, {"openai": module}), patch.dict("os.environ", env):
+        send = lambda: llm_provider.create_with_fallback({"model": "m", "messages": []}, "http://same")
+        if switches:
+            reply, _, route = send()
+            assert reply == "reply" and route == {"fallback_model": "m", "primary_error": "Rejected"}
+            # The first key keeps the full wait because the spare one reaches the same endpoint.
+            assert sent == [("first-key", 100), ("spare-key", 100)]
+            bad.add("spare-key")
+        with pytest.raises(Rejected):
+            send()
+        assert len(sent) == (4 if switches else 1)
+        # An identical fallback is not a second route.
+        sent.clear()
+        with patch.dict("os.environ", {"TRAJAGENT_LLM_FALLBACK_API_KEY": "first-key"}), pytest.raises(Rejected):
+            send()
+        assert len(sent) == 1

@@ -50,6 +50,8 @@ def resolve_api_key(environ=None):
 # Errors that mean the endpoint did not answer: timeouts, refused or broken connections, and 5xx replies.
 # Matched by class name so the check also holds for the openai stand-ins used in tests.
 FALLBACK_ERRORS = ("APIConnectionError", "InternalServerError")
+# Rejected or exhausted credentials and rate limits. A fallback route with another key can still answer.
+KEY_STATUS = (401, 402, 403, 429)
 # Seconds each endpoint gets, in route order. The last configured endpoint always gets the final, longest wait.
 # Inner decisions are short; outer proposals think for thousands of tokens.
 INNER_WAITS = (30, 30, 100)
@@ -119,15 +121,15 @@ def _send_with_fallback(request, base_url, budget, clients, waits, *, thinking):
 
     Endpoint i waits waits[i] seconds and the last endpoint waits[-1], all within the caller's remaining
     budget in seconds. Returns (reply, latency_seconds, route): route is None
-    for the primary, else the answering model and the primary error class name. Other errors, such as invalid
-    requests, are raised without a fallback."""
+    for the primary, else the answering model and the primary error class name. Rejected or exhausted keys and
+    rate limits also move on. Other errors, such as invalid requests, are raised without a fallback."""
     from openai import OpenAI
 
     load_dotenv_file()
     clients = {} if clients is None else clients
     routes = [(request["model"], base_url, resolve_api_key())]
     for fallback in fallback_routes():
-        if all((fallback["model"], fallback["base_url"]) != (model, url) for model, url, _ in routes):
+        if (fallback["model"], fallback["base_url"], fallback["api_key"]) not in routes:
             routes.append((fallback["model"], fallback["base_url"], fallback["api_key"]))
     deadline = None if budget is None else time.monotonic() + budget
     primary_error = None
@@ -137,7 +139,9 @@ def _send_with_fallback(request, base_url, budget, clients, waits, *, thinking):
             # The AutoDL HTTP client can decode gzip without a Brotli extension.
             clients[(url, api_key)] = OpenAI(api_key=api_key or ("not-required" if url else None), base_url=url,
                                              max_retries=0, default_headers={"Accept-Encoding": "gzip"})
-        timeout = waits[-1] if index == len(routes) - 1 else waits[min(index, len(waits) - 1)]
+        # A spare key for the same endpoint must not shorten the wait of the first one.
+        same_endpoint = all(route[:2] == (model, url) for route in routes[index + 1:])
+        timeout = waits[-1] if same_endpoint else waits[min(index, len(waits) - 1)]
         if deadline is not None:
             timeout = min(timeout, deadline - time.monotonic())
         try:
@@ -146,7 +150,8 @@ def _send_with_fallback(request, base_url, budget, clients, waits, *, thinking):
             reply = clients[(url, api_key)].chat.completions.create(**sent, timeout=timeout)
             latency = round(time.monotonic() - started, 3)
         except Exception as error:
-            retry = any(kind.__name__ in FALLBACK_ERRORS for kind in type(error).__mro__)
+            retry = (any(kind.__name__ in FALLBACK_ERRORS for kind in type(error).__mro__)
+                     or getattr(error, "status_code", None) in KEY_STATUS)
             out_of_time = deadline is not None and deadline - time.monotonic() <= 0
             if not retry or index == len(routes) - 1 or out_of_time:
                 raise
