@@ -10,7 +10,7 @@ from .prompt_evidence import compact_json
 
 SYSTEM = """Review the original search hypothesis and fix ONLY the demonstrated execution conflicts.
 For standard admission each changed rule must pass rule_support independently. One under-supported
-candidate per round may compete for exploration. Use at least three supporting seeds and more
+candidate per round may compete for exploration. Use at least two supporting seeds and more
 support than opposition for one joint edit direction on matching states. Check exact step bands.
 Routine rules must change decisions on two current Reference seeds. Recovery can use past References.
 Use the recorded counterexamples and seed counts to correct the rule or remove unsupported edits.
@@ -24,8 +24,9 @@ Address low_effect by changing actual search constraints on observed unaided opp
 For reference_idle, reference_sparse or reference_duplicate seek a distinct earlier intervention on the
 current unaided reference. FALLBACK_ONLY means the proposed primary action never ran. Check that
 medium/large need a direction. Use the middle/far third of a bounded range or intermediate/distant
-discrete ranks. Learning rates retain multiplier steps. Preserve the hypothesis, do not merely delete the rule.
-For memory_conflict preserve successful Normal edits where possible. Counts are retrospective, not causal.
+discrete ranks. For bounded integer batch sizes use adjacent +/-12.5% or 25%, medium 2x or half,
+large 4x or quarter. Learning rates retain multiplier steps. Preserve the hypothesis, do not merely delete the rule.
+Memory conflicts flag risk for frozen recheck. Preserve successful Normal edits where possible. Counts are retrospective, not causal.
 Each candidate action and fallback is independent. Fallback is tried only on infeasibility, before
 lower priorities. Observed validation_delta is retrospective, never a decision input.
 Return JSON {decision: KEEP or REVISE, reason: short diagnosis and why, changes: complete replacement
@@ -180,6 +181,10 @@ def recovery_rule(rule):
     return (any if mode == "all" else all)(recovery(c) for c in conditions)
 
 
+def direction_supported(group):
+    return len(set(group["support"])) >= 2 and len(set(group["support"])) > len(set(group["against"]))
+
+
 def rule_gate(report, parent, candidate, states, reference, higher_is_better):
     """Replay each effective primary branch against its parent and the policy without that rule."""
     from collections import defaultdict
@@ -226,11 +231,10 @@ def rule_gate(report, parent, candidate, states, reference, higher_is_better):
             disputed = sorted(s for s, signs in results.items() if len(signs) > 1)
             groups.append(dict(direction=direction, support=support, against=against, disputed=disputed))
         groups.sort(key=lambda g: (len(g["support"]) > len(g["against"]), len(g["support"])), reverse=True)
-        passed = bool(groups and len(groups[0]["support"]) >= 3 and
-                      len(groups[0]["support"]) > len(groups[0]["against"]) and len(covered) >= 2)
+        supported = any(map(direction_supported, groups))
+        passed = supported and len(covered) >= 2
         checks[name] = dict(covered_seeds=sorted(covered), recovery=recovery, evidence=groups[:3], passed=passed,
-                            insufficient_evidence=not any(len(g["support"]) >= 3 and
-                                len(g["support"]) > len(g["against"]) for g in groups),
+                            insufficient_evidence=not supported,
                             insufficient_coverage=len(covered) < 2)
         if not passed:
             issue = "support:" + name

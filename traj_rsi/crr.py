@@ -42,13 +42,18 @@ def round_budget(turns, candidates):
     return competition_cost(turns, candidates) + competition_cost(turns, 1)
 
 
-def settings(minimum_gain=None):
-    return dict(protocol="full_search_rc_v3", competition_seed=ROLLOUT_SEED,
+# Median within-candidate SD across 28 MHSA trials was .00604 (three seeds).
+MHSA_MIN_GAIN = 0.0035
+
+
+def settings(minimum_gain=None, *, mhsa=False):
+    return dict(protocol="full_search_rc_v4", competition_seed=ROLLOUT_SEED,
                 recheck_seed=RECHECK_SEED, seeds=SEEDS,
                 references_in_recheck=1, patience=PATIENCE,
                 recheck_memory="round_start_frozen_snapshot",
                 minimum_gain=minimum_gain,
-                acceptance_gate="independent_and_frozen_memory_min_gain_loo_and_positive_ci95")
+                acceptance_gate=("both_stages_min_gain_one_se_two_wins_loo_half_gain" if mhsa
+                                 else "independent_and_frozen_memory_min_gain_loo_and_positive_ci95"))
 
 
 def triggered(parent, candidate, ctx):
@@ -239,54 +244,49 @@ def verdict(competition, recheck):
 def promotable_review(final):
     issues = final.get("issues", [])
     return ("issues" in final and not final.get("reference", {}).get("insufficient_coverage")
-            and not any(i == "memory_conflict" or i.startswith(("target:", "support:")) for i in issues))
+            and not any(i.startswith(("target:", "support:")) for i in issues))
 
 
-def joint_verdict(competition, recheck, minimum, promotion_eligible, with_memory):
-    """Require material independent and frozen-memory gains before policy promotion."""
-    new_gains = [pair["gain"] for pair in recheck["pairs"]]
-    wins = sum(g > 0 for g in new_gains)
-    losses = sum(g < 0 for g in new_gains)
-
-    def evidence(result):
-        gains = [pair["gain"] for pair in result["pairs"]]
-        error = result.get("standard_error")
-        average = result.get("mean_gain")
-        return dict(count=len(gains), wins=sum(g > 0 for g in gains),
-                    losses=sum(g < 0 for g in gains), ties=sum(g == 0 for g in gains),
-                    mean_gain=average, standard_error=error,
-                    mean_over_se=(average / error if average is not None and error is not None and error > 0
-                                  else None))
-
-    independent = evidence(competition)
-    joint = evidence(recheck)
-    reasons = [*competition["errors"], *recheck["errors"]]
-    if not with_memory:
-        reasons.append("No frozen memory was available for joint validation.")
+def stage_verdict(raw, minimum, *, mhsa=False):
+    """Apply the same prespecified checks before spending recheck budget and at promotion."""
     if not isfinite(minimum) or minimum <= 0:
         raise ValueError("A positive finite model gain threshold is required.")
-    for label, raw, stats in (("competition", competition, independent), ("recheck", recheck, joint)):
-        if not raw["complete"] or stats["count"] != SEEDS or not raw["behavior_changed"]:
-            reasons.append(f"{label}: incomplete pairs or unchanged search.")
-            continue
-        gains = sorted(p["gain"] for p in raw["pairs"])
-        stats["worst_leave_one_out"] = mean(gains[:-1])
-        if stats["mean_gain"] < minimum:
-            reasons.append(f"{label}: below model minimum gain {minimum}.")
-        # Two-sided Student t interval, three independent seed pairs (df = 2).
-        error = stats["standard_error"]
-        if error is None or not isfinite(error) or error < 0:
-            reasons.append(f"{label}: invalid paired standard error.")
-        else:
-            radius = 4.302652729749464 * error
-            stats["ci95"] = [stats["mean_gain"] - radius, stats["mean_gain"] + radius]
-            if stats["ci95"][0] <= 0:
-                reasons.append(f"{label}: paired 95% interval includes zero.")
-        if stats["wins"] < 2 or stats["worst_leave_one_out"] < minimum:
-            reasons.append(f"{label}: improvement depends on a single seed.")
+    gains = sorted(pair["gain"] for pair in raw["pairs"])
+    stats = dict(count=len(gains), wins=sum(g > 0 for g in gains), losses=sum(g < 0 for g in gains),
+                 ties=sum(g == 0 for g in gains), mean_gain=raw.get("mean_gain"),
+                 standard_error=raw.get("standard_error"))
+    reasons = list(raw["errors"])
+    if not raw["complete"] or len(gains) != SEEDS or not raw["behavior_changed"]:
+        return stats, reasons + ["incomplete pairs or unchanged search."]
+    average, error = stats["mean_gain"], stats["standard_error"]
+    if average is None or not isfinite(average) or error is None or not isfinite(error) or error < 0:
+        return stats, reasons + ["invalid paired estimates."]
+    stats["mean_over_se"] = average / error if error > 0 else None
+    stats["worst_leave_one_out"] = mean(gains[:-1])
+    # Two-sided Student t interval (df=2). Diagnostic only for the MHSA pilot-sized cohorts.
+    radius = 4.302652729749464 * error
+    stats["ci95"] = [average - radius, average + radius]
+    if average < minimum:
+        reasons.append(f"below model minimum gain {minimum}.")
+    if mhsa:
+        if average <= error:
+            reasons.append("gain must exceed one paired standard error.")
+    elif stats["ci95"][0] <= 0:
+        reasons.append("paired 95% interval includes zero.")
+    if stats["wins"] < 2 or stats["worst_leave_one_out"] < (average / 2 if mhsa else minimum):
+        reasons.append("improvement depends on a single seed.")
+    return stats, reasons
+
+
+def joint_verdict(competition, recheck, minimum, promotion_eligible, with_memory, *, mhsa=False):
+    independent, first = stage_verdict(competition, minimum, mhsa=mhsa)
+    joint, second = stage_verdict(recheck, minimum, mhsa=mhsa)
+    reasons = [f"competition: {reason}" for reason in first] + [f"recheck: {reason}" for reason in second]
+    if not with_memory:
+        reasons.append("No frozen memory was available for joint validation.")
     if not promotion_eligible:
-        reasons.append("Exploration only: resolve evidence or memory conflicts before promotion.")
-    return dict(recheck, wins=wins, losses=losses, ties=len(new_gains) - wins - losses,
+        reasons.append("Exploration only: resolve insufficient evidence before promotion.")
+    return dict(recheck, wins=joint["wins"], losses=joint["losses"], ties=joint["ties"],
                 independent=independent, confirmation=joint, minimum_gain=minimum,
                 recheck_mode="frozen_memory" if with_memory else "empty_memory_fallback",
                 memory_sha256=recheck.get("memory_sha256"), memory_frozen=with_memory,
@@ -387,12 +387,13 @@ class Comparer:
         results = {}
         outcome = dict(competition=results, winner=None, accepted=False, budget_spent=False)
         # Reserve the recheck first. Otherwise a full competition could be paid for and never confirmed.
-        reserved = round_budget(turns, len(candidates))
+        qualified = {p.patch_id for p in candidates if not self.trajectory_policy or self._promotion_eligible(p)}
+        reserved = competition_cost(turns, len(candidates)) + (competition_cost(turns, 1) if qualified else 0)
         if prepared_reference is not None:
             reserved -= competition_cost(turns, 0)
         if reserved > remaining:
             return dict(outcome, budget_spent=True, reasons=["Insufficient budget for a competition and its recheck."])
-        memory_available = bool(self.trajectory_policy and distilled is not None and read_gated(distilled))
+        memory_available = bool(self.trajectory_policy and qualified and distilled is not None and read_gated(distilled))
         frozen_memory = self._freeze_memory(distilled) if memory_available else None
         memory_hash = digest_file(frozen_memory) if frozen_memory else None
         if prepared_reference is None:
@@ -411,16 +412,28 @@ class Comparer:
         eligible = [key for key, result in results.items() if result["complete"]]
         if not eligible:
             return dict(outcome, reasons=["No complete matched competition."])
+        mhsa = getattr(self.suite, "model", None) == "MHSA"
         if self.trajectory_policy:
-            eligible = [k for k in eligible if results[k]["behavior_changed"]] or eligible
-            qualified = {p.patch_id for p in candidates if self._promotion_eligible(p)}
-            # Exploration can earn diagnostic evidence but cannot displace a promotable winner.
-            eligible = [key for key in eligible if key in qualified and results[key]["mean_gain"] > 0] or eligible
             outcome["pending_validation"] = [p.patch_id for p in candidates if p.patch_id not in qualified]
+            screen = outcome["promotion_screen"] = {}
+            for key in eligible:
+                stats, reasons = stage_verdict(results[key], self.options.policy_min_gain, mhsa=mhsa)
+                if key not in qualified:
+                    reasons.append("Exploration only.")
+                if not frozen_memory:
+                    reasons.append("Missing frozen memory.")
+                screen[key] = dict(stats=stats, reasons=reasons)
+                if reasons and key in qualified and stats["mean_gain"] > 0:
+                    outcome["pending_validation"].append(key)
+            ready = [key for key in eligible if not screen[key]["reasons"]]
+            if not ready:
+                # Record a rejected round for diagnosis/write-back without selecting a recheck winner.
+                leader = max(eligible, key=lambda k: results[k]["mean_gain"])
+                return dict(outcome, diagnostic_leader=leader, recheck_skipped=True,
+                            reasons=["No candidate eligible for recheck.", *screen[leader]["reasons"]])
+            eligible = ready
         winner = max(eligible, key=lambda key: (results[key]["mean_gain"], -results[key]["standard_error"]))
         outcome["winner"] = winner
-        if self.trajectory_policy and not results[winner]["behavior_changed"]:
-            return dict(outcome, reasons=["No candidate changed the effective search actions."])
         policy = next(p.changes for p in candidates if p.patch_id == winner)
         if results[winner]["mean_gain"] <= 0:
             return dict(outcome, reasons=["No candidate improved on the reference in the competition."])
@@ -439,7 +452,8 @@ class Comparer:
             selected = next(p for p in candidates if p.patch_id == winner)
             eligible = self._promotion_eligible(selected)
             minimum = self.options.policy_min_gain
-            check = joint_verdict(results[winner], joint, minimum, eligible, frozen_memory is not None)
+            check = joint_verdict(results[winner], joint, minimum, eligible, frozen_memory is not None, mhsa=mhsa)
+            check["memory_conflict_risk"] = "memory_conflict" in selected.feedback["execution_review"]["final"]["issues"]
         else:
             check = verdict(results[winner], joint)
         check["memory_sha256"] = memory_hash

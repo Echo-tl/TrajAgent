@@ -14,7 +14,7 @@ from harness.state import write_json
 from .__main__ import agent_report
 from .diagnosis import identify_patterns, report_runs
 from .initial_exploration import first_edit, propose_start
-from .crr import MAX_ROUNDS, settings as competition_settings
+from .crr import MAX_ROUNDS, MHSA_MIN_GAIN, settings as competition_settings
 from harness.shared_baseline import BaselinePool
 from .evolution import DEFAULT_CANDIDATES_PER_ROUND, cycle, parse_args, save_suite_paths
 from .strategy import Gate, check_suite_roles
@@ -231,7 +231,8 @@ def run_workflow(args):
     if parallel is None:
         parallel = 3 if comparison == "crr" and args.gpu_id is not None else 1
     porto = result.selection.model == "MulT-TTE"
-    gate = Gate.for_model(result.selection.model)
+    mhsa_policy = v1 and result.selection.model == "MHSA"
+    gate = Gate(min_gain=MHSA_MIN_GAIN, unit="abs") if mhsa_policy else Gate.for_model(result.selection.model)
     identity = {"candidates_per_round": CANDIDATES_PER_ROUND, "suites": [s.model_dump(mode="json") for s in suites[1:]],
                 "source": harness_source(), "gate": gate.model_dump(),
                 "device": args.gpu_id, "endpoint_hash": digest_json(provider.base_url)}
@@ -245,7 +246,8 @@ def run_workflow(args):
         identity["trajectory_policy"] = "v1"
         identity.update(memory_execution="paired", policy_config_evidence=True)
     if comparison == "crr":
-        identity["comparison"] = {"kind": "crr", **competition_settings()}
+        identity["comparison"] = {"kind": "crr", **competition_settings(
+            gate.min_gain if gate.unit == "abs" else None, mhsa=mhsa_policy)}
     if isolated:
         identity["diagnosis"] = suites[0].model_dump(mode="json")
     if porto or sequence.nested_validation(suites[0]):

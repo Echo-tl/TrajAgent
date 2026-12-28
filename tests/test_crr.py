@@ -298,6 +298,10 @@ def test_v1_competition_then_writeback_and_final(study, monkeypatch):
     assert first["trajectories"][0]["decisions"][0]["state"]["turn"] == 1
     decision, second = summary["rounds"]
     assert second["acceptance_status"] == "rejected"
+    assert second["recheck_skipped"] and second["full_search"] == {}
+    skipped = read_json(path.parent / "round-02-candidates.json")
+    assert skipped["selected_patch_id"] is None and skipped["competition"]["winner"] is None
+    assert second["experience_writeback"]["status"] == "written"
     audit = read_json(path.parent / "round-01-candidates.json")
     assert audit["valid_candidates"] == len(decision["competition"]) == 2
     assert audit["replay_states"] > 0
@@ -850,12 +854,14 @@ def test_retry_is_bounded_and_never_repeats_sealed_scoring(tmp_path):
         assert len(calls) == row["physical_train_calls"] == expected
 
 
-@pytest.mark.parametrize("issue", ["memory_conflict", "target:0", "target:1", "target:2", "support:capacity"])
+@pytest.mark.parametrize("issue", ["target:0", "target:1", "target:2", "support:capacity"])
 def test_unresolved_evidence_never_promotes(issue):
     from types import SimpleNamespace
     review = dict(issues=[issue], admission="qualified")
     patch = SimpleNamespace(feedback={"execution_review": {"final": review}})
     assert not crr.Comparer._promotion_eligible(patch)
+    review["issues"] = ["memory_conflict"]
+    assert crr.Comparer._promotion_eligible(patch)
 
 
 @pytest.mark.parametrize("exposure", [0, 1, 2, 3])
@@ -882,11 +888,19 @@ def test_frozen_memory_needs_paired_exposure_and_qualified_winner(tmp_path, monk
     comparer.cohort = cohort
     patches = [NS(patch_id=p, changes=p, feedback={"execution_review": {"final": dict(issues=[], admission=p)}})
                for p in ("exploration", "qualified")]
+    patches[1].feedback["execution_review"]["final"]["issues"] = ["memory_conflict"]
     result = comparer.compete("base", patches, catalog, 1, 100)
+    assert result["recheck"]["memory_conflict_risk"]
     assert result["winner"] == "qualified" and "exploration" in result["pending_validation"]
     assert result["accepted"] == result["recheck"]["joint_validation"] == (exposure >= 2)
     assert snapshots[0] == snapshots[1] != catalog
     assert len(result["recheck"]["memory_paired_seeds"]) == exposure
+    snapshots.clear()
+    for group in (patches[:1], patches):
+        comparer.options.policy_min_gain = .05
+        result = comparer.compete("base", group, catalog, 1, 100)
+        assert not snapshots and result["winner"] is None and not result["accepted"]
+        assert result["recheck_skipped"] and "exploration" in result["pending_validation"]
 
 
 def test_single_seed_dominance_and_uncertainty_block_promotion():
@@ -899,3 +913,18 @@ def test_single_seed_dominance_and_uncertainty_block_promotion():
         check = crr.joint_verdict(stable, measured(gains), .01, True, True)
         assert not check["passed"] and check["confirmation"]["ci95"][0] <= 0
     assert not crr.joint_verdict(stable, stable, .01, True, False)["passed"]
+
+
+def test_mhsa_three_seed_screen_and_recheck():
+    from statistics import mean, stdev
+    def measured(gains):
+        return dict(complete=True, behavior_changed=True, errors=[], mean_gain=mean(gains),
+                    standard_error=stdev(gains) / 3**.5, pairs=[dict(gain=g) for g in gains])
+    good = measured([.003, .006, .0105])
+    check = crr.joint_verdict(good, good, crr.MHSA_MIN_GAIN, True, True, mhsa=True)
+    assert check["passed"] and check["confirmation"]["ci95"][0] < 0
+    assert not crr.joint_verdict(good, good, crr.MHSA_MIN_GAIN, True, True)["passed"]
+    for values in ([.0001, .0001, .06], [-.004, 0, .028], [0, -.004, .016], [.003]*3):
+        weak = measured(values)
+        for a, b in [(weak, good), (good, weak)]:
+            assert not crr.joint_verdict(a, b, crr.MHSA_MIN_GAIN, True, True, mhsa=True)["passed"]

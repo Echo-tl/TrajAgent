@@ -363,6 +363,7 @@ def test_independent_rule_gate_checks_opposition_recovery_and_shadowing():
         return report["rule_support"]
 
     assert check(policy(routine), states[:3], states[:2])["after"]["passed"]
+    assert check(policy(routine), states[:2], states[:2])["after"]["passed"]
     assert not check(policy(routine), [], states)["after"]["passed"]
     assert not check(policy(routine), states[:3], [dict(c, retrieval_enabled=True) for c in states])["after"]["passed"]
     assert not check(policy(routine), states[3:], states)["after"]["passed"]
@@ -523,3 +524,19 @@ def test_memory_suspension_and_recovery_from_new_unaided_seeds(tmp_path):
         db.commit()
         assert not check()["positive_suspended"]
     db.close()
+
+
+@pytest.mark.parametrize("direction,expected", [
+    ("decrease", [[24, 28], [16], [8]]),
+    ("increase", [[36, 40], [64], [128]]),
+])
+def test_batch_size_relative_steps(direction, expected):
+    data = dict(space={"batch_size": dict(type="int", ge=8, le=512)}, categories={"batch_size": "training"},
+                touched=[], successful=[], last={}, facts={}, configs={"base": {"batch_size": 32}})
+    parent = data["configs"]["base"]
+    for size, values in zip(("adjacent", "medium", "large"), expected):
+        allowed = domain(RuleAction(step_size=size, direction=direction), data, parent, 1)
+        assert allowed["batch_size"]["choices"] == values
+    data["configs"]["tried"] = {"batch_size": expected[1][0]}
+    assert not domain(RuleAction(step_size="medium", direction=direction), data, parent, 1)
+    assert not domain(RuleAction(step_size="large", direction="decrease"), data, {"batch_size": 16}, 1)

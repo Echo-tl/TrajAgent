@@ -377,7 +377,7 @@ def learner_messages(evidence, parent, candidates, task, role, limits, outcomes,
     spec = semantics()
     spec["fields"] = search_policy(spec["fields"])
     instruction = (SYSTEM + "\nRole: " + ROLES[role] +
-                   " For standard admission every new or modified rule requires three distinct supporting seeds, more than opposing seeds "
+                   " For standard admission every new or modified rule requires two distinct supporting seeds, more than opposing seeds "
                    "for the same joint direction under its primary constraints. One under-supported proposal may "
                    "compete for an exploration slot based on "
                    "whole-policy seed coverage, preserving positive edits and structural differences. Report uncertainty "
@@ -480,7 +480,7 @@ def seed_support(parsed, evidence):
                 votes[edit][card["seed"]].add(1 if gain > 0 else -1)
     strongest = max((sum(signs == {sign} for signs in group.values())
                      for group in votes.values() for sign in (-1, 1)), default=0)
-    return dict(consistent_seeds=strongest, exploratory=strongest < 3)
+    return dict(consistent_seeds=strongest, exploratory=strongest < 2)
 
 
 def citation_error(parsed, available):

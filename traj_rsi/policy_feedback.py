@@ -124,7 +124,10 @@ def hypothesis_feedback(groups, index, parent, candidates, result):
                              for row in rows.values() if row["role"] == role and row["policy"] == policy.policy_version
                              and row["seed"] in valid and row["reference_id"] in rows]
             report[stage + "_execution"] = execution_outcome(report[stage], rules, scores)
-        if winner:
+        screening = result.get("promotion_screen", {}).get(patch.patch_id, {})
+        if screening.get("reasons"):
+            report["reasons"] = screening["reasons"]
+        elif winner:
             report["reasons"] = result["reasons"]
         elif report["competition"]:
             report["reasons"] = ["Did not win competition."]

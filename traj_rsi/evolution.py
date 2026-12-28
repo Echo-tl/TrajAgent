@@ -236,6 +236,7 @@ def select_for_competition(parent, candidates, audit, states, higher_is_better):
         record = records[patch.patch_id]
         final = patch.feedback["execution_review"]["final"]
         # Memory conflicts and insufficient replay support are never promotable via the exploration slot.
+        record["memory_conflict_risk"] = "memory_conflict" in final.get("issues", [])
         if crr.promotable_review(final):
             final["admission"] = "qualified"
             record["admission"] = "qualified"
@@ -289,21 +290,22 @@ def competition_round(comparer, registry, study_id, index, parent, candidates, s
     audit["competition"] = result
     audit["train_calls"] = comparer.used - start
     records = {r["patch_id"]: r for r in audit["candidates"] if "patch_id" in r}
-    winner = result["winner"]
+    winner = result["winner"] or result.get("diagnostic_leader")
     for candidate in candidates:
         key = candidate.patch_id
         score = result["competition"].get(key)
         if score is None:
             continue
         # A runner-up may be proposed again. An idea that did not beat the reference may not.
-        status = ("selected" if key == winner else "invalid" if not score["complete"]
+        status = ("selected" if key == result["winner"] else "invalid" if not score["complete"]
                   else "not_confirmed" if score["mean_gain"] > 0 else "not_improved")
         records[key].update(status=status, competition=score)
         if key != winner:
             append_sim_entry(registry, candidate, dict(
                 study_id=study_id, round_index=index, acceptance_status=status,
-                reasons=score["errors"] or ["Another policy ranked first in complete searches."
-                                            if status == "not_confirmed" else "No mean gain over the reference."],
+                reasons=score["errors"] or result.get("promotion_screen", {}).get(key, {}).get("reasons") or [
+                    "Another policy ranked first in complete searches." if status == "not_confirmed"
+                    else "No mean gain over the reference."],
                 mean_validation_gain=score["mean_gain"], full_search=score,
                 cases=[dict(validation_gain=p["gain"]) for p in score["pairs"]]), suite)
     if not winner:
@@ -325,6 +327,8 @@ def competition_round(comparer, registry, study_id, index, parent, candidates, s
                     reasons=result["reasons"], mean_validation_gain=check.get("mean_gain"),
                     competition=result["competition"], full_search=check, budget_spent=result["budget_spent"],
                     pending_validation=result.get("pending_validation", []),
+                    recheck_skipped=result.get("recheck_skipped", False),
+                    promotion_screen=result.get("promotion_screen", {}),
                     pooled=check.get("pooled"),
                     cases=[dict(case_id=str(p["seed"]), validation_gain=p["gain"]) for p in check.get("pairs", [])],
                     any_case_completed=True, train_calls=audit["train_calls"])
@@ -682,6 +686,8 @@ def cycle(args):
         criteria = Gate.for_model(selection.model).resolve(
             by_case.get(case.case_id, {}) for case in suites[0].cases
         )
+    if v1 and selection.model == "MHSA":
+        criteria = criteria.model_copy(update={"min_mean_net_validation_gain": crr.MHSA_MIN_GAIN})
     trajectories = None
     initial_path = getattr(args, "initial_evaluation", None)
     if (shared_evolve or targeted) and initial_path is None and initial_trace_rows:
@@ -702,7 +708,7 @@ def cycle(args):
     if comparison == "crr":
         comparer = crr.Comparer(argparse.Namespace(
             trajectory_policy=v1,
-            policy_min_gain=getattr(args, "policy_min_gain", None) or getattr(criteria, "min_mean_net_validation_gain", 0.01),
+            policy_min_gain=criteria.min_mean_net_validation_gain,
             backend=args.backend, gpu_id=getattr(args, "gpu_id", None), data_root=args.data_root,
             llm_base_url=args.llm_base_url, experience_retrieval=args.experience_retrieval,
             baseline_pool=args.baseline_pool, parallel=getattr(args, "parallel", None)), selection, output / "searches", read_json(initial_path))
@@ -728,7 +734,7 @@ def cycle(args):
                "stop_reason": "interrupted", "rounds": [], "candidate_audits": [],
                "candidates_per_round": candidate_count, "max_evaluated_candidates_per_round": candidate_count if comparer else 1,
                "max_policy_edits": max_edits, "pilot_budget_per_round": pilot_budget, "comparison": comparison,
-               **({"competition_settings": crr.settings(comparer.options.policy_min_gain)} if comparer else {})}
+               **({"competition_settings": crr.settings(comparer.options.policy_min_gain, mhsa=v1 and selection.model == "MHSA")} if comparer else {})}
     rejections = stalls = 0
     if v1:
         summary.update(trajectory_policy="v1", search_retrieval=False, normal_retrieval=True,
@@ -978,7 +984,7 @@ def cycle(args):
             tested = competition_round(comparer, registry, study_id, index, parent, candidates, selection,
                                        distilled, audit, summary["remaining_train_calls"], prepared_reference)
             patch = tested[0] if tested else None
-            winner = patch.changes.policy_version if patch else None
+            winner = patch.changes.policy_version if patch and audit["competition"]["winner"] else None
             accepted = bool(tested and tested[2]["acceptance_status"] == "accepted")
             recheck = audit["competition"].get("recheck", {})
             trajectories.record_rollouts(comparer.completed_rollouts[1:] if prepared_reference else comparer.completed_rollouts,
@@ -1000,7 +1006,8 @@ def cycle(args):
             summary["remaining_train_calls"] -= audit["pilot_train_calls"]
         else:
             patch = screen_round_candidates(parent, candidates, audit["candidates"])
-        audit.update(valid_candidates=len(candidates), selected_patch_id=patch.patch_id if patch else None)
+        audit.update(valid_candidates=len(candidates), selected_patch_id=(audit["competition"]["winner"] if comparer
+                                                                     else patch.patch_id if patch else None))
         write_json(audit_path, audit)
         if patch is None and comparer:
             summary["remaining_train_calls"] -= audit["train_calls"]

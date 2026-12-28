@@ -4,7 +4,7 @@ from math import ceil, floor, inf, nextafter
 
 from .backend import read_model_config
 from .schemas import RuleAction, Stage
-from .search_space import attach_constraints, covers, feasible_domain, joint_requirements
+from .search_space import attach_constraints, covers, feasible_domain, in_range, joint_requirements
 
 
 OPS = {"==": operator.eq, "!=": operator.ne, ">": operator.gt, ">=": operator.ge,
@@ -189,7 +189,14 @@ def domain(action, data, parent, cap):
         spec = space[key]
         choices = spec.get("choices")
         numeric = spec["type"] in ("int", "float", "number")
-        if action.step_size in ("medium", "large") and key not in ("lr", "learning_rate", "learning-rate"):
+        batch_step = (key in ("batch_size", "train_batch_size") and spec["type"] == "int"
+                      and choices is None and action.step_size in ("adjacent", "medium", "large"))
+        if batch_step:
+            # Batch changes scale with the parent, independently of the absolute domain endpoints.
+            ratios = {"adjacent": (0.75, 0.875, 1.125, 1.25), "medium": (0.5, 2), "large": (0.25, 4)}
+            choices = sorted({round(value * ratio) for ratio in ratios[action.step_size]})
+            choices = [v for v in choices if v != value and in_range(spec, v)]
+        elif action.step_size in ("medium", "large") and key not in ("lr", "learning_rate", "learning-rate"):
             if not numeric:
                 continue
             sign = 1 if direction == "increase" else -1
@@ -229,7 +236,7 @@ def domain(action, data, parent, cap):
                 allowed[key] = dict(direction=direction, ge=lo, le=hi)
                 continue
             choices = [v for v in choices if lo <= v <= hi]
-        if action.step_size == "adjacent":
+        if action.step_size == "adjacent" and not batch_step:
             if not choices or not numeric:
                 continue
             choices = sorted(v for v in choices if v < value)[-1:] + sorted(v for v in choices if v > value)[:1]
