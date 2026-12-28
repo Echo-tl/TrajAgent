@@ -1,9 +1,22 @@
 """Share validated training artifacts within one sequential comparison block."""
+import hashlib
 import json
 from pathlib import Path
 from shutil import copyfile
 
 from .splits import digest
+
+
+def data_digest(sessions):
+    """Digest the training data. Each run writes its own cohort subset, so compare that by content, not by path."""
+    data = json.loads(sessions.read_text(encoding="utf8"))
+    files = data.get("files") if isinstance(data, dict) else None
+    folder = sessions.parent.resolve()
+    local = {name: Path(path) for name, path in (files or {}).items() if Path(path).resolve().parent == folder}
+    if not local:
+        return digest(sessions)
+    data["files"] = {**files, **{name: "sha256:" + digest(path) for name, path in local.items()}}
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
 class BaselinePool:
@@ -20,7 +33,7 @@ class BaselinePool:
         partition = (cfg.fixed_partition.sha256, cfg.seed)
         signature = self.entries[partition][0]
         config = json.dumps(backend.model_configuration(overrides), sort_keys=True, allow_nan=False)
-        key = (partition, state.task.model, state.task.dataset, digest(sessions),
+        key = (partition, state.task.model, state.task.dataset, data_digest(sessions),
                cfg.gpu_id, cfg.threads, config)
         if signature[:3] != key[1:4] or signature[-2:] != key[4:6]:
             raise ValueError("PO training context differs from shared baseline.")
@@ -86,7 +99,7 @@ class BaselinePool:
         if cfg.evaluation_purpose not in ("diagnosis", "policy_selection") or not cfg.save_weights:
             raise ValueError("Baseline sharing requires a validation-only search with saved weights.")
         key = (cfg.fixed_partition.sha256, cfg.seed)
-        signature = (state.task.model, state.task.dataset, digest(sessions),
+        signature = (state.task.model, state.task.dataset, data_digest(sessions),
                      backend.model_configuration({}), cfg.gpu_id, cfg.threads)
         if key not in self.entries:
             state.trace("training_start", exp_id=exp_id)
