@@ -160,7 +160,7 @@ def signature(decision, ctx):
     sig = dict(parent=pid, limit=decision["limit"], allowed=decision.get("allowed"),
                requirements=decision.get("requirements", {}))
     if ctx.get("memory_enabled") and ctx.get("bundle_evidence") and pid == ctx.get("parent_id"):
-        bundles = memory_bundles(ctx["bundle_evidence"], ctx["rule_state"], pid, sig["limit"])
+        bundles = memory_bundles(ctx["bundle_evidence"], ctx["rule_state"], pid, sig["limit"], decision)
         if bundles:
             sig["bundles"] = bundles
     return sig
@@ -229,6 +229,8 @@ def replay(parent, candidate, states, predictions, higher_is_better):
     exposed, blocked_positive = set(), set()
     matched_states = 0
     compatibility = Counter()
+    preserved = {}
+    positive_edits = []
     for j, exp in enumerate(predictions):
         if exp["expected"] != "untested":
             targets[exp["application_id"]].append((j, exp))
@@ -302,6 +304,11 @@ def replay(parent, candidate, states, predictions, higher_is_better):
             if not good:
                 issues.append("target:" + str(index))
             tags.append("target:" + str(index))
+        if edit and edit.get("validation_delta") is not None and allows(old, edit, data):
+            if edit["validation_delta"] * (1 if higher_is_better else -1) > 0 and not lost:
+                positive_edits.append(key)
+        if winner in counts and not after.get("fallback_index") and change:
+            preserved.setdefault(winner, []).append(key)
         if lost:
             tags.append("excluded")
         for tag in tags:
@@ -337,5 +344,6 @@ def replay(parent, candidate, states, predictions, higher_is_better):
         issues.append("memory_conflict")
     return dict(summary=dict(totals), by_memory=dict(by_source), rules=counts, issues=issues,
                 normal_compatibility=dict(compatibility), matched_unaided=matched_states,
+                verified_edits=positive_edits, primary_witnesses=preserved,
                 expectations=[results.get(i, "UNTESTED" if e["expected"] == "untested" else "UNAVAILABLE")
                               for i, e in enumerate(predictions)], examples=examples)

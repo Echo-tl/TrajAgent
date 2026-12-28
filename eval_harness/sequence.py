@@ -222,6 +222,9 @@ def evaluate_weights():
         else:
             name = held_out_file(data["model"], data["dataset"])
             data["files"]["test"] = str(source / name)
+        if data.get("cohort_version") == 1:
+            from harness.cohorts import sealed_subset
+            sealed_subset(data, root / "artifacts")
     else:
         data["validation_ids"] = req["ids"]
     results = {}

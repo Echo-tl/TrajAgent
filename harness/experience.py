@@ -318,6 +318,10 @@ class ExperienceMemory:
         if audit is not None:
             audit["eligible"] = len(distilled)
         parent = parent_config if parent_config is not None else best_config
+        parent_hash = digest(parent) if parent is not None else None
+
+        def same_parent(entry):
+            return parent_hash is not None and entry.conditions.get("parent_config_sha256") == parent_hash
 
         def applicable(entry):
             exact = entry.action.get("changes")
@@ -337,13 +341,16 @@ class ExperienceMemory:
             return not exact or {**parent, **{c["parameter"]: c["after"] for c in exact}} not in tested
 
         def reliability(entry):
+            if entry.usage.get("generalization", {}).get("local_only") and not same_parent(entry):
+                return 0.0
             # Paired success is an association, not credit for a particular edit.
             # Bound its multiplier to [0.5, 1.5], neutral for unobserved experiences.
             return entry.usage.get("direction_reliability", 0.5) * (0.5 + entry.usage.get("paired_reliability", 0.5))
 
         def next_edits():
             """Rank applicable edits from the selected parent, alternating benefits and warnings."""
-            rows, parent_hash = [], digest(parent)
+            rows = []
+            action_keys = set()
             for entry in distilled:
                 exact = entry.action.get("changes")
                 changes = exact or entry.action["directions"]
@@ -360,12 +367,14 @@ class ExperienceMemory:
                                        if type(c["before"]) in (int, float) else str(c.get("after")))
                                       for c in changes))
                 if effect > 0 and not entry.counterexamples:
-                    same = entry.conditions.get("parent_config_sha256") == parent_hash
+                    same = same_parent(entry)
                     rows.append(((same, entry.evidence_grade == "A", effect * reliability(entry), bool(exact)), mean(gains) > 0, family, entry))
             sides, families = {True: [], False: []}, set()
             for _, positive, family, entry in sorted(rows, key=lambda r: r[0], reverse=True):
-                if family not in families:
+                action = edit_key(entry)
+                if family not in families and action not in action_keys:
                     families.add(family)
+                    action_keys.add(action)
                     sides[positive].append(entry)
             return [entry for pair in zip_longest(sides[True], sides[False]) for entry in pair if entry]
 
@@ -373,6 +382,8 @@ class ExperienceMemory:
             distilled = []
         elif memory.stage == Stage.OPTIMIZE_PO:
             distilled = [entry for entry in distilled if applicable(entry)]
+            if audit is not None:
+                audit["applicable_ids"] = [entry.experience_id for entry in distilled]
             tried = {name for trial in memory.attempts if trial.stage == memory.stage
                      for name in trial.arguments}
             latest = set(memory.last_action or {})
@@ -396,17 +407,50 @@ class ExperienceMemory:
                     priority_key = (novel, positive)
                 else:
                     priority_key = (related, novel)
-                return (*priority_key, similarity, entry.evidence_grade == "A", reliability(entry),
+                return (same_parent(entry), *priority_key,
+                        similarity, entry.evidence_grade == "A", reliability(entry),
                         len(independent_gains(entry)), entry.experience_id)
 
             distilled.sort(key=relevance, reverse=True)
             if distilled:
                 matched = next_edits()
                 prioritized = {entry.experience_id for entry in matched}
-                distilled = matched + [entry for entry in distilled if entry.experience_id not in prioritized]
+                # Backfill only distinct edits. Keep every source in the underlying catalog.
+                ordered = matched + [entry for entry in distilled if entry.experience_id not in prioritized]
+                ordered.sort(key=same_parent, reverse=True)
+                unique = {}
+                for entry in ordered:
+                    unique.setdefault(edit_key(entry), entry)
+                distilled = list(unique.values())
         if memory.problem_type == "continue" and not trigger:
             return []
         return distilled + sorted(matches, key=priority, reverse=True)[:2]
+
+
+def edit_key(entry):
+    """Compare the full effective edit independent of provenance and parameter order."""
+    edits = entry.action.get("changes") or entry.action.get("directions")
+    if not edits:
+        return entry.experience_id
+    return digest(sorted(((e["parameter"], e.get("before"), e.get("after"), e.get("direction"))
+                          for e in edits), key=lambda item: item[0]))
+
+
+def credit_matches(links, parent_hash):
+    """Retain all citations, selecting one beneficiary for each observed edit."""
+    hits = [link for link in links if link["agent_cited"] and link["action_matches"]]
+    if not hits:
+        return
+    for link in hits:
+        expected = link.get("expected_parent")
+        link["parent_match"] = (expected == parent_hash if expected and parent_hash else None)
+    # If every known parent differs there is no verified source for this edit.
+    winner = next((link for link in hits if link["parent_match"] is True), None)
+    if winner is None:
+        winner = next((link for link in hits if link["parent_match"] is None), None)
+    for link in hits:
+        link["credited"] = link is winner
+        link["transfer_only"] = winner is None and link is hits[0]
 
 
 def experience_feedback(entry, trial, cited, changes=None):
@@ -453,6 +497,7 @@ def experience_feedback(entry, trial, cited, changes=None):
     elif direction == "negative" and cited and match == "different":
         feedback = "avoided_cited"
     return dict(experience_id=entry.experience_id, experience_type=direction, agent_cited=cited,
+                expected_parent=entry.conditions.get("parent_config_sha256") if distilled else None,
                 action_matches=match == "exact", match_type=match, validation_gain=gain, feedback=feedback)
 
 

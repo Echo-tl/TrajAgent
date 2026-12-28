@@ -1,5 +1,7 @@
 """One-way projection of diagnosis rollouts for the rule learner. Keep raw records for distillation."""
 import re
+from collections import defaultdict
+from statistics import mean, pstdev
 import unicodedata
 from itertools import zip_longest
 from typing import get_args
@@ -13,9 +15,9 @@ SEARCH_FIELDS = ("rules", "parameter_priority", "search_strategy", "parent_overr
                  "failure_recovery", "max_effective_changes", "po_parent_mode",
                  "system_guidance", "tool_description_hint")
 ROLES = {
-    "repair": "Repair an observed failure, regression or wasted trial. Preserve successful decisions.",
-    "success": "Generalize successful decisions across trajectories. Look for counterexamples and scope the strategy.",
-    "explore": "Test a distinct underexplored search hypothesis. Explain the evidence gap and label uncertainty.",
+    "repair": "Prefer early recovery after a failure, leaving budget to exploit the repair.",
+    "success": "Prefer the next move after a gain. Compare continued improvements with reversals.",
+    "explore": "Prefer a distinct opening or early branch. Explain the evidence gap and uncertainty.",
 }
 
 
@@ -71,6 +73,9 @@ def memory_pairs(groups, index, catalog):
     """Current validated Normal/Reference comparisons, separate from policy contrasts."""
     pairs = []
     usage = {entry.experience_id: entry.usage for entry in catalog}
+    from harness.experience import credit_matches
+    parents = {entry.experience_id: entry.conditions.get("parent_config_sha256") for entry in catalog
+               if hasattr(entry, "conditions")}
     for group in groups:
         rows = [r for r in group["current"] + group["history"] if r["round_index"] == index]
         refs = {(r["seed"], r["policy"]): r for r in rows if r["role"] == "reference"}
@@ -80,12 +85,20 @@ def memory_pairs(groups, index, catalog):
             ref = refs[row["seed"], row["policy"]]
             matches = {}
             for step in _steps(row):
-                for link in step.get("experience_feedback", []):
-                    if link["agent_cited"] and link["action_matches"]:
+                links = [dict(link) for link in step.get("experience_feedback") or []]
+                if not any("credited" in link for link in links):
+                    for link in links:
+                        link.setdefault("expected_parent", parents.get(link["experience_id"]))
+                    credit_matches(links, step.get("parent_config_sha256"))
+                for link in links:
+                    if link.get("credited") or link.get("transfer_only"):
                         eid = link["experience_id"]
                         match = matches.setdefault(eid, dict(turns=[], paired_reliability=usage.get(eid, {}).get(
                             "paired_reliability")))
                         match["turns"].append(step["turn"])
+                        if link.get("transfer_only"):
+                            match["transfer_only"] = True
+                        match.setdefault("parent_matches", []).append(link.get("parent_match"))
             fork = _fork(ref, row)
             def action_at(branch, turn=fork):
                 step = next((s for s in reversed(_steps(branch)) if s["turn"] == turn), None)
@@ -99,9 +112,45 @@ def memory_pairs(groups, index, catalog):
                 if action_at(row, turn + 1):
                     followup.append(dict(after=action_at(row, turn)["id"], normal=action_at(row, turn + 1),
                                          reference=action_at(ref, turn + 1)))
-            pairs.append(dict(after_memory=followup, normal_action=action_at(row), reference_action=action_at(ref), seed=row["seed"], normal=row["id"], reference=ref["id"],
+            pairs.append(dict(selected_config_changed=(row["selected_config"] != ref["selected_config"]
+                              if row.get("selected_config") and ref.get("selected_config") else None),
+                              after_memory=followup, normal_action=action_at(row), reference_action=action_at(ref), seed=row["seed"], normal=row["id"], reference=ref["id"],
                               gain=row["paired_gain"], first_difference=_fork(ref, row), cited_matches=matches))
     return sorted(pairs, key=lambda p: p["seed"])
+
+
+def configuration_history(groups, higher_is_better):
+    """Pool complete configurations over measured diagnosis trials, one vote per seed."""
+    trials = defaultdict(lambda: defaultdict(list))
+    sign = 1 if higher_is_better else -1
+    for group in groups:
+        for row in group["current"] + group["history"]:
+            steps = list(_steps(row))
+            if not steps or row.get("seed") is None or row.get("baseline") is None:
+                continue
+            configs = {"exp-001": steps[0].get("initial_parameters")}
+            for step in steps:
+                parent = configs.get(step.get("parent_exp_id"))
+                score = step.get("validation")
+                if not parent or score is None or not step.get("exp_id"):
+                    continue
+                config = {**parent, **{c["parameter"]: c["after"] for c in step.get("effective_changes") or []}}
+                configs[step["exp_id"]] = config
+                key = tuple(sorted(config.items()))
+                trials[key][row["seed"]].append((score, sign * (score - row["baseline"])))
+    summaries = []
+    for key, seeds in trials.items():
+        gains = [mean(g for _, g in observations) for observations in seeds.values()]
+        scores = [mean(s for s, _ in observations) for observations in seeds.values()]
+        summaries.append(dict(parameters=dict(key), seeds=len(seeds), mean_outer=mean(scores),
+                              mean_gain=mean(gains), gain_std=pstdev(gains), worst_gain=min(gains),
+                              wins=sum(g > 0 for g in gains)))
+    summaries.sort(key=lambda x: sign * x["mean_outer"], reverse=True)
+    stable = sorted((x for x in summaries if x["seeds"] >= 2 and x["mean_gain"] > 0),
+                    key=lambda x: x["mean_gain"] - x["gain_std"], reverse=True)
+    coverage = sorted(stable, key=lambda x: x["seeds"], reverse=True)
+    return dict(high_scoring=summaries[:3], repeatable=stable[:3], broad_support=coverage[:3],
+                limited_coverage=[x for x in summaries[3:] if x["seeds"] == 1 and x["mean_gain"] > 0][:2])
 
 
 def concrete_evidence(catalog, groups, higher_is_better):
@@ -125,10 +174,20 @@ def concrete_evidence(catalog, groups, higher_is_better):
         stats = entry.support_statistics()
         if stats["mean_support_gain"] is None:
             continue
+        feedback = {k: v for k, v in entry.usage.items() if k.startswith(("paired_", "joint_"))}
+        exposure = {k: entry.usage.get(k) for k in ("applicable_count", "injections", "citations",
+                                                   "cited_matches", "adoption_rate")}
         examples.append(dict(experience_id=entry.experience_id, changes=changes, evidence_grade=entry.evidence_grade,
+                             generalization=entry.usage.get("generalization"), adoption=feedback, exposure=exposure,
                              counterexample_count=len(entry.counterexamples), **stats))
     examples.sort(key=lambda e: e["mean_support_gain"], reverse=True)
-    return dict(best_observed=selected[0] if selected else None, selected_by_inner=selected[:3] + selected[3:][-3:],
+    risks = [e for e in examples if e["adoption"] or (e["generalization"] or {}).get("local_only")
+             or (e["generalization"] or {}).get("inner_outer", {}).get("up_down")]
+    overlooked = [e for e in examples if e["evidence_grade"] == "A" and e["mean_support_gain"] > 0
+                  and (e["exposure"]["applicable_count"] or e["exposure"]["injections"])
+                  and not e["exposure"]["cited_matches"]]
+    return dict(configuration_history=configuration_history(groups, higher_is_better),
+                unadopted=overlooked[:3], transfer_examples=risks[:3], best_observed=selected[0] if selected else None, selected_by_inner=selected[:3] + selected[3:][-3:],
                 positive_edits=[e for e in examples if e["mean_support_gain"] > 0][:3],
                 negative_edits=[e for e in reversed(examples) if e["mean_support_gain"] < 0][:3])
 
@@ -196,7 +255,10 @@ def build_evidence(groups, categories, higher_is_better):
                     memory=dict(enabled=True if links else step.get("retrieval_enabled"), injected=len(links),
                                 cited=sum(x["agent_cited"] for x in links),
                                 matched=sum(x["action_matches"] for x in links),
-                                cited_matches=sum(x["agent_cited"] and x["action_matches"] for x in links)),
+                                cited_matches=int(any(x["agent_cited"] and x["action_matches"] for x in links)),
+                                **({"parent_match": next(x.get("parent_match") for x in links if x.get("credited"))}
+                                   if any(x.get("credited") for x in links) else
+                                   {"parent_match": False} if any(x.get("transfer_only") for x in links) else {})),
                     parent=step.get("parent_kind"), edits=action, result=step.get("outcome", "measured"),
                     assigned=turn == 1 and row["role"] in ("explore_a", "explore_b"),
                     rule=step.get("rule_id"), fallback=step.get("fallback_index"),
@@ -308,7 +370,17 @@ def learner_messages(evidence, parent, candidates, task, role, limits, outcomes,
     from .policy_semantics import semantics
     spec = semantics()
     spec["fields"] = search_policy(spec["fields"])
-    instruction = (SYSTEM + "\nRole: " + ROLES[role] + "\nAllowed edits: " + compact_json(spec)
+    instruction = (SYSTEM + "\nRole: " + ROLES[role] +
+                   " For standard admission every new or modified rule requires three distinct supporting seeds, more than opposing seeds "
+                   "for the same joint direction under its primary constraints. One under-supported proposal may "
+                   "compete for an exploration slot based on "
+                   "whole-policy seed coverage, preserving positive edits and structural differences. Report uncertainty "
+                   "and expect automatic counterexample checks. Seek effective changes "
+                   "on multiple Reference seeds for routine rules. Preserve narrow recovery conditions. "
+                   "These are preferences. Use another phase when supported. Inspect rule_turns and rule_seeds "
+                   "separately from guidance_changed and other policy fields. Explain zero exposure. Avoid "
+                   "duplicating peers' last-turn-only changes. Distinguish action matches from parent matches."
+                   "\nAllowed edits: " + compact_json(spec)
                    + "\nRule schema: " + compact_json(SearchRule.model_json_schema()))
     cards = sorted(evidence["trajectories"], key=lambda c: (c["active"], c["round"]), reverse=True)
     payload = dict(task=task, role=role, memory_effect=evidence.get("memory_effect"),
@@ -324,6 +396,12 @@ def learner_messages(evidence, parent, candidates, task, role, limits, outcomes,
         payload["config_examples"] = evidence["config_examples"]
         instruction += ("\nbest_observed is the best observed selected PO configuration by outer validation. Explain its evidence, seed variation and counterexamples. Treat it as diagnosis evidence only. The selected configurations "
                         "and gated action gains are separate samples. Contrast successes with failures. "
+                        "Compare inner_outer (inner then outer gain signs), other parent outcomes and adoption "
+                        "paired_mean_gain over reference. Distinguish seed repeats from partition coverage. "
+                        "Treat joint_runs as group evidence only. Explain conflicts and restrict transfer to supported contexts. "
+                        "Use configuration_history, unadopted and trajectory counterexamples to learn when to widen "
+                        "or narrow step_size with explicit direction and feasible fallback. Separate applicability, "
+                        "injection, citation and credited adoption. Low adoption alone does not establish value. "
                         "Never turn these settings into fixed prescriptions, schedules or identifiers.")
     messages = [dict(role="system", content=instruction), dict(role="user", content=compact_json(payload))]
     limit = min(limits.proposer_input_target, limits.context_window - limits.proposer_max_tokens)
@@ -379,6 +457,24 @@ def learner_messages(evidence, parent, candidates, task, role, limits, outcomes,
     if audit is not None:
         audit["feedback_only_ids"] = sorted(extra)
     return messages, visible_ids | extra
+
+
+def seed_support(parsed, evidence):
+    """One vote per seed and joint direction. Exclude contradictory and opposing citations."""
+    ids = set(parsed["evidence_ids"]) - set(parsed["counterexample_ids"])
+    votes = defaultdict(lambda: defaultdict(set))
+    for card in evidence["trajectories"]:
+        for step in card["decisions"]:
+            gain = step.get("outer_parent")
+            if step["id"] not in ids or not gain or card.get("seed") is None:
+                continue
+            edit = tuple(sorted((c["parameter"], _direction(c) if _direction(c) != "change"
+                                 else str(c.get("after"))) for c in step.get("changes", [])))
+            if edit:
+                votes[edit][card["seed"]].add(1 if gain > 0 else -1)
+    strongest = max((sum(signs == {sign} for signs in group.values())
+                     for group in votes.values() for sign in (-1, 1)), default=0)
+    return dict(consistent_seeds=strongest, exploratory=strongest < 3)
 
 
 def citation_error(parsed, available):

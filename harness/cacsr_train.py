@@ -90,6 +90,9 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     val_sessions = read_sessions(
         files["val"], allowed_users=validation_users, limit=None if validation_users is not None else limit
     )
+    if "training_users" in data:
+        chosen = set(data["training_users"])
+        val_sessions = [row for row in val_sessions if str(row[0]) in chosen]
     encoded_val = encode_sessions(val_sessions, vocab, strict_train=False)
     if not encoded_val and not final:
         raise ValueError("CACSR validation split has no sequences covered by training users and POIs.")

@@ -264,6 +264,44 @@ def test_neutral_is_measured_but_not_a_directional_vote():
         assert not gate(rule(*values), llm_model=None)[0]
 
 
+def test_same_configuration_noise_neutralizes_tiny_effects():
+    from traj_rsi.writeback import validation_noise
+    rows = [dict(observation(str(seed), "p"), stage="optimize_po", seed=seed, single_outer=True,
+                 gain=.001, config_sha256="x", validation=score,
+                 effective_changes=[dict(parameter="width", before=1, after=2)])
+            for seed, score in enumerate([.5, .51, .52])]
+    noise = validation_noise(rows + rows)
+    assert abs(noise - .01) < 1e-9
+    accepted, rejected = gate(distill(rows), llm_model=None, noise=noise)
+    assert not accepted and "Neutral" in rejected[0]["reasons"][0]
+
+
+def test_transfer_grade_and_adoption():
+    rows = []
+    for parent, gain in (("a", .01), ("b", -.01), ("c", .01)):
+        for seed in range(3):
+            rows.append(dict(observation(parent + str(seed), "partition"), stage="optimize_po",
+                             parent_config_sha256=parent, seed=seed, gain=gain, single_outer=True,
+                             outcome="improved" if gain > 0 else "regressed",
+                             inner_feedback={"gain": .01},
+                             effective_changes=[dict(parameter="lr", before=.001, after=.002)]))
+    entries = distill(rows)
+    accepted, _ = gate(entries, llm_model=None)
+    assert len(accepted) == 3
+    assert all(e.evidence_grade == "B" and e.usage["generalization"]["local_only"] for e in accepted)
+    positive = next(e for e in entries if e.conditions["parent_config_sha256"] == "a")
+    assert positive.usage["generalization"]["other_negative"] == 1
+    gate([positive], llm_model=None)
+    assert positive.evidence_grade == "A"
+    positive.usage.update(paired_losses=2, paired_mean_gain=-.01)
+    gate([positive], llm_model=None)
+    assert positive.evidence_grade == "B"
+    negative = next(e for e in entries if e.conditions["parent_config_sha256"] == "b")
+    gate([negative], llm_model=None)
+    assert negative.usage["generalization"]["inner_outer"] == {"up_down": 3}
+    assert negative.evidence_grade == "B"
+
+
 def test_grade_recomputed_when_evidence_changes():
     from traj_rsi.writeback import merge
     archive = []

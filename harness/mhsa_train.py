@@ -68,6 +68,9 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         _, val_sessions = read_sessions(
             files["val"], allowed_users=validation_ids, limit=None if validation_ids is not None else limit
         )
+    if "training_users" in data:
+        chosen = set(data["training_users"])
+        val_sessions = [row for row in val_sessions if str(row[0]) in chosen]
     encoded_val = encode_sessions(
         val_sessions,
         vocab["user2idx"],

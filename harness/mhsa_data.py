@@ -1,5 +1,7 @@
 """Read GeoLife stay-point or check-in sessions and build leakage-free MHSA vocabularies."""
 import csv
+import math
+from statistics import mean, median
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,6 +19,53 @@ STAYPOINT_STRIDE = 8
 BEIJING_TZ = timezone(timedelta(hours=8))
 TIME_SLOTS = 48
 DURATION_SLOTS = 48
+
+
+def training_profile(path, limit=None):
+    """Count each source visit once, before overlapping training windows."""
+    stay = detect_format(path) == "staypoint"
+    sessions = {}
+    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            sid = row["sequence_id" if stay else "session_id"].strip()
+            if limit is not None and sid not in sessions and len(sessions) >= limit:
+                continue
+            if stay:
+                user, poi = sid.split("-")[0], row["region_id"].strip()
+                time = float(row["arrival_time"])
+                point = float(row["x"]), float(row["y"])
+            else:
+                user, poi = str(int(row["user_id"])), row["poi_id"].strip()
+                stamp = datetime.fromisoformat(row["utc_time"].strip().replace("Z", "+00:00"))
+                time = (stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)).timestamp()
+                point = math.radians(float(row["latitude"])), math.radians(float(row["longitude"]))
+            sessions.setdefault(sid, (user, []))[1].append((time, poi, point))
+    users, places, lengths, gaps, distances = {}, Counter(), [], [], []
+    for user, events in sessions.values():
+        if len(events) < 2:
+            continue
+        events.sort(key=lambda t: t[0])
+        if not stay:
+            events = events[-MAX_SEQ_LEN:]
+        lengths.append(len(events))
+        for _, poi, _ in events:
+            users.setdefault(user, set()).add(poi)
+            places[poi] += 1
+        for (t, _, a), (u, _, b) in zip(events, events[1:]):
+            gaps.append(u - t)
+            if stay:
+                distances.append(math.dist(a, b))
+            else:
+                h = math.sin((a[0]-b[0])/2)**2 + math.cos(a[0])*math.cos(b[0])*math.sin((a[1]-b[1])/2)**2
+                distances.append(12742000 * math.asin(min(1, math.sqrt(h))))
+    if not lengths:
+        return {}
+    return dict(users=len(users), locations=len(places), visits=sum(lengths), source_sessions=len(lengths),
+                median_length=median(lengths), mean_length=mean(lengths),
+                repeat_visit_fraction=1-sum(map(len, users.values()))/sum(lengths),
+                singleton_location_fraction=sum(n == 1 for n in places.values())/len(places),
+                median_gap_seconds=median(gaps), median_distance=median(distances),
+                distance_unit="source_xy" if stay else "meters")
 
 
 def geolife_validation_groups(path):

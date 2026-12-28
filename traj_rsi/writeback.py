@@ -5,6 +5,9 @@ Only catalogs written by this module (status ``gated_online``) can be loaded by
 """
 
 import argparse
+import math
+from collections import defaultdict
+from statistics import mean, median, stdev
 import json
 from pathlib import Path
 
@@ -50,13 +53,85 @@ def admitted_grade(entry):
     return "B"
 
 
-def gate(entries, *, llm_model, allowed_quality=None, min_mean_abs_gain=None, adaptive=None):
+def direction(value):
+    return "up" if value > 0 else "down" if value < 0 else "tie"
+
+
+def assess_transfer(entries):
+    """Compare identical joint edits across parents within one protocol."""
+    families = defaultdict(dict)
+    for entry in entries:
+        parent = entry.conditions.get("parent_config_sha256")
+        changes = entry.action.get("changes")
+        if not parent or not changes:
+            continue
+        context = {k: v for k, v in entry.conditions.items()
+                   if k not in ("parent_config_sha256", "policy_version", "policy_versions")}
+        key = json.dumps([entry.scope.model_dump(), entry.stage.value, context, changes], sort_keys=True)
+        families[key][parent] = entry
+
+    for members in families.values():
+        parent_means = {}
+        for parent, entry in members.items():
+            seeds = defaultdict(list)
+            for item in unique_observations(entry.supporting_evidence + entry.counterexamples):
+                if item.seed is not None and item.partition_sha256:
+                    seeds[item.partition_sha256, item.seed].append(item)
+            counts = defaultdict(int)
+            outer = []
+            for group in seeds.values():
+                gain = mean(x.validation_gain for x in group)
+                outer.append(gain)
+                inner = [x.inner_gain for x in group if x.inner_gain is not None and math.isfinite(x.inner_gain)]
+                if len(inner) == len(group):
+                    counts[direction(mean(inner)) + "_" + direction(gain)] += 1
+            if outer:
+                parent_means[parent] = mean(outer)
+            entry.usage["generalization"] = dict(inner_outer=dict(counts), seed_count=len({k[1] for k in seeds}),
+                partition_count=len({k[0] for k in seeds}), parent_gain=parent_means.get(parent))
+        for parent, entry in members.items():
+            data = entry.usage["generalization"]
+            own = data["parent_gain"]
+            others = [v for k, v in parent_means.items() if k != parent]
+            data.update(other_parents=len(others), other_positive=sum(v > 0 for v in others),
+                        other_negative=sum(v < 0 for v in others),
+                        other_mean_gain=mean(others) if others else None,
+                        local_only=bool(own and any(v * own < 0 for v in others)))
+
+
+def feedback_limits_grade(usage):
+    evidence = usage.get("generalization", {})
+    counts = evidence.get("inner_outer", {})
+    conflicts = counts.get("up_down", 0) + counts.get("down_up", 0)
+    agreements = counts.get("up_up", 0) + counts.get("down_down", 0)
+    return (evidence.get("local_only") or (conflicts and conflicts >= agreements)
+            or (usage.get("paired_losses", 0) > usage.get("paired_wins", 0)
+                and usage.get("paired_mean_gain", 0) < 0))
+
+
+def validation_noise(rows):
+    """Typical outer score scatter of identical PO configurations, within a split."""
+    scores = defaultdict(dict)
+    for row in rows:
+        if row.get("stage") != "optimize_po" or row.get("suite_purpose") != "diagnosis":
+            continue
+        key = (row.get("partition_sha256"), row.get("config_sha256"))
+        value = row.get("validation")
+        if all(key) and row.get("seed") is not None and value is not None and math.isfinite(value):
+            scores[key].setdefault(row["seed"], set()).add(value)
+    spreads = [stdev(mean(values) for values in group.values()) for group in scores.values() if len(group) >= 3]
+    return median(spreads) if spreads else None
+
+
+def gate(entries, *, llm_model, allowed_quality=None, min_mean_abs_gain=None, adaptive=None, noise=None):
     """Use measured evidence by default. Explicit quality filters support legacy experiments."""
     if adaptive is None:
         adaptive = allowed_quality is None and min_mean_abs_gain is None
     accepted, rejected = [], []
-    for raw in entries:
-        entry = raw if isinstance(raw, DistilledExperience) else DistilledExperience.model_validate(raw)
+    entries = [raw if isinstance(raw, DistilledExperience) else DistilledExperience.model_validate(raw)
+               for raw in entries]
+    assess_transfer(entries)
+    for entry in entries:
         entry.require_diagnosis()
         reasons = []
         if entry.conditions.get("llm_model") != llm_model:
@@ -64,6 +139,13 @@ def gate(entries, *, llm_model, allowed_quality=None, min_mean_abs_gain=None, ad
         failure = consistency_failure(entry)
         if failure:
             reasons.append(failure)
+        if noise and entry.stage.value == "optimize_po" and not failure:
+            gains = independent_gains(entry)
+            threshold = noise / math.sqrt(len(gains))
+            neutral = abs(mean(gains)) < threshold
+            entry.usage.update(noise_threshold=threshold, noise_neutral=neutral)
+            if neutral:
+                reasons.append("Neutral: mean gain below estimated same-configuration noise.")
         if allowed_quality is not None and entry.quality not in allowed_quality:
             if entry.quality == "unverified" and min_mean_abs_gain is not None:
                 if not evidence_passes(entry, min_mean_abs_gain):
@@ -76,7 +158,7 @@ def gate(entries, *, llm_model, allowed_quality=None, min_mean_abs_gain=None, ad
         # Recompute on each write, including inherited evidence and previously rejected edits.
         entry.applicability_type = entry.action_type()
         entry.evidence_grade = "C" if reasons else admitted_grade(entry)
-        if entry.usage.get("positive_suspended") and entry.evidence_grade == "A":
+        if entry.evidence_grade == "A" and (entry.usage.get("positive_suspended") or feedback_limits_grade(entry.usage)):
             entry.evidence_grade = "B"
         if reasons:
             rejected.append({"experience_id": entry.experience_id, "reasons": reasons,

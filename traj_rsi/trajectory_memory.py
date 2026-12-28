@@ -35,6 +35,8 @@ def compact_steps(rows, baseline, sign):
                       "rule_id", "skipped_rules", "config_sha256", "validation", "exp_id", "parent_exp_id"):
             if field in row:
                 step[field] = row[field]
+        if row.get("applicable_ids"):
+            step["applicable_ids"] = row["applicable_ids"]
         if row.get("experience_feedback") and row.get("tool_source") != "initial_exploration":
             step["experience_feedback"] = row["experience_feedback"]
         score = row.get("validation")
@@ -94,6 +96,7 @@ def incremental_steps(steps, sign):
                        effective_changes=[dict(parameter=k, before=other["edits"].get(k, base[k]),
                                                after=edits.get(k, base[k]), present_before=True, present_after=True)
                                           for k in differing(other)])
+            row.pop("inner_feedback", None)
             if inner is not None and other["inner"] is not None:
                 row["inner_feedback"] = dict(validation=inner, parent_validation=other["inner"],
                                              gain=sign * (inner - other["inner"]))
@@ -249,6 +252,11 @@ class TrajectoryMemory:
         stats = {}
         matched = defaultdict(lambda: defaultdict(list))
         paired = defaultdict(lambda: defaultdict(dict))
+        joint = defaultdict(lambda: defaultdict(dict))
+        opportunities = defaultdict(set)
+        from harness.experience import credit_matches
+        parents = {e.experience_id: e.conditions.get("parent_config_sha256") for e in catalog
+                   if hasattr(e, "conditions")}
         runs, last_use = {}, {}
         seen = set()
         with closing(sqlite3.connect(self.path)) as db:
@@ -256,8 +264,16 @@ class TrajectoryMemory:
                                     FROM trajectories WHERE scope=? ORDER BY rowid""", (self.scope,))
             for run, steps, partition, seed, role, paired_gain in records:
                 runs[run] = (len(runs), role)
+                adopted = set()
                 for step in json.loads(steps):
-                    for link in step.get("experience_feedback", []):
+                    for eid in step.get("applicable_ids") or ():
+                        opportunities[eid].add((run, step["stage"], step["turn"]))
+                    links = step.get("experience_feedback") or []
+                    if update_reliability and not any("credited" in link for link in links):
+                        for link in links:
+                            link.setdefault("expected_parent", parents.get(link["experience_id"]))
+                        credit_matches(links, step.get("parent_config_sha256"))
+                    for link in links:
                         eid = link["experience_id"]
                         key = (run, step["stage"], step["turn"], eid)
                         if key in seen:
@@ -271,11 +287,15 @@ class TrajectoryMemory:
                         if link["action_matches"] and link["experience_type"] == "negative":
                             usage["warning_repeats"] += 1
                         if link["agent_cited"] and link["action_matches"]:
+                            if link.get("credited") is False:
+                                field = "cross_parent_matches" if link.get("transfer_only") else "shared_matches"
+                                usage[field] = usage.get(field, 0) + 1
+                                continue
                             usage["cited_matches"] += 1
                             if (update_reliability and role == "normal" and seed is not None
                                     and paired_gain is not None and math.isfinite(paired_gain)):
                                 # One outcome per run, even if multiple turns used the same experience.
-                                paired[eid][partition, seed][run] = paired_gain
+                                adopted.add(eid)
                             if step.get("gain") is not None:
                                 usage["matched_gains"].append(step["gain"])
                                 direction = link["experience_type"]
@@ -283,7 +303,20 @@ class TrajectoryMemory:
                                     last_use[eid] = runs[run][0]
                                     matched[eid][partition, seed].append(
                                         step["gain"] if direction == "positive" else -step["gain"])
+                if len(adopted) == 1:
+                    paired[next(iter(adopted))][partition, seed][run] = paired_gain
+                elif adopted:
+                    for eid in adopted:
+                        joint[eid][partition, seed][run] = paired_gain
+        for eid, turns in opportunities.items():
+            usage = stats.setdefault(eid, dict(injections=0, citations=0, cited_matches=0,
+                warning_repeats=0, cited_avoidances=0, matched_gains=[]))
+            usage["applicable_count"] = len(turns)
         for eid, usage in stats.items():
+            usage["adoption_rate"] = usage["cited_matches"] / usage["injections"] if usage["injections"] else None
+            if joint[eid]:
+                usage.update(joint_runs=sum(map(len, joint[eid].values())),
+                             joint_mean_gain=mean(mean(values.values()) for values in joint[eid].values()))
             gains = usage.pop("matched_gains")
             usage["measured_matches"] = len(gains)
             usage["mean_cited_match_gain"] = mean(gains) if gains else None
@@ -291,7 +324,7 @@ class TrajectoryMemory:
                 # Repeated independent workflows can reuse seeds. Each partition/seed gets one vote.
                 outcomes = [mean(runs.values()) for runs in paired[eid].values()]
                 wins, losses = sum(g > 0 for g in outcomes), sum(g < 0 for g in outcomes)
-                usage.update(paired_wins=wins, paired_losses=losses,
+                usage.update(paired_wins=wins, paired_losses=losses, paired_mean_gain=mean(outcomes),
                              paired_ties=len(outcomes) - wins - losses,
                              paired_reliability=(wins + 1) / (wins + losses + 2))
             if update_reliability and matched[eid]:

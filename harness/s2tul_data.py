@@ -25,6 +25,32 @@ def sessions(path):
     return groups
 
 
+def training_sessions(path, limit=None):
+    rows = sessions(path)
+    if limit:
+        keys = random.Random(42).sample(list(rows), min(limit, len(rows)))
+        return {key: rows[key] for key in keys}
+    return rows
+
+
+def training_profile(path, limit=None):
+    from statistics import median
+    rows = training_sessions(path, limit)
+    counts = Counter(user for user, _ in rows)
+    locations = Counter()
+    seen = {}
+    for (user, _), visits in rows.items():
+        locations.update(visits)
+        seen.setdefault(user, set()).update(visits)
+    visits = sum(locations.values())
+    return dict(users=len(counts), sessions=len(rows), locations=len(locations), visits=visits,
+                median_session_length=median(map(len, rows.values())),
+                median_sessions_per_user=median(counts.values()),
+                largest_user_session_fraction=max(counts.values()) / len(rows),
+                repeat_visit_fraction=1 - sum(map(len, seen.values())) / visits,
+                singleton_location_fraction=sum(n == 1 for n in locations.values()) / len(locations))
+
+
 def prepare(root, dataset):
     inputs = inputs_at(root)
     original = inputs / dataset / ("NYC" if dataset == "foursquare" else "global")

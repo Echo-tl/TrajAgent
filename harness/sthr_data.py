@@ -62,6 +62,22 @@ def parse_highway_id(raw_hw) -> int:
     return 0
 
 
+def training_profile(path, limit=None):
+    """Summarize the same journey subset as the trainer, before graph encoding."""
+    from collections import Counter
+    journeys = read_journeys(path, limit=limit)
+    links = Counter(link for _, route, _, _, _ in journeys for link in route)
+    lengths = [len(route) for _, route, _, _, _ in journeys]
+    times = [seconds for _, _, _, _, seconds in journeys]
+    return dict(journeys=len(journeys), distinct_links=len(links),
+                singleton_link_fraction=sum(n == 1 for n in links.values()) / len(links),
+                median_links_per_journey=float(np.median(lengths)),
+                p90_links_per_journey=float(np.percentile(lengths, 90)),
+                median_travel_seconds=float(np.median(times)), p90_travel_seconds=float(np.percentile(times, 90)),
+                mean_travel_seconds=float(np.mean(times)), travel_seconds_std=float(np.std(times)),
+                observed_5min_slots=len({slot for _, _, _, slot, _ in journeys}))
+
+
 def read_journeys(
     path: Path,
     *,

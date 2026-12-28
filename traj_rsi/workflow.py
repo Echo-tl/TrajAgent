@@ -203,7 +203,8 @@ def run_workflow(args):
             raise ValueError("Use either --query or structured selection with --model and --dataset.")
         result = catalog_selection(catalog, **fields)
     else:
-        result = select_from_query(args.query, provider, catalog, log=selection_calls)
+        eligible = set(catalog["models"]) - {"GETNext", "MulT-TTE", "TrajBERT", "MainTUL", "TrajGPT", "TrajGAT"}
+        result = select_from_query(args.query, provider, catalog, log=selection_calls, eligible=eligible)
     print(result.model_dump_json(), flush=True)
     if not isinstance(result, RunnableSelection):
         return 1

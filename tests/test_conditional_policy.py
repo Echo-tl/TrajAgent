@@ -109,6 +109,41 @@ def test_outer_partial_edit_and_leaf_limit():
     assert set(policy_diff(parent, patch.changes)) == {"max_effective_changes.final", "search_strategy.improving"}
 
 
+def test_mhsa_large_step_rejected_then_corrected_before_training(tmp_path, monkeypatch):
+    profile, model = load_profile("Next_Location_Prediction", "geolife", "MHSA")
+    task = TaskSpec(task="Next_Location_Prediction", dataset="geolife", city="Beijing", model="MHSA",
+                    mode="po", metric_name="Acc@5", higher_is_better=True)
+    class Backend(MockBackend):
+        def __init__(self, state, *_):
+            super().__init__(state, None, dict(datasets=["geolife"], learning_rate=.001, batch_size=32))
+            self.defaults = {k: v["default"] for k, v in model["parameters"].items()}
+
+    monkeypatch.setitem(BACKENDS, "fixture", Backend)
+    rule = dict(id="expand", priority=1, condition={"all": [dict(field="turn", operator="==", value=1)]},
+                action=dict(category="capacity", direction="increase", step_size="large", min_changes=2))
+    config = RunConfig(python=Path(sys.executable), formatted_input=tmp_path / "mock.csv", runs_dir=tmp_path,
+                       stage_turns=1, policy=policy(rules=[rule]),
+                       fixed_partition=Suite.model_validate_json(DEFAULT_SUITE.read_bytes()).cases[0].partition)
+    class Agent:
+        calls = 0
+
+        def complete(self, messages, tools, turn, timeout):
+            self.calls += 1
+            decision = json.loads(messages[1]["content"])["po_decision"]
+            assert decision["step_size"] == "large"
+            if self.calls == 2:
+                assert "step_size=large" in messages[-1]["content"]
+            width = 64 if self.calls == 1 else 192
+            return ToolCall("try_parameters", {"overrides": {"base_emb_size": width, "dim_feedforward": width * 4}})
+
+    agent = Agent()
+    root = HarnessOrchestrator(task, config, {**profile, "backend": "fixture"}, model, agent).run()
+    ledger = [json.loads(line) for line in (root / "ledger.jsonl").read_bytes().splitlines()]
+    assert agent.calls == 2
+    assert len(ledger) == 2
+    assert ledger[-1]["overrides"] == {"base_emb_size": 192, "dim_feedforward": 768}
+
+
 class Scores(MockBackend):
     def train(self, exp_id, sessions, overrides):
         val, test, paths = super().train(exp_id, sessions, overrides)
@@ -184,7 +219,12 @@ def test_four_turn_run(tmp_path, monkeypatch):
     strong = general.model_copy(update=dict(experience_id="better", usage={"paired_reliability": .75}))
     weak = general.model_copy(update=dict(experience_id="weaker", usage={"paired_reliability": .25}))
     catalog.distilled = [weak, strong]
-    assert catalog.retrieve(current, triggers=(), parent_config={"batch_size": 32}) == [strong, weak]
+    assert catalog.retrieve(current, triggers=(), parent_config={"batch_size": 32}) == [strong]
+    from harness.experience import digest
+    local = weak.model_copy(update=dict(conditions=dict(weak.conditions,
+                            parent_config_sha256=digest({"batch_size": 32}))))
+    catalog.distilled = [strong, local]
+    assert catalog.retrieve(current, triggers=(), parent_config={"batch_size": 32}) == [local]
     catalog.distilled = [general]
     assert general.action_type() == "general"
     assert catalog.retrieve(current, triggers=(), parent_config={"batch_size": 32}) == [general]

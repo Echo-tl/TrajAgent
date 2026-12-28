@@ -92,7 +92,8 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
     system = (
         "You optimize TrajAgent experiments through registered tools. "
         "Use validation scores to decide. Call one available tool per turn. "
-        "Use train-only data_summary (repeat visits per user, POI sparsity, within-session gaps and distances) "
+        "When available, use train-only data_summary (user/session balance, POI sparsity, gaps, distances, "
+        "road-link coverage and travel-time distribution as applicable) "
         "to guide conservative experiments. Verify hypotheses with validation. Follow the scheduled stage. "
         + stage_instruction
     )

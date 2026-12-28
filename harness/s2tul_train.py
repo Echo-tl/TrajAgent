@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from UniEnv.model_lib.S2TUL.model import GlobalTUL, Graph, incidence
-from .s2tul_data import sessions
+from .s2tul_data import sessions, training_sessions
 from .sequence_train import save
 from .splits import digest
 
@@ -13,12 +13,7 @@ from .splits import digest
 def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     files = data["files"]
     limit = data.get("sample_sequences")
-    train_rows = sessions(files["train"])
-    if limit:
-        # Spread the smoke-test subset over the file rather than taking one user's prefix.
-        import random
-        keys = random.Random(42).sample(list(train_rows), min(limit, len(train_rows)))
-        train_rows = {k: train_rows[k] for k in keys}
+    train_rows = training_sessions(files["train"], limit)
     users = {u: i for i, u in enumerate(sorted({u for u, _ in train_rows}))}
     if len(users) <= 5:
         raise ValueError("Acc@5 requires more than five training users. Increase sample_sequences.")
@@ -42,7 +37,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
                 raise ValueError("Invalid validation session IDs")
             keys = list(rows)
             rows = {keys[i]: rows[keys[i]] for i in ids}
-        if limit:
+        if limit or "training_users" in data:
             rows = {key: visits for key, visits in rows.items() if key[0] in users}
         if not rows or any(u not in users for u, _ in rows):
             raise ValueError("Empty evaluation cohort or user missing from training")

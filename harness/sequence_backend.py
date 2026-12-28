@@ -28,7 +28,8 @@ class SequenceBackend:
         sealed = self.config.fixed_partition and self.config.evaluation_purpose == "final_test"
         if self.task.model == "VOLUNTEER" and self.config.sample_users and self.config.sample_sequences:
             raise ValueError("Choose either --sample-users or --sample-sequences for VOLUNTEER.")
-        if (self.config.sample_users and self.task.model != "VOLUNTEER") or (self.config.fixed_partition and not (outer or cohort or sealed)):
+        from .cohorts import USERS
+        if (self.config.sample_users and self.task.model not in USERS | {"VOLUNTEER"}) or (self.config.fixed_partition and not (outer or cohort or sealed)):
             raise ValueError("These sequence files have no Joint76 user IDs. Use --sample-sequences.")
         files = self.files(self.config.formatted_input)
         nested = getattr(self.config, "sequence_outer_validation", False)
@@ -59,6 +60,13 @@ class SequenceBackend:
             ):
                 raise ValueError("Backend files differ from the registered split")
             metadata.update(split_sha256=saved["split_sha256"], budget=plan.model_dump())
+            from .cohorts import training_subset
+            if self.task.model == "VOLUNTEER" and not self.config.sample_sequences:
+                metadata.setdefault("sample_users", 1000)
+            metadata["cohort_version"] = 1
+            metadata.update(training_subset(self.task.model, self.task.dataset, files, self.baseline.parent,
+                                            self.config.sample_sequences or plan.formal_samples,
+                                            self.config.sample_users))
         write_json(self.baseline, {"validation_ids": inner_ids, **metadata,
                                    **({"calibration": True} if getattr(self.config, "calibration", False) else {}),
                                    "files": {k: str(v) for k, v in files.items()},
@@ -164,6 +172,13 @@ class TrajGPTBackend(SequenceBackend):
 
 
 class S2TULBackend(SequenceBackend):
+    def preprocess(self):
+        from .s2tul_data import training_profile
+        stats, artifacts = super().preprocess()
+        manifest = json.loads(self.baseline.read_text(encoding="utf8"))
+        stats["training_profile"] = training_profile(manifest["files"]["train"], manifest.get("sample_sequences"))
+        return stats, artifacts
+
     supported_datasets = ("foursquare", "brightkite")
     split = "Complete user sessions, fixed training labels and disjoint validation session IDs"
 
@@ -222,6 +237,13 @@ class MHSABackend(SequenceBackend):
     def files(self, root):
         return {split: root / f"{split}.csv" for split in ("train", "val", "test")}
 
+    def preprocess(self):
+        from .mhsa_data import training_profile
+        stats, artifacts = super().preprocess()
+        manifest = json.loads(self.baseline.read_text(encoding="utf8"))
+        stats["training_profile"] = training_profile(manifest["files"]["train"], manifest.get("sample_sequences"))
+        return stats, artifacts
+
     def model_configuration(self, overrides):
         config = super().model_configuration(overrides)
         if config["base_emb_size"] % config["nhead"] != 0:
@@ -230,6 +252,13 @@ class MHSABackend(SequenceBackend):
 
 
 class STHRBackend(SequenceBackend):
+    def preprocess(self):
+        from .sthr_data import training_profile
+        stats, artifacts = super().preprocess()
+        manifest = json.loads(self.baseline.read_text(encoding="utf8"))
+        stats["training_profile"] = training_profile(manifest["files"]["train"], manifest.get("sample_sequences"))
+        return stats, artifacts
+
     supported_datasets = ("porto", "chengdu")
     split = "original train/val/test road-network journeys with leakage-free train-only speed histograms"
 

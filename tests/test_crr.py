@@ -18,6 +18,31 @@ GOOD = "Prefer the promising direction."
 MAE = {0.0005: 0.10, 0.0003: 0.15, 0.0007: 0.30}
 
 
+def test_round_exploration_uses_whole_policy_and_keeps_qualified_entries():
+    from types import SimpleNamespace
+    from traj_rsi.evolution import select_for_competition
+    parent = OptimizerPolicy(policy_version="parent")
+    audit = dict(candidates=[])
+    def make(slot, issues, **changes):
+        audit["candidates"].append(dict(slot=slot, patch_id=str(slot)))
+        return SimpleNamespace(patch_id=str(slot), changes=parent.model_copy(update=changes),
+                               feedback=dict(execution_review=dict(final=dict(issues=issues))))
+
+    weak = ["support:probe"]
+    a = make(1, weak, system_guidance="Try a change.")
+    b = make(2, weak, system_guidance="Explore.",
+             search_strategy=parent.search_strategy.model_copy(update=dict(improving="explore")),
+             parameter_priority=parent.parameter_priority.model_copy(update=dict(default=("optimization",))))
+    c = make(3, [], system_guidance="Keep scope.")
+    state = dict(seed=7, fixed_parent_id="a", best_parent_id="a",
+                 signals=dict(progress="improving", final=False, streak=0))
+    assert select_for_competition(parent, [a, b, c], audit, [state], True) == [c, b]
+    assert audit["qualified_count"] == 1 and audit["exploration_patch_id"] == "2"
+    assert audit["candidates"][0]["status"] == "screened_out"
+    assert select_for_competition(parent, [c], audit, [state], True) == [c]
+    assert audit["exploration_patch_id"] is None
+
+
 def test_text_call_without_arguments_wrapper():
     text = '{"tool": "try_parameters", "overrides": {"lr": 1}, "experience_ids": ["e"]}'
     assert parse_text_call('{"tool":"try_parameters","overrides":{},"reason":"test"}') == (
@@ -217,6 +242,9 @@ def test_v1_competition_then_writeback_and_final(study, monkeypatch):
                     "preserve_behavior", "causal_hypothesis", "trigger_condition", "expected_behavior_change",
                     "potential_risk", "falsification")}
         changes = {"rules": [rule]} if attempt != 1 else {"system_guidance": "retrieve the best configuration"}
+        if ctx["round"] == 2 and attempt > 1:
+            # Withdraw the previous constraint. The mock has no supporting gains for a new turn-three edit.
+            changes = {"rules": []}
         if slot == 2:
             changes = dict(parameter_priority={"initial": ["optimization"]},
                            search_strategy={"initial": "explore"}, parent_overrides={"improving": "best_overall"},
@@ -238,6 +266,10 @@ def test_v1_competition_then_writeback_and_final(study, monkeypatch):
     def cite(self, messages, tools, turn, timeout):
         call = inner(self, messages, tools, turn, timeout)
         if call.name == "try_parameters" and call.arguments:
+            # Supply a measured, improving single-parameter edit on each exploration seed.
+            observations = json.loads(messages[-1]["content"]).get("observations", [])
+            if turn == 2 and observations[0].get("reason") == "explore_a":
+                call.arguments["overrides"] = {"learning_rate": .0005}
             items = json.loads(messages[-1]["content"]).get("retrieved_experience", {}).get("items", [])
             if items:
                 call.arguments["experience_ids"] = [i["experience_id"] for i in items]
@@ -304,7 +336,8 @@ def test_v1_competition_then_writeback_and_final(study, monkeypatch):
     folder = next((study.root / "out").rglob("workflow.json")).parent
     frozen = read_json(folder / "frozen_memory.json")["entries"]
     assert any(e["usage"].get("direction_reliability", 0) > 0.5 for e in frozen)
-    assert any(e["usage"].get("paired_ties", 0) >= 3 and e["usage"]["paired_reliability"] == .5
+    assert any(e["usage"].get("joint_runs", 0) >= 3 and e["usage"]["joint_mean_gain"] == 0
+               and "paired_reliability" not in e["usage"]
                for e in frozen)
     np.savez(next(study.root.rglob("TrajBERT_porto_train.npz")).with_name("TrajBERT_porto_test.npz"),
              traj=np.zeros((10, 2, 4)))

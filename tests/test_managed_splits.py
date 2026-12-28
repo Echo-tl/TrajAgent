@@ -32,7 +32,7 @@ def test_sequence_evolution_sample_budgets(model, dataset, monkeypatch, tmp_path
     monkeypatch.setattr(sequence, "fingerprint", lambda *_: "a" * 64)
     monkeypatch.setattr(sequence, "partitions", lambda *_: {"evolve": [[1, 2, 3, 4]]})
     diagnosis, selection, final = prepare_suites(args, task)
-    formal, screen = (20000, 10000) if dataset == "porto" else (None, None)
+    formal, screen = 20000, 5000
     assert all(s.budget.sample_sequences == formal for s in (diagnosis, selection, final))
     assert pilot_suite(diagnosis, 1).budget.sample_sequences == screen
     args.pilot = True
@@ -123,3 +123,37 @@ def test_clean_chengdu_source(managed):
     assert splits.resolve_source(spec_dir.parent, "MulT-TTE", "chengdu") == clean
     with pytest.raises(ValueError, match="Unregistered"):
         splits.manifest(spec_dir.parent / "chengdu/MulTTTE")
+
+def test_fixed_cohorts_preserve_histories_and_sealed_users(tmp_path):
+    from harness.cohorts import training_subset, sealed_subset
+    files = {}
+    for role in ("train", "test"):
+        files[role] = tmp_path / (role + ".csv")
+        files[role].write_text("user_id,session_id\n" + "".join(
+            f"{u},{role}-{i}\n" for u in range(500) for i in range(2)), encoding="utf8")
+    original = files.copy()
+    info = training_subset("CACSR", "foursquare", files, tmp_path, None)
+    assert files["test"] == original["test"]
+    sealed_subset(dict(model="CACSR", files=files, **info), tmp_path)
+    for role in files:
+        from pathlib import Path
+        rows = Path(files[role]).read_text().splitlines()[1:]
+        assert len(rows) == 500
+        assert {r.split(",")[0] for r in rows} == set(info["training_users"])
+    assert training_subset("MHSA", "foursquare", original, tmp_path, None) == info
+
+
+def test_journey_screen_is_nested_and_final_test_has_independent_cap(tmp_path):
+    import numpy as np
+    from harness.cohorts import training_subset, sealed_subset
+    for role, offset in [("train", 0), ("test", 30000)]:
+        np.save(tmp_path / (role + ".npy"), np.arange(offset, offset + 22000).reshape(-1, 1))
+    def subset(model, cap):
+        files = dict(train=tmp_path / "train.npy", test=tmp_path / "test.npy")
+        training_subset(model, "porto", files, tmp_path, cap)
+        sealed_subset(dict(model=model, files=files), tmp_path)
+        return [np.load(f)[:, 0].tolist() for f in files.values()]
+    train, test = subset("STHR", 20000)
+    screen, held = subset("MMTEC", 10000)
+    assert len(train) == 20000 and screen == train[:10000]
+    assert held == test and len(test) == 2000 and set(train).isdisjoint(test)

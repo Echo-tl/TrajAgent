@@ -357,7 +357,7 @@ def explicit_query(query, catalog):
                              metric=next(iter(metrics), None))
 
 
-def select_from_query(query: str, provider: ModelProvider, catalog, timeout=None, log=None):
+def select_from_query(query: str, provider: ModelProvider, catalog, timeout=None, log=None, *, eligible=None):
     """Resolve an unambiguous request locally before building the full selection prompt."""
     if not query or not query.strip() or len(query) > 4000:
         raise ValueError("Supply a non-empty --query of at most 4000 characters.")
@@ -367,11 +367,16 @@ def select_from_query(query: str, provider: ModelProvider, catalog, timeout=None
         return direct
     if provider is None:
         raise ValueError("Automatic selection requires --llm-model.")
+    requested = mentioned(query, catalog["models"])
+    if eligible is not None and requested:
+        eligible = eligible | requested
     routes = {}
     for name, entry in catalog["models"].items():
         if not entry.get("skill_enabled", True):
             continue
         route = entry["harness"]
+        if eligible is not None and name not in eligible:
+            continue
         routes[name] = {
             "task": entry["task"],
             "harness": {key: route[key] for key in (
@@ -412,6 +417,8 @@ def select_from_query(query: str, provider: ModelProvider, catalog, timeout=None
         raise ValueError("Model did not return a submit_selection tool call with JSON arguments.")
     result = validate_selection(catalog, call.arguments)
     if isinstance(result, RunnableSelection):
+        if eligible is not None and result.selection.model not in eligible:
+            raise ValueError("Automatic evolution is restricted to preferred models.")
         result.selection.request = query
     return result
 

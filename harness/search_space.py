@@ -6,7 +6,7 @@ import operator
 LIMITS = {"gt": operator.gt, "ge": operator.ge, "lt": operator.lt, "le": operator.le}
 
 
-def memory_bundles(items, data, parent_id, limit):
+def memory_bundles(items, data, parent_id, limit, decision=None):
     """A narrow alternative to a first-turn cap. Never expand the ordinary action domain."""
     if data["facts"].get("turn") != 1 or data.get("assigned") or not limit:
         return {}
@@ -25,6 +25,11 @@ def memory_bundles(items, data, parent_id, limit):
         update = {e["parameter"]: e["after"] for e in edits if e.get("parameter") in parent
                   and "after" in e and e.get("before") == parent[e["parameter"]] != e["after"]}
         cfg = {**parent, **update}
+        if decision and decision.get("step_size"):
+            from .search_rules import valid_edit
+            changes = [dict(parameter=k, before=parent[k], after=v) for k, v in update.items()]
+            if not valid_edit(decision["allowed"], changes, decision.get("requirements")):
+                continue
         if len(update) == len(edits) and cfg not in data["configs"].values() and legal_config(data, cfg):
             result[item["experience_id"]] = update
     return result
@@ -108,6 +113,8 @@ def alternatives(data, key, parent, domain):
     if spec["type"] == "int":
         lo = max(spec.get("ge", -inf), floor(spec["gt"]) + 1 if "gt" in spec else -inf)
         hi = min(spec.get("le", inf), ceil(spec["lt"]) - 1 if "lt" in spec else inf)
+        lo = max(lo, domain.get("ge", -inf))
+        hi = min(hi, domain.get("le", inf))
         if direction == "increase":
             lo = max(lo, old + 1)
         elif direction == "decrease":
@@ -143,7 +150,10 @@ def alternatives(data, key, parent, domain):
                 if "ge" in domain and not lo <= v <= hi:
                     break
                 pool.append(v)
+    if spec["type"] == "int" and "ge" in domain:
+        pool.extend(range(ceil(lo), min(floor(hi) + 1, ceil(lo) + width * 2)))
     return list(dict.fromkeys(v for v in pool if v != old and in_range(spec, v)
+                              and ("ge" not in domain or domain["ge"] <= v <= domain["le"])
                               and (direction != "increase" or v > old)
                               and (direction != "decrease" or v < old)))
 

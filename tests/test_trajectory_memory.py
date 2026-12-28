@@ -170,7 +170,8 @@ def test_memory_pair_usage_counts_one_vote_per_seed(tmp_path):
         return dict(experience_id=name, agent_cited=cited, action_matches=matched,
                     experience_type="positive", feedback="observation_only")
     links = [link("used", True, True), link("uncited", False, True), link("different", True, False)]
-    steps = json.dumps([dict(stage="optimize_po", turn=t, experience_feedback=links) for t in (1, 2)])
+    steps = json.dumps([dict(stage="optimize_po", turn=t, experience_feedback=links,
+                             applicable_ids=["used", "unshown"]) for t in (1, 2)])
     with sqlite3.connect(memory.path) as db:
         db.execute("CREATE TABLE trajectories(scope, run, steps, partition, seed, role, paired_gain)")
         for i, (seed, gain, role) in enumerate([
@@ -181,6 +182,9 @@ def test_memory_pair_usage_counts_one_vote_per_seed(tmp_path):
     db.close()
     stats = memory.experience_usage(update_reliability=True)
     used = stats["used"]
+    assert used["adoption_rate"] == 1
+    assert stats["unshown"]["applicable_count"] == 14
+    assert stats["unshown"]["adoption_rate"] is None
     assert (used["paired_wins"], used["paired_losses"], used["paired_ties"]) == (2, 1, 1)
     assert used["paired_reliability"] == .6
     assert all("paired_reliability" not in stats[k] for k in ("uncited", "different"))

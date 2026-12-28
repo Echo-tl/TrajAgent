@@ -93,6 +93,16 @@ def _synthetic_tte_dir(tmp_path: Path, city: str = "porto") -> Path:
     return root
 
 
+def test_mhsa_training_summary(tmp_path):
+    from harness.mhsa_data import training_profile
+    train = tmp_path / "train.csv"
+    train.write_text("sequence_id,region_id,x,y,arrival_time,departure_time\n"
+                     "u-1,a,0,0,10,11\nu-1,b,3,4,20,21\nu-1,a,0,0,30,31\n")
+    summary = training_profile(train)
+    assert summary["median_gap_seconds"] == 10 and summary["median_distance"] == 5
+    assert abs(summary["repeat_visit_fraction"] - 1/3) < 1e-8
+
+
 def test_mhsa_catalog_selection_and_divisibility():
     catalog = load_catalog()
     validate_catalog(catalog)

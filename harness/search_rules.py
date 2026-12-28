@@ -1,5 +1,6 @@
 """Resolve PO rules against the inner-validation prefix only."""
 import operator
+from math import ceil, floor, inf, nextafter
 
 from .backend import read_model_config
 from .schemas import RuleAction, Stage
@@ -182,8 +183,34 @@ def domain(action, data, parent, cap):
         value = parent[key]
         spec = space[key]
         choices = spec.get("choices")
-        numeric = spec["type"] in ("int", "float")
-        if action.step_size in ("medium", "large"):
+        numeric = spec["type"] in ("int", "float", "number")
+        if action.step_size in ("medium", "large") and key not in ("lr", "learning_rate", "learning-rate"):
+            if not numeric:
+                continue
+            sign = 1 if direction == "increase" else -1
+            if choices is not None:
+                ranked = sorted({v for v in choices if sign * (v - value) > 0}, reverse=sign < 0)
+                # Reserve the nearest option for adjacent, and the furthest for large.
+                cut = (len(ranked) + 1) // 2
+                choices = ranked[1:cut] if action.step_size == "medium" else ranked[cut:]
+            else:
+                end = spec.get("le", spec.get("lt")) if sign > 0 else spec.get("ge", spec.get("gt"))
+                if end is None or sign * (end - value) <= 0:
+                    continue
+                # Keep the shared boundary in the large band only, in either direction.
+                boundary = value + (end - value) * 2 / 3
+                if action.step_size == "medium":
+                    lo, hi = sorted((value + (end - value) / 3, nextafter(boundary, value)))
+                else:
+                    if ("lt" if sign > 0 else "gt") in spec:
+                        end = nextafter(end, value)
+                    lo, hi = sorted((boundary, end))
+                if spec["type"] == "int":
+                    lo, hi = ceil(lo), floor(hi)
+                if lo <= hi:
+                    allowed[key] = dict(direction=direction, ge=lo, le=hi)
+                continue
+        elif action.step_size in ("medium", "large"):
             if key not in ("lr", "learning_rate", "learning-rate") or not numeric or value <= 0:
                 continue
             low, high = (2, 4) if action.step_size == "medium" else (5, 10)
@@ -267,6 +294,8 @@ def apply_rules(policy, decision, data, fixed_id, best_id, trace=None):
             result = dict(decision, rule_id=rule.id, skipped_rules=skipped, allowed=allowed,
                           parent_mode="fixed_baseline" if action.parent == "fixed_baseline" else "best_overall",
                           rule_parent_id=parent_id, limit=limit, action="llm_decide", source="rules")
+            if action.step_size != "llm_decide":
+                result["step_size"] = action.step_size
             if index:
                 result["fallback_index"] = index
             if req := joint_requirements(action, data["categories"]):

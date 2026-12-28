@@ -261,7 +261,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
         if final:
             test_q, test_g, test_pos = read_retrieval_split(
-                files["test_queries"], files["test_gallery"], files["test_pairs"], limit=limit
+                files["test_queries"], files["test_gallery"], files["test_pairs"], allowed_query_ids=data.get("test_query_ids"), limit=limit
             )
             return evaluate_retrieval(test_q, test_g, test_pos)
         val_q, val_g, val_pos = read_retrieval_split(
@@ -339,7 +339,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         torch.save(best_weights, "weights.pt")
     if "test_queries" in files:
         test_q, test_g, test_pos = read_retrieval_split(
-            files["test_queries"], files["test_gallery"], files["test_pairs"], limit=limit
+            files["test_queries"], files["test_gallery"], files["test_pairs"], allowed_query_ids=data.get("test_query_ids"), limit=limit
         )
         save("test", evaluate_retrieval(test_q, test_g, test_pos))
     save(

@@ -221,6 +221,8 @@
       "patience": 5,
       "stage_turns": 4,
       "screen_turns": 2,
+      "formal_samples": 8000,
+      "screen_samples": 2000,
       "split": {
         "source": "porto/TrajCL",
         "manifest": "porto_TrajCL.json",
@@ -245,6 +247,8 @@
       "patience": 5,
       "stage_turns": 4,
       "screen_turns": 2,
+      "formal_samples": 8000,
+      "screen_samples": 2000,
       "split": {
         "source": "chengdu/TrajCL",
         "manifest": "chengdu_TrajCL.json",
@@ -325,7 +329,7 @@
         "unit": "journey_id"
       },
       "formal_samples": 20000,
-      "screen_samples": 10000
+      "screen_samples": 5000
     },
     "chengdu": {
       "status": "pending",
@@ -335,6 +339,8 @@
       "patience": 5,
       "stage_turns": 4,
       "screen_turns": 2,
+      "formal_samples": 20000,
+      "screen_samples": 5000,
       "split": {
         "source": "_splits_v2/input_format/chengdu/MulTTTE",
         "manifest": "chengdu_MulTTTE.json",
@@ -369,7 +375,7 @@
         "unit": "journey_id"
       },
       "formal_samples": 20000,
-      "screen_samples": 10000
+      "screen_samples": 5000
     },
     "chengdu": {
       "status": "pending",
@@ -379,6 +385,8 @@
       "patience": 6,
       "stage_turns": 4,
       "screen_turns": 2,
+      "formal_samples": 20000,
+      "screen_samples": 5000,
       "split": {
         "source": "_splits_v2/input_format/chengdu/MulTTTE",
         "manifest": "chengdu_MulTTTE.json",
@@ -413,7 +421,7 @@
         "unit": "journey_id"
       },
       "formal_samples": 20000,
-      "screen_samples": 10000
+      "screen_samples": 5000
     },
     "chengdu": {
       "status": "pending",
@@ -423,6 +431,8 @@
       "patience": 6,
       "stage_turns": 4,
       "screen_turns": 2,
+      "formal_samples": 20000,
+      "screen_samples": 5000,
       "split": {
         "source": "_splits_v2/input_format/chengdu/MulTTTE",
         "manifest": "chengdu_MulTTTE.json",
@@ -521,7 +531,7 @@
         "unit": "journey_id"
       },
       "formal_samples": 20000,
-      "screen_samples": 10000
+      "screen_samples": 5000
     },
     "chengdu": {
       "status": "pending",
@@ -531,6 +541,8 @@
       "patience": 6,
       "stage_turns": 4,
       "screen_turns": 2,
+      "formal_samples": 20000,
+      "screen_samples": 5000,
       "split": {
         "source": "_splits_v2/input_format/chengdu/MulTTTE",
         "manifest": "chengdu_MulTTTE.json",

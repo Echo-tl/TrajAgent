@@ -144,8 +144,9 @@ def review(draft, response, predictions=True):
     visible = {"T1.1", "T1.2"}
     space = context()["rule_state"]["space"]
     targets = expectations(data, visible, space) if predictions else []
-    selected, audit = revise(PARENT, draft, data, targets, SUITE, "repair", [context()], visible, set(), None,
-                             request, TokenBudget(), dict(tunable=space))
+    cohort = [dict(context(), seed=i, decision_id=f"T{i}.2") for i in (1, 2, 3)]
+    selected, audit = revise(PARENT, draft, data, targets, SUITE, "repair", cohort, visible, set(), None,
+                             request, TokenBudget(), dict(tunable=space), cohort)
     assert len(calls) <= 1
     return selected, audit, len(calls)
 
@@ -168,7 +169,7 @@ def test_one_review_then_verify_original_intent():
 
 def test_non_exposure_and_fallback_do_not_force_revision():
     no_match = policy(dict(rule({}), condition={"all":[dict(field="turn", operator="==", value=4)]}))
-    assert review(no_match, {}, False)[2] == 0
+    assert "support:after" in review(no_match, {}, False)[1]["final"]["issues"]
     good = policy(rule(dict(parameter_selection="untried_parameters"), fallback=[dict(max_changes=1)]))
     assert review(good, {})[1]["initial"]["rules"]["after"]["status"] == "FALLBACK_ONLY"
     masked = policy(rule(dict(max_changes=1)), rule(dict(max_changes=1), 1, "lower"))
@@ -197,6 +198,7 @@ def test_proposer_applies_verified_revision_before_signing_patch(broken_reply):
     suite = NS(**vars(SUITE), task="classification", dataset="nyc", city="nyc", metric_name="accuracy",
                llm_model="offline", llm_extra_body={}, model_dump=lambda **kw: {})
     ctx = context()
+    cohort = [dict(context(), seed=i, role="reference", decision_id=f"T{i}.2") for i in (1, 2, 3)]
     evidence = dict(contrasts=[], parameter_space=dict(tunable=ctx["rule_state"]["space"]),
                     trajectories=[dict(id=1, round=1, active=True, role="reference",
                                         decisions=[dict(id="T1.1"), dict(id="T1.2", replayable=True)])])
@@ -222,7 +224,7 @@ def test_proposer_applies_verified_revision_before_signing_patch(broken_reply):
 
     patch = propose_with_llm(DiagnosticReport(schema_version=1, findings=[]), suite, PARENT,
         AcceptanceCriteria(min_mean_net_validation_gain=.01), targeted=True, full_turns=True,
-        policy_evidence=evidence, replay_states=[ctx], search_states=[ctx], audit=audit, llm_callable=request)
+        policy_evidence=evidence, replay_states=cohort, search_states=cohort, audit=audit, llm_callable=request)
     assert len(calls) == (4 if broken_reply else 2) and calls[0] < 48000 and calls[-1] <= 12000
     assert patch.changes.rules[0].action.parameter_selection == "any"
     assert patch.patch_id == patch.changes.patch_id == audit[-1]["patch_id"]
@@ -252,6 +254,39 @@ def test_joint_domain_checks_different_divisors_and_independent_availability():
     parent = data["configs"]["best"]
     assert domain(RuleAction(min_changes=2, direction="increase"), data, parent, 2)
     assert not domain(RuleAction(min_changes=2, parameter_selection="available_parameters"), data, parent, 2)
+
+
+def test_learned_capacity_steps_and_history():
+    from traj_rsi.policy_evidence import configuration_history
+    data = context()["rule_state"]
+    data["space"]["hidden_size"] = dict(type="int", ge=16, le=256)
+    parent = data["configs"]["best"]
+    action = RuleAction(category="capacity", direction="increase", step_size="large")
+    allowed = domain(action, data, parent, 1)
+    assert valid_edit(allowed, [dict(parameter="hidden_size", before=32, after=256)])
+    assert not valid_edit(allowed, [dict(parameter="hidden_size", before=32, after=64)])
+    data["space"]["hidden_size"] = dict(type="int", choices=[32, 64, 96, 128, 192, 256])
+    assert domain(action, data, parent, 1)["hidden_size"]["choices"] == [192, 256]
+    rows = [dict(seed=seed, baseline=10, steps=[dict(stage="optimize_po", initial_parameters=parent,
+            exp_id="exp-002", parent_exp_id="exp-001", validation=score,
+            effective_changes=[dict(parameter="hidden_size", after=256)])])
+            for seed, score in [(1, 8), (1, 8), (2, 9)]]
+    history = configuration_history([dict(current=rows, history=[])], False)
+    assert history["repeatable"][0]["seeds"] == 2
+    assert history["repeatable"][0]["mean_gain"] == 1.5
+
+
+@pytest.mark.parametrize("direction,boundary", [("increase", 48), ("decrease", 16)])
+def test_step_bands_are_disjoint(direction, boundary):
+    data = context()["rule_state"]
+    parent = data["configs"]["best"]
+    data["space"]["hidden_size"] = dict(type="int", ge=8, le=56)
+    changes = [dict(parameter="hidden_size", before=32, after=boundary)]
+    for size in ("medium", "large"):
+        action = RuleAction(category="capacity", direction=direction, step_size=size)
+        allowed = domain(action, data, parent, 1)
+        assert allowed
+        assert valid_edit(allowed, changes) == (size == "large")
 
 
 def test_relative_steps_and_clipping():
@@ -303,6 +338,47 @@ def test_memory_replay_and_unaided_screen_are_separate():
     assert "memory_conflict" not in replay(PARENT, policy(rule(dict(category="capacity"))), cohort, [], False)["issues"]
 
 
+def test_seed_support_counts_independent_consistent_citations():
+    from traj_rsi.policy_evidence import seed_support
+    cards = [dict(seed=seed, decisions=[dict(id=str(i), outer_parent=gain,
+             changes=[dict(parameter="width", before=1, after=2)])])
+             for i, (seed, gain) in enumerate([(1, .1), (1, .1), (2, .1), (3, .2), (3, -.2)])]
+    parsed = dict(evidence_ids=["0", "1", "2", "3"], counterexample_ids=[])
+    assert seed_support(parsed, dict(trajectories=cards))["consistent_seeds"] == 3
+    parsed["evidence_ids"].append("4")
+    assert seed_support(parsed, dict(trajectories=cards))["consistent_seeds"] == 2
+
+
+def test_independent_rule_gate_checks_opposition_recovery_and_shadowing():
+    from traj_rsi.policy_revision import rule_gate
+    states = [dict(context(), seed=i, role="reference") for i in range(6)]
+    for c in states[3:]:
+        c["edit"]["validation_delta"] = -.1
+    routine = rule(dict(max_changes=1))
+
+    def check(candidate, history, reference):
+        report = dict(issues=[], examples={})
+        rule_gate(report, PARENT, candidate, history, reference, True)
+        return report["rule_support"]
+
+    assert check(policy(routine), states[:3], states[:2])["after"]["passed"]
+    assert not check(policy(routine), [], states)["after"]["passed"]
+    assert not check(policy(routine), states[:3], [dict(c, retrieval_enabled=True) for c in states])["after"]["passed"]
+    assert not check(policy(routine), states[3:], states)["after"]["passed"]
+    audit = dict(issues=[], examples={})
+    rule_gate(audit, PARENT, policy(routine), states[3:], states, False)
+    assert audit["rule_support"]["after"]["passed"]
+    assert not check(policy(routine), states[:3] * 3, states[:1])["after"]["passed"]
+    assert not check(policy(routine), states, states)["after"]["passed"]
+    assert not check(policy(routine), states[:1] * 4, states)["after"]["passed"]
+    shadow = rule(dict(max_changes=1), priority=1, name="shadow")
+    assert not check(policy(routine, shadow), states[:3], states)["shadow"]["passed"]
+    recover = dict(routine, condition={"all": [dict(field="gain_from_parent", operator="<", value=0)]})
+    for c in states:
+        c["rule_state"]["facts"]["gain_from_parent"] = -.1
+    assert check(policy(recover), states[:3], states[:1])["after"]["passed"]
+
+
 def test_reference_idle_sparse_duplicate_and_repair_inputs():
     from traj_rsi.policy_revision import reference_check
     from traj_rsi.policy_replay import normalize_predictions
@@ -318,6 +394,9 @@ def test_reference_idle_sparse_duplicate_and_repair_inputs():
     for ctx in c[:2]:
         ctx["rule_state"]["facts"]["turn"] = 1
     assert check() == ["reference_sparse"]
+    report = dict(issues=[], examples={})
+    reference_check(report, PARENT, candidate, c + [c[2]], [])
+    assert report["reference"]["insufficient_coverage"]
     c[2]["rule_state"]["facts"]["turn"] = 1
     assert check() == ["reference_idle"]
     data = parsed(candidate)
@@ -352,6 +431,55 @@ def test_reference_repair_requires_real_rule_fork():
     assert not improves(check(draft), check(text_only), states, PARENT, draft, text_only)
     one = policy(rule(dict(max_changes=1)))
     assert improves(check(draft), check(one), states, PARENT, draft, one)
+
+
+def test_mixed_prose_does_not_hide_idle_rule_and_reports_turns():
+    from traj_rsi.policy_revision import reference_check
+    states = [dict(context(), seed=i) for i in range(3)]
+    for slot in (1, 2):
+        states[slot]["rule_state"]["facts"]["turn"] = 3
+    def check(trigger):
+        rule_data = dict(rule(dict(max_changes=1)), condition={"all":[dict(field="turn", operator="==", value=trigger)]})
+        candidate = policy(rule_data).model_copy(update=dict(system_guidance="Try another axis."))
+        report = dict(issues=[], examples={})
+        reference_check(report, PARENT, candidate, states, [])
+        return report
+    report = check(4)
+    assert report["issues"] == ["mixed_rule_idle"]
+    assert report["reference"]["guidance_changed"] and report["reference"]["rule_forks"] == 0
+    assert report["reference"]["changed"] == 3
+    active = check(2)["reference"]
+    assert active["rule_turns"] == [2] and active["rule_seeds"] == [0]
+
+
+def test_verified_partial_repair_protects_previous_successes():
+    from traj_rsi.policy_revision import improves
+    original = dict(issues=["target:0", "target:1"], expectations=["INTENT_MISMATCH", "INTENT_MISMATCH", "OK"],
+                    verified_edits=["T2.2"], primary_witnesses={"first":["T2.1"]})
+    updated = dict(original, issues=["target:1"], expectations=["OK", "INTENT_MISMATCH", "OK"])
+    def valid(**edits):
+        return improves(original, dict(updated, **edits), [], PARENT, PARENT, PARENT)
+    assert valid()
+    assert not valid(expectations=["INTENT_MISMATCH"] * 3)
+    assert not valid(issues=["target:1", "target:3"])
+    assert not valid(expectations=["OK","INTENT_MISMATCH","INTENT_MISMATCH"])
+    assert not valid(verified_edits=["T2.3"])
+    assert not valid(primary_witnesses={})
+
+
+def test_shared_edit_attribution_keeps_citations_and_prefers_actual_parent():
+    from harness.experience import credit_matches, edit_key
+    edits = [dict(parameter="lr", before=.1, after=.2), dict(parameter="width", before=4, after=8)]
+    assert edit_key(NS(action=dict(changes=edits))) == edit_key(NS(action=dict(changes=edits[::-1])))
+    links = [dict(experience_id=str(i), expected_parent=p, agent_cited=True, action_matches=True)
+             for i,p in enumerate(("other", "actual", "actual"))]
+    credit_matches(links, "actual")
+    assert [x["parent_match"] for x in links] == [False, True, True]
+    assert [x["credited"] for x in links] == [False, True, False]
+    assert all(x["agent_cited"] for x in links)
+    credit_matches(links, "unseen")
+    assert not any(x["credited"] for x in links)
+    assert sum(x["transfer_only"] for x in links) == 1
 
 
 def test_feedback_citations_cannot_be_used_as_hidden_application_targets():

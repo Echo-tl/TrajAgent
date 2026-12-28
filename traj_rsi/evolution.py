@@ -222,6 +222,61 @@ def evaluate_round(args, registry, study_id, index, parent, patch, suites, monit
     return root, decision
 
 
+def select_for_competition(parent, candidates, audit, states, higher_is_better):
+    """Keep qualified proposals and at most one under-supported proposal per round."""
+    from .crr import triggered
+    from .policy_replay import allows, resolve_at, signature
+
+    records = {r["patch_id"]: r for r in audit["candidates"] if "patch_id" in r}
+    pool = []
+    strong = []
+    excluded = {"policy_version", "parent_policy_version", "patch_id", "system_guidance",
+                "tool_description_hint", "rules"}
+    for patch in candidates:
+        record = records[patch.patch_id]
+        final = patch.feedback["execution_review"]["final"]
+        if (not any(issue.startswith("support:") for issue in final["issues"])
+                and not final.get("reference", {}).get("insufficient_coverage")):
+            record["admission"] = "qualified"
+            strong.append(patch)
+            continue
+        policy = patch.changes
+        seeds = set()
+        lost = 0
+        for ctx in states:
+            if (ctx.get("seed") is None or ctx.get("retrieval_enabled") or ctx.get("rule_state", {}).get("assigned")
+                    or not triggered(parent, policy, ctx)):
+                continue
+            seeds.add(ctx["seed"])
+            edit = ctx.get("edit")
+            delta = edit.get("validation_delta") if edit else None
+            if delta is None or delta * (1 if higher_is_better else -1) <= 0:
+                continue
+            data = ctx["rule_state"]
+            if (allows(signature(resolve_at(parent, ctx), ctx), edit, data)
+                    and not allows(signature(resolve_at(policy, ctx), ctx), edit, data)):
+                lost += 1
+        fields = sorted(k for k in type(policy).model_fields if k not in excluded
+                        and getattr(policy, k) != getattr(parent, k))
+        record["exploration_score"] = dict(covered_seeds=sorted(seeds), excluded_improvements=lost,
+                                           structured_fields=fields)
+        pool.append(((len(seeds), -lost, len(fields), -record["slot"]), patch))
+
+    pool.sort(key=lambda item: item[0], reverse=True)
+    for rank, (_, patch) in enumerate(pool, 1):
+        record = records[patch.patch_id]
+        record["exploration_rank"] = rank
+        if rank == 1:
+            record["admission"] = "exploration"
+        else:
+            record.update(status="screened_out", reason="Another proposal ranked higher for the exploration slot.")
+    audit["exploration_patch_id"] = pool[0][1].patch_id if pool else None
+    audit["qualified_count"] = len(strong)
+    if pool:
+        strong.append(pool[0][1])
+    return strong
+
+
 def competition_round(comparer, registry, study_id, index, parent, candidates, suite, distilled, audit, remaining,
                       prepared_reference=None):
     start = comparer.used
@@ -356,8 +411,7 @@ def write_back(initial, rows, args, llm_model, output, index, trajectories=None,
         min_gain = None
     config = {"llm_model": llm_model, "allowed_quality": args.writeback_quality, "min_mean_abs_gain": min_gain}
     config["adaptive"] = adaptive
-    if trajectories is not None:
-        rows = list(trajectories.experience_rows())
+    rows = list(trajectories.experience_rows() if trajectories is not None else rows)
     # Rebuild pooled directions from the complete exact-action archive on every write.
     exact = [e for e in initial if "directions" not in e.action]
     combined = merge(exact, distill(rows, keep_ties=trajectories is not None))
@@ -368,11 +422,14 @@ def write_back(initial, rows, args, llm_model, output, index, trajectories=None,
                                                catalog=combined)
         for entry in combined:
             entry.usage = usage.get(entry.experience_id, {})
+    from .writeback import validation_noise
+    noise = validation_noise(rows)
+    config["same_config_noise"] = noise
     if synthesis:
         from .lessons import summarize
         model, endpoint, options = synthesis
         config["synthesis"] = summarize(combined, model, endpoint, options, output, index)
-    accepted, rejected = gate(combined, llm_model=llm_model,
+    accepted, rejected = gate(combined, llm_model=llm_model, noise=noise,
                               allowed_quality=args.writeback_quality, min_mean_abs_gain=min_gain, adaptive=adaptive)
     config["grade_counts"] = {grade: sum(e.evidence_grade == grade for e in combined)
                               for grade in ("A", "B", "C")}
@@ -425,6 +482,10 @@ def pilot_suite(diagnosis, index):
         plan = budget_for(diagnosis.model, diagnosis.dataset)
         updates = dict(epochs=min(plan.screen_epochs, budget.epochs),
                        stage_turns=min(plan.screen_turns, budget.stage_turns))
+        from harness.cohorts import USERS, user_budget
+        if diagnosis.model in USERS or diagnosis.model == "VOLUNTEER":
+            count = budget.sample_users or (1000 if diagnosis.model == "VOLUNTEER" else user_budget(diagnosis.dataset))
+            updates["sample_users"] = max(1, count // 4)
         if plan.screen_samples is not None:
             updates["sample_sequences"] = min(plan.screen_samples, budget.sample_sequences or plan.screen_samples)
     elif diagnosis.model != "MulT-TTE":
@@ -851,6 +912,9 @@ def cycle(args):
                 if v1:
                     from .policy_feedback import replay_overlap
                     audit["replay_overlap"] = replay_overlap(parent, candidates, states)
+            if v1 and candidates:
+                candidates = select_for_competition(parent, candidates, audit, states, selection.higher_is_better)
+                audit["replay_overlap"] = replay_overlap(parent, candidates, states)
             if comparer and not candidates:
                 abstained = {c["status"] for c in audit["candidates"]} & {"COLLECT_EVIDENCE", "KEEP_POLICY"}
                 if abstained:

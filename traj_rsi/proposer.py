@@ -903,6 +903,8 @@ def propose_with_llm(
                         repairable = issue.startswith(("Unknown evidence IDs", "Supply nonempty evidence_ids"))
                     else:
                         review["shared_evidence_ids"] = sorted(set(parsed["evidence_ids"]) & set(parsed["counterexample_ids"]))
+                        from .policy_evidence import seed_support
+                        review["seed_support"] = seed_support(parsed, policy_evidence)
                         from .policy_replay import expectations
                         try:
                             predictions = expectations(parsed, visible_ids, policy_evidence["parameter_space"]["tunable"],
@@ -987,16 +989,18 @@ def propose_with_llm(
                                     context={**(llm_context or {}), "kind": "policy_revision", "attempt": 1})
 
                             preview, revision = revise(
-                                parent, preview, parsed, predictions, suite, role,
+                                parent, preview, dict(parsed, seed_support=review["seed_support"]), predictions, suite, role,
                                 replay_cohort,
                                 visible_ids, tried_fps | round_fps, max_policy_edits, request_revision,
                                 limits, policy_evidence["parameter_space"], search_states, round_candidates)
                             review["execution_review"] = revision
                             if set(revision["final"]["issues"]) & {"low_effect", "reference_idle", "reference_duplicate"}:
-                                review.update(status="screened_out", reason="No distinct Reference intervention after review.")
+                                review.update(status="screened_out", reason="Failed pre-training evidence or replay checks: "
+                                              + ", ".join(revision["final"]["issues"]))
                                 return None
-                            revision_feedback = dict(execution_expectations=predictions,
-                                execution_review={k: revision[k] for k in ("selected", "issues", "reason", "final")})
+                            revision_feedback = dict(seed_support=review["seed_support"], execution_expectations=predictions,
+                                execution_review={k: revision[k] for k in ("selected", "issues", "reason", "final",
+                                                                          "partial", "resolved") if k in revision})
                             if revision["selected"] == "revised":
                                 merged_data = preview.model_dump()
                                 rationale += " Revision: " + revision["reason"]

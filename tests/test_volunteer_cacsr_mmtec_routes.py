@@ -310,7 +310,8 @@ def test_volunteer_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
     sequence.verify(root, evolve)
     assert sequence.held_out_file("VOLUNTEER", "foursquare") == "test.csv"
     from traj_rsi.evolution import pilot_suite
-    assert evolve.budget.sample_users == pilot_suite(evolve, 1).budget.sample_users == 1000
+    assert evolve.budget.sample_users == 1000
+    assert pilot_suite(evolve, 1).budget.sample_users == 250
     args.sample_users = 500
     diagnosis, selection, final = prepare_suites(args, task)
     assert diagnosis.budget.sample_users == selection.budget.sample_users == 500

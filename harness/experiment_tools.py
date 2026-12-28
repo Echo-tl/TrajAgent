@@ -115,13 +115,15 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
         error = None
         if not changes:
             error = "po_no_change"
-        elif bundle and legal_config(state.po_rule_state, config):
+        elif bundle and legal_config(state.po_rule_state, config) and (
+                not decision.get("step_size") or valid_edit(decision["allowed"], changes, decision.get("requirements"))):
             state.trace("memory_bundle_used", experience_id=bundle, effective_changes=changes, limit=limit)
         elif "allowed" in decision and (not valid_edit(decision["allowed"], changes, decision.get("requirements"))
                                         or not legal_config(state.po_rule_state, config)):
             state.trace("rule_violation", rule_id=decision["rule_id"], effective_changes=changes)
             return ToolResult(ok=False, error_type="po_rule_violation",
-                              summary="Follow po_decision.allowed, requirements and the model's joint constraints.")
+                              summary=f"Rule {decision['rule_id']} requires step_size={decision.get('step_size', 'llm_decide')}. "
+                                      f"Correct the edit using po_decision.allowed and joint requirements: {decision['allowed']}")
         elif limit is not None and len(changes) > limit:
             error = "po_change_limit"
         state.trace("po_proposal_check", parent_exp_id=parent.exp_id, effective_changes=changes,

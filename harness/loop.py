@@ -148,7 +148,7 @@ class UnifiedAgentLoop:
         trigger = (matched or before.problem_type) if injected else None
         if context:
             from .search_space import memory_bundles
-            bundles = memory_bundles(items, rule_state, parent_id, decision["limit"])
+            bundles = memory_bundles(items, rule_state, parent_id, decision["limit"], decision)
             if bundles:
                 decision["memory_bundles"] = bundles
             if turn == 1:
@@ -167,6 +167,7 @@ class UnifiedAgentLoop:
                     trial["run_id"] = "current"
         self.state.trace("working_memory", turn=turn, snapshot=before.model_dump(mode="json"))
         self.state.trace("experience_retrieval", turn=turn, enabled=enabled, snapshot_id=before.snapshot_id,
+                         applicable_ids=audit.get("applicable_ids", []),
                          trigger=trigger, token_budget=EXPERIENCE_TOKEN_BUDGET,
                          estimated_tokens=EXPERIENCE_TOKEN_BUDGET - remaining_tokens,
                          items=[entry.model_dump(mode="json") for entry in retrieved],
@@ -197,6 +198,9 @@ class UnifiedAgentLoop:
                                 del fields[key]
                             elif "choices" in decision["allowed"][key]:
                                 fields[key] = {"enum": decision["allowed"][key]["choices"]}
+                            elif "ge" in decision["allowed"][key]:
+                                bounds = decision["allowed"][key]
+                                fields[key] = {"allOf": [fields[key], {"minimum": bounds["ge"], "maximum": bounds["le"]}]}
                     elif decision["parent_mode"] == "best_overall":
                         tool["description"] += " Apply overrides on top of the best configuration."
         if injected:
@@ -289,6 +293,10 @@ class UnifiedAgentLoop:
                              validation=trial.validation_score)
         links = [experience_feedback(entry, trial, entry.experience_id in reported, parent_changes)
                  for entry in injected]
+        if parent_changes is not None and links:
+            from .experience import credit_matches, digest
+            actual_parent = read_model_config(self.state.root, records.get(trial.parent_exp_id))
+            credit_matches(links, digest(actual_parent) if actual_parent is not None else None)
         self.state.trace("experience_feedback", turn=turn, snapshot_id=before.snapshot_id, exp_id=exp_id,
                          learned_experience_id=learned.experience_id if learned else None,
                          validation=trial.validation_score if trial else None,

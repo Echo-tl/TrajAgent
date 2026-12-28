@@ -145,7 +145,8 @@ def compact_feedback(reports):
             item["execution_review"] = dict(selected=review["selected"], issues=review["issues"],
                 reason=review["reason"][:300], unresolved=final["issues"], expectations=final["expectations"],
                 summary=final["summary"], normal_compatibility=final.get("normal_compatibility", {}),
-                reference=final.get("reference"))
+                reference=final.get("reference"), partial=review.get("partial", False),
+                resolved=review.get("resolved", []))
         for stage in ("competition", "recheck"):
             item[stage] = []
             for pair in report[stage]:
