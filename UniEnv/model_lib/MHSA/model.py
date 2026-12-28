@@ -120,9 +120,9 @@ class FullyConnectedHead(nn.Module):
         self.norm = nn.LayerNorm(d_model)
         self.out = nn.Linear(d_model, num_pois)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, select=None) -> torch.Tensor:
         h = self.norm(x + self.dropout(self.act(self.fc1(x))))
-        return self.out(h)
+        return self.out(h if select is None else h[select])
 
 
 class MHSAModel(nn.Module):
@@ -191,8 +191,10 @@ class MHSAModel(nn.Module):
         cat_seq: torch.Tensor,
         dur_seq: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
+        select=None,
     ) -> torch.Tensor:
+        """Score every position, or only those picked by `select` (a boolean mask or an index tuple)."""
         x = self.embedding(loc_seq, user_idx, time_slot, weekday, cat_seq, dur_seq=dur_seq)
         causal_mask = self._causal_mask(loc_seq.size(1), loc_seq.device)
         encoded = self.encoder(x, mask=causal_mask, src_key_padding_mask=padding_mask)
-        return self.head(encoded)
+        return self.head(encoded, select)

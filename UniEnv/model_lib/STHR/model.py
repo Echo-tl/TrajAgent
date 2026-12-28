@@ -33,31 +33,34 @@ class LocalLinkGraphAttention(nn.Module):
         self.dropout = nn.Dropout(dropout)
         self.norm = nn.LayerNorm(out_dim)
 
-    def forward(
+    def fuse(self, h_self: torch.Tensor, agg: torch.Tensor) -> torch.Tensor:
+        return self.norm(h_self + self.dropout(agg))
+
+    def attend(
         self,
         self_feat: torch.Tensor,
         nbr_feat: torch.Tensor,
         nbr_mask: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
-            self_feat: (B, L, in_dim)
-            nbr_feat: (B, L, K, in_dim)
-            nbr_mask: (B, L, K) bool, True for valid neighbor
+            self_feat: (M, in_dim), one row per road link
+            nbr_feat: (M, K, in_dim)
+            nbr_mask: (M, K) bool, True for valid neighbor
         Returns:
-            (B, L, out_dim)
+            Projected links and neighbor messages, both (M, out_dim) and free of dropout
         """
-        h_self = self.proj_self(self_feat)  # (B, L, D)
-        h_nbr = self.proj_nbr(nbr_feat)  # (B, L, K, D)
-        h_self_exp = h_self.unsqueeze(2).expand_as(h_nbr)
+        h_self = self.proj_self(self_feat)  # (M, D)
+        h_nbr = self.proj_nbr(nbr_feat)  # (M, K, D)
+        h_self_exp = h_self.unsqueeze(1).expand_as(h_nbr)
         logits = F.leaky_relu(self.attn_vec(torch.cat([h_self_exp, h_nbr], dim=-1)).squeeze(-1), 0.2)
         has_nbr = nbr_mask.any(dim=-1, keepdim=True)
         safe_mask = torch.where(has_nbr, nbr_mask, torch.ones_like(nbr_mask))
         logits = logits.masked_fill(~safe_mask, -1e9)
         alpha = torch.softmax(logits, dim=-1)
         alpha = alpha * nbr_mask.to(alpha.dtype)
-        agg = torch.sum(alpha.unsqueeze(-1) * h_nbr, dim=2)
-        return self.norm(h_self + self.dropout(agg))
+        agg = torch.sum(alpha.unsqueeze(-1) * h_nbr, dim=1)
+        return h_self, agg
 
 
 class TemporalDynamicEncoder(nn.Module):
@@ -92,22 +95,21 @@ class TemporalDynamicEncoder(nn.Module):
     def forward(self, speed_hist: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            speed_hist: (B, L, T, hist_bins)
+            speed_hist: (N, T, hist_bins), one row per visited link
         Returns:
-            (B, L, hidden_size) summary of recent traffic dynamics for each link.
+            (N, hidden_size) summary of recent traffic dynamics for each link.
         """
-        bs, seq_len, slots, bins = speed_hist.shape
-        x = self.in_proj(speed_hist.reshape(bs * seq_len, slots, bins))  # (N, T, H)
-        q = self.q_proj(x).view(bs * seq_len, slots, self.num_heads, self.head_k).transpose(1, 2)
-        k = self.k_proj(x).view(bs * seq_len, slots, self.num_heads, self.head_k).transpose(1, 2)
-        v = self.v_proj(x).view(bs * seq_len, slots, self.num_heads, self.head_v).transpose(1, 2)
+        count, slots, _ = speed_hist.shape
+        x = self.in_proj(speed_hist)  # (N, T, H)
+        q = self.q_proj(x).view(count, slots, self.num_heads, self.head_k).transpose(1, 2)
+        k = self.k_proj(x).view(count, slots, self.num_heads, self.head_k).transpose(1, 2)
+        v = self.v_proj(x).view(count, slots, self.num_heads, self.head_v).transpose(1, 2)
         scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_k)
         attn = self.dropout(torch.softmax(scores, dim=-1))
-        ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bs * seq_len, slots, -1)
+        ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(count, slots, -1)
         out = self.norm(x + self.dropout(self.out_proj(ctx)))
         # Pool most recent and mean temporal states
-        summary = 0.5 * out[:, -1, :] + 0.5 * out.mean(dim=1)
-        return summary.view(bs, seq_len, -1)
+        return 0.5 * out[:, -1, :] + 0.5 * out.mean(dim=1)
 
 
 class STHRModel(nn.Module):
@@ -193,15 +195,17 @@ class STHRModel(nn.Module):
         x = torch.cat([self.link_emb(link_ids), self.highway_emb(highway_ids), link_static], dim=-1)
         return self.static_proj(x)
 
+    def _spatial_table(self, graph) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode every road link once. The result does not depend on the journey, so visits just look it up."""
+        ids = torch.arange(self.num_links + 1, device=graph["nbr_ids"].device)
+        static = self._encode_static_links(ids, graph["highway_ids"], graph["link_static"])
+        nbr_ids = graph["nbr_ids"]
+        return self.lcg_attn.attend(static, static[nbr_ids], nbr_ids != 0)
+
     def forward(
         self,
         link_ids: torch.Tensor,
-        highway_ids: torch.Tensor,
-        link_static: torch.Tensor,
-        nbr_ids: torch.Tensor,
-        nbr_highways: torch.Tensor,
-        nbr_static: torch.Tensor,
-        nbr_mask: torch.Tensor,
+        graph: dict,
         speed_hist: torch.Tensor,
         day_of_week: torch.Tensor,
         time_slot: torch.Tensor,
@@ -210,25 +214,29 @@ class STHRModel(nn.Module):
         route_count_norm: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
+        Args:
+            link_ids: (B, L) padded routes
+            graph: per-link tables `highway_ids`, `link_static` and `nbr_ids`
+            speed_hist: (N, T, hist_bins) for the N valid positions of `route_mask`, in row-major order
         Returns:
             total_time_pred: (B,) estimated total route travel time (normalized or seconds)
             link_sum_pred: (B,) sum of per-link estimated times for auxiliary Stage-1 supervision
         """
-        bs, seq_len = link_ids.shape
-        self_static = self._encode_static_links(link_ids, highway_ids, link_static)
-        nbr_feat = self._encode_static_links(nbr_ids, nbr_highways, nbr_static)
-        spatial_h = self.lcg_attn(self_static, nbr_feat, nbr_mask)
-
+        # Stage 1 runs on visited links only. Padding is most of a batch and never affects the output.
+        visited = link_ids[route_mask]
+        row = route_mask.nonzero(as_tuple=True)[0]
+        h_self, message = self._spatial_table(graph)
+        spatial_h = self.lcg_attn.fuse(h_self[visited], message[visited])
         dynamic_h = self.dynamic_encoder(speed_hist)
 
         d_emb = self.day_emb(day_of_week)  # (B, day_dim)
         t_emb = self.time_emb(time_slot)   # (B, time_dim)
-        d_exp = d_emb.unsqueeze(1).expand(-1, seq_len, -1)
-        t_exp = t_emb.unsqueeze(1).expand(-1, seq_len, -1)
-
-        link_h = self.link_fuse(torch.cat([spatial_h, dynamic_h, d_exp, t_exp], dim=-1))
-        # Stage 1: positive per-link travel time estimate summed across valid links
-        per_link_time = F.softplus(self.link_time_head(link_h).squeeze(-1)) * route_mask.to(link_h.dtype)
+        visit_h = self.link_fuse(torch.cat([spatial_h, dynamic_h, d_emb[row], t_emb[row]], dim=-1))
+        link_h = visit_h.new_zeros(*link_ids.shape, visit_h.size(-1))
+        link_h[route_mask] = visit_h
+        # Positive per-link travel time estimate summed across valid links
+        per_link_time = visit_h.new_zeros(link_ids.shape)
+        per_link_time[route_mask] = F.softplus(self.link_time_head(visit_h).squeeze(-1))
         link_sum_pred = per_link_time.sum(dim=1)
 
         # Stage 2: route-level sequence self-attention + attention pooling

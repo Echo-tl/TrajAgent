@@ -26,13 +26,13 @@ def parse_timestamp(timestamp: str) -> Tuple[float, int, int]:
     return dt.timestamp(), slot, dt.weekday()
 
 
-def haversine_km(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
-    r_lat1, r_lon1 = math.radians(lat1), math.radians(lon1)
-    r_lat2, r_lon2 = math.radians(lat2), math.radians(lon2)
-    dlat = r_lat2 - r_lat1
-    dlon = r_lon2 - r_lon1
-    a = math.sin(dlat / 2.0) ** 2 + math.cos(r_lat1) * math.cos(r_lat2) * math.sin(dlon / 2.0) ** 2
-    return 12742.0 * math.asin(math.sqrt(min(1.0, max(0.0, a))))
+def haversine_km(lon1, lat1, lon2, lat2):
+    """Great-circle distance of scalars or arrays, in degrees."""
+    r_lat1, r_lon1 = np.radians(lat1), np.radians(lon1)
+    r_lat2, r_lon2 = np.radians(lat2), np.radians(lon2)
+    a = (np.sin((r_lat2 - r_lat1) / 2.0) ** 2
+         + np.cos(r_lat1) * np.cos(r_lat2) * np.sin((r_lon2 - r_lon1) / 2.0) ** 2)
+    return 12742.0 * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
 
 
 def read_validation_users(path: Path) -> List[int]:
@@ -264,30 +264,23 @@ def _extract_distributions(
     num_grid_cells: int,
     num_cats: int,
 ) -> Dict[str, np.ndarray]:
-    grid_hist = np.zeros(num_grid_cells, dtype=np.float64)
-    time_hist = np.zeros(TIME_SLOTS, dtype=np.float64)
-    cat_hist = np.zeros(num_cats + 1, dtype=np.float64)
-    intervals = []
-    distances = []
+    lengths = np.array([len(item[0]) for item in sequences], dtype=np.int64)
+    locs = np.concatenate([np.asarray(item[0], dtype=np.int64) for item in sequences])
+    slots = np.concatenate([np.asarray(item[1], dtype=np.int64) for item in sequences])
+    log_deltas = np.concatenate([np.asarray(item[2], dtype=np.float64) for item in sequences])
+    known = (locs >= 1) & (locs < len(poi_grid))
+    grid_hist = np.bincount(poi_grid[locs[known]], minlength=num_grid_cells).astype(np.float64)
+    cat_hist = np.bincount(poi2cat[locs[known]], minlength=num_cats + 1).astype(np.float64)
+    time_hist = np.bincount(slots % TIME_SLOTS, minlength=TIME_SLOTS).astype(np.float64)
 
-    for locs, slots, log_deltas in sequences:
-        for loc, slot in zip(locs, slots):
-            if 1 <= loc < len(poi_grid):
-                grid_hist[poi_grid[loc]] += 1.0
-                cat_hist[poi2cat[loc]] += 1.0
-            time_hist[int(slot) % TIME_SLOTS] += 1.0
-        for ld in log_deltas[1:]:
-            intervals.append(max(0.0, math.expm1(float(ld))))
-        for u, v in zip(locs[:-1], locs[1:]):
-            if 1 <= u < len(poi_coords) and 1 <= v < len(poi_coords):
-                distances.append(
-                    haversine_km(
-                        float(poi_coords[u, 0]),
-                        float(poi_coords[u, 1]),
-                        float(poi_coords[v, 0]),
-                        float(poi_coords[v, 1]),
-                    )
-                )
+    # Steps that continue a sequence, i.e. every position except each sequence's first.
+    later = np.ones(len(locs), dtype=bool)
+    later[np.cumsum(lengths) - lengths] = False
+    later = np.flatnonzero(later)
+    intervals = np.maximum(0.0, np.expm1(log_deltas[later]))
+    later = later[known[later] & known[later - 1]]
+    start, end = (poi_coords[locs[i]].astype(np.float64) for i in (later - 1, later))
+    distances = haversine_km(start[:, 0], start[:, 1], end[:, 0], end[:, 1])
 
     int_hist, _ = np.histogram(intervals, bins=INTERVAL_EDGES_MIN)
     dist_hist, _ = np.histogram(distances, bins=DISTANCE_EDGES_KM)
@@ -300,20 +293,22 @@ def _extract_distributions(
     }
 
 
+def real_distributions(real_sequences, state) -> Dict[str, np.ndarray]:
+    return _extract_distributions(real_sequences, state["poi_grid"], state["poi_coords"], state["poi2cat"],
+                                  state["num_grid_cells"], state["num_cats"])
+
+
 def compute_jsd_metrics(
     real_sequences: Sequence[Tuple[Sequence[int], Sequence[int], Sequence[float]]],
     gen_sequences: Sequence[Tuple[Sequence[int], Sequence[int], Sequence[float]]],
     state: Dict[str, object],
+    real_dist: Optional[Dict[str, np.ndarray]] = None,
 ) -> Dict[str, float]:
-    """Compare real vs generated activity trajectories with identical binning and normalization."""
-    real_dist = _extract_distributions(
-        real_sequences,
-        state["poi_grid"],
-        state["poi_coords"],
-        state["poi2cat"],
-        state["num_grid_cells"],
-        state["num_cats"],
-    )
+    """Compare real vs generated activity trajectories with identical binning and normalization.
+
+    Pass real_dist from real_distributions to avoid recounting the same real trajectories."""
+    if real_dist is None:
+        real_dist = real_distributions(real_sequences, state)
     gen_dist = _extract_distributions(
         gen_sequences,
         state["poi_grid"],

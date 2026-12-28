@@ -144,8 +144,11 @@ class VOLUNTEERModel(nn.Module):
         cats: torch.Tensor,
         log_deltas: torch.Tensor,
         pad_mask: torch.Tensor,
+        select: torch.Tensor = None,
     ):
         """
+        With `select`, a (B, L-1) boolean mask, the heads score only those steps and return them flattened.
+
         Args:
             locs: (B, L) full session locations (1..num_pois, 0=pad)
             pad_mask: (B, L) bool True at pad positions
@@ -177,12 +180,14 @@ class VOLUNTEERModel(nn.Module):
         h0 = torch.tanh(self.dec_init(torch.cat([z_u, z_t], dim=-1))).unsqueeze(0)
         dec_out, _ = self.decoder_rnn(dec_in, h0)
         dec_out = self.dec_drop(dec_out)
+        if select is not None:
+            dec_out = dec_out[select]
 
         loc_logits = self.loc_head(dec_out)
         cat_logits = self.cat_head(dec_out)
         tpp_params = self.tpp_head(dec_out)
-        tpp_mu = F.softplus(tpp_params[:, :, 0])
-        tpp_logstd = tpp_params[:, :, 1].clamp(-2.5, 1.5)
+        tpp_mu = F.softplus(tpp_params[..., 0])
+        tpp_logstd = tpp_params[..., 1].clamp(-2.5, 1.5)
 
         kl_loss = self._kl_normal(mu_u, logvar_u) + self._kl_normal(mu_t, logvar_t)
         return loc_logits, cat_logits, tpp_mu, tpp_logstd, kl_loss

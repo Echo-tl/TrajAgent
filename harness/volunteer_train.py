@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from .sequence_train import save, step
-from .volunteer_data import select_training_users, build_training_state, compute_jsd_metrics, encode_sessions, read_sessions
+from .volunteer_data import select_training_users, build_training_state, compute_jsd_metrics, encode_sessions, read_sessions, real_distributions
 
 
 def _load_volunteer_module():
@@ -29,6 +29,7 @@ class VOLUNTEERTensors:
 
     def __init__(self, sessions, device):
         self.raw = sessions
+        self.real_dist = None  # Counted on first use. The real trajectories never change between epochs.
         self.lengths = [len(item[1]) for item in sessions]
         shape = (len(sessions), max(self.lengths, default=0))
         row = np.repeat(np.arange(len(sessions)), self.lengths)
@@ -142,12 +143,15 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         step_count = 0
         for indices in DataLoader(range(len(sessions_tensors.lengths)), batch_size=eval_batch_size, collate_fn=list):
             users, locs, slots, days, cats, log_dts, pad_mask, _ = sessions_tensors.batch(indices)
-            loc_logits, _, _, _, _ = model(users, user_profiles[users], locs, slots, days, cats, log_dts, pad_mask)
             targets = locs[:, 1:]
             valid = targets != 0
-            if valid.any():
-                nll_sum += F.cross_entropy(loc_logits[valid], targets[valid], reduction="sum").item()
-                step_count += int(valid.sum().item())
+            loc_logits, _, _, _, _ = model(
+                users, user_profiles[users], locs, slots, days, cats, log_dts, pad_mask, select=valid
+            )
+            targets = targets[valid]
+            if len(targets):
+                nll_sum += F.cross_entropy(loc_logits, targets, reduction="sum").item()
+                step_count += len(targets)
 
         # Deterministic synthetic generation conditioned strictly on train-only user start/length pools
         rng = np.random.default_rng(eval_seed)
@@ -193,8 +197,10 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
                         )
                     )
 
-        real_sequences = [(item[1], item[2], item[5]) for item in sessions_tensors.raw]
-        metrics = compute_jsd_metrics(real_sequences, gen_sequences, state)
+        if sessions_tensors.real_dist is None:
+            real_sequences = [(item[1], item[2], item[5]) for item in sessions_tensors.raw]
+            sessions_tensors.real_dist = real_distributions(real_sequences, state)
+        metrics = compute_jsd_metrics((), gen_sequences, state, real_dist=sessions_tensors.real_dist)
         metrics["NLL"] = nll_sum / max(1, step_count)
         return metrics
 
@@ -209,7 +215,8 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         return evaluate(val_tensors)
 
     optimizer = torch.optim.Adam(
-        model.parameters(), lr=float(cfg["learning_rate"]), weight_decay=float(cfg["L2"])
+        model.parameters(), lr=float(cfg["learning_rate"]), weight_decay=float(cfg["L2"]),
+        fused=dev.type == "cuda",
     )
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=5, gamma=float(cfg["gamma"]))
 
@@ -228,20 +235,15 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         kl_weight = min(1.0, (epoch + 1) / 5.0) * 0.01
         for indices in train_loader:
             users, locs, slots, days, cats, log_dts, pad_mask, _ = train_tensors.batch(indices)
+            # Location logits dominate the cost and padding never enters the loss. Every session has a next visit.
+            valid = locs[:, 1:] != 0
             loc_logits, cat_logits, tpp_mu, tpp_logstd, kl_loss = model(
-                users, user_profiles[users], locs, slots, days, cats, log_dts, pad_mask
+                users, user_profiles[users], locs, slots, days, cats, log_dts, pad_mask, select=valid
             )
-            target_locs = locs[:, 1:]
-            target_cats = cats[:, 1:]
-            target_dts = log_dts[:, 1:]
-            valid = target_locs != 0
-            if not valid.any():
-                continue
-
-            loss_loc = F.cross_entropy(loc_logits[valid], target_locs[valid])
-            loss_cat = F.cross_entropy(cat_logits[valid], target_cats[valid])
-            var = torch.exp(2.0 * tpp_logstd[valid]).clamp_min(1e-4)
-            loss_tpp = 0.5 * ((target_dts[valid] - tpp_mu[valid]).pow(2) / var + 2.0 * tpp_logstd[valid]).mean()
+            loss_loc = F.cross_entropy(loc_logits, locs[:, 1:][valid])
+            loss_cat = F.cross_entropy(cat_logits, cats[:, 1:][valid])
+            var = torch.exp(2.0 * tpp_logstd).clamp_min(1e-4)
+            loss_tpp = 0.5 * ((log_dts[:, 1:][valid] - tpp_mu).pow(2) / var + 2.0 * tpp_logstd).mean()
             loss = loss_loc + poi_weight * loss_cat + 0.1 * loss_tpp + kl_weight * kl_loss
 
             if not torch.isfinite(loss):

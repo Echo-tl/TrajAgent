@@ -114,13 +114,15 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             raise ValueError("MHSA evaluation split has zero valid samples.")
         top_k = min(10, vocab["num_pois"])
         results = []
-        for indices in DataLoader(range(total), batch_size=batch_size, collate_fn=list):
+        # Scoring does not depend on the batch size, so small training batches need not slow it down.
+        for indices in DataLoader(range(total), batch_size=max(batch_size, 256), collate_fn=list):
             user_idx, in_loc, in_slot, in_weekday, in_cat, in_dur, out_loc, pad_mask, last_pos = sessions.batch(indices)
-            logits = model(
-                in_loc, user_idx, in_slot, in_weekday, in_cat, dur_seq=in_dur, padding_mask=pad_mask
-            )
             b_idx = torch.arange(len(indices), device=dev)
-            last_logits = logits[b_idx, last_pos]
+            # Only the last visit is scored, so skip the location logits of the others.
+            last_logits = model(
+                in_loc, user_idx, in_slot, in_weekday, in_cat, dur_seq=in_dur, padding_mask=pad_mask,
+                select=(b_idx, last_pos),
+            )
             if unk_loc_idx is not None:
                 # Never award credit for predicting the <UNK_LOC> bucket.
                 last_logits = last_logits.clone()
@@ -184,13 +186,14 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         model.train()
         for indices in train_loader:
             user_idx, in_loc, in_slot, in_weekday, in_cat, in_dur, out_loc, pad_mask, _ = train_tensors.batch(indices)
-            logits = model(
-                in_loc, user_idx, in_slot, in_weekday, in_cat, dur_seq=in_dur, padding_mask=pad_mask
-            )
-            targets = out_loc.reshape(-1)
+            # Location logits dominate the cost. Padding and unknown targets never enter the loss.
+            scored = ~pad_mask
             if unk_loc_idx is not None:
-                targets = torch.where(targets == unk_loc_idx, torch.full_like(targets, -1), targets)
-            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets, ignore_index=-1)
+                scored &= out_loc != unk_loc_idx
+            logits = model(
+                in_loc, user_idx, in_slot, in_weekday, in_cat, dur_seq=in_dur, padding_mask=pad_mask, select=scored
+            )
+            loss = F.cross_entropy(logits, out_loc[scored])
             step(optimizer, loss)
 
         metrics = evaluate(val_tensors)

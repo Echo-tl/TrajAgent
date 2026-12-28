@@ -68,32 +68,19 @@ def _build_device_tables(state, device):
     }
 
 
-def _lookup_batch_features(links, slots, tables):
-    """Vectorized LCG neighbor and past-12-slot speed histogram lookup."""
-    highway_ids = tables["highway_ids"][links]               # (B, L)
-    link_static = tables["link_static"][links]               # (B, L, 5)
-    nbr_ids = tables["nbr_ids"][links]                       # (B, L, K)
-    nbr_highways = tables["highway_ids"][nbr_ids]            # (B, L, K)
-    nbr_static = tables["link_static"][nbr_ids]              # (B, L, K, 5)
-    nbr_mask = nbr_ids != 0                                  # (B, L, K)
+def _lookup_speed_history(links, slots, mask, tables):
+    """Past-12-slot speed histograms of the N visited links in a batch: (N, T, HIST_BINS)."""
+    visited = links[mask]
+    row = mask.nonzero(as_tuple=True)[0]
+    # Past PRE_SLOT_NUM 5-minute slots: (N, T)
+    past_slots = ((slots.unsqueeze(1) + tables["slot_offsets"].unsqueeze(0)) % SLOTS_PER_DAY)[row]
+    past_coarse = past_slots // 6
 
-    # Past PRE_SLOT_NUM 5-minute slots: (B, T)
-    past_slots = (slots.unsqueeze(1) + tables["slot_offsets"].unsqueeze(0)) % SLOTS_PER_DAY
-    past_coarse = past_slots // 6                            # (B, T)
-
-    # Highway 5-min dynamic histogram: (B, L, T, HIST_BINS)
-    hw_exp = highway_ids.unsqueeze(-1).expand(-1, -1, PRE_SLOT_NUM)
-    slots_exp = past_slots.unsqueeze(1).expand(-1, links.size(1), -1)
-    hw_h = tables["hw_hist"][hw_exp, slots_exp]
-
-    # Link 30-min empirical histogram blended with highway dynamic curve
-    links_exp = links.unsqueeze(-1).expand(-1, -1, PRE_SLOT_NUM)
-    coarse_exp = past_coarse.unsqueeze(1).expand(-1, links.size(1), -1)
-    link_h = tables["link_hist"][links_exp, coarse_exp].to(hw_h.dtype)
-    w = tables["link_obs_weight"][links_exp, coarse_exp].to(hw_h.dtype)
-    speed_hist = w * link_h + (1.0 - w) * hw_h
-
-    return highway_ids, link_static, nbr_ids, nbr_highways, nbr_static, nbr_mask, speed_hist
+    # Link 30-min empirical histogram blended with highway 5-min dynamic curve
+    hw_h = tables["hw_hist"][tables["highway_ids"][visited].unsqueeze(1), past_slots]
+    link_h = tables["link_hist"][visited.unsqueeze(1), past_coarse].to(hw_h.dtype)
+    w = tables["link_obs_weight"][visited.unsqueeze(1), past_coarse].to(hw_h.dtype)
+    return w * link_h + (1.0 - w) * hw_h
 
 
 def train(data, cfg, device, weights, *, checkpoint=None, final=False):
@@ -149,8 +136,8 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         rel_errors = []
         for indices in DataLoader(range(total), batch_size=batch_size, collate_fn=list):
             links, mask, days, slots, rlen, rcnt, targets = journeys.batch(indices)
-            hw, lstat, nids, nhw, nstat, nmask, shist = _lookup_batch_features(links, slots, tables)
-            pred_min, _ = model(links, hw, lstat, nids, nhw, nstat, nmask, shist, days, slots, mask, rlen, rcnt)
+            shist = _lookup_speed_history(links, slots, mask, tables)
+            pred_min, _ = model(links, tables, shist, days, slots, mask, rlen, rcnt)
             pred_sec = (pred_min * TIME_SCALE_SEC).clamp_min(1.0)
             diff = (pred_sec - targets).abs()
             abs_errors.append(diff.sum())
@@ -186,10 +173,8 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         model.train()
         for indices in train_loader:
             links, mask, days, slots, rlen, rcnt, targets = train_tensors.batch(indices)
-            hw, lstat, nids, nhw, nstat, nmask, shist = _lookup_batch_features(links, slots, tables)
-            pred_min, link_sum_min = model(
-                links, hw, lstat, nids, nhw, nstat, nmask, shist, days, slots, mask, rlen, rcnt
-            )
+            shist = _lookup_speed_history(links, slots, mask, tables)
+            pred_min, link_sum_min = model(links, tables, shist, days, slots, mask, rlen, rcnt)
             target_min = targets / TIME_SCALE_SEC
             loss_route = F.smooth_l1_loss(pred_min, target_min, beta=1.0)
             loss_link = F.smooth_l1_loss(link_sum_min, target_min, beta=1.0)
