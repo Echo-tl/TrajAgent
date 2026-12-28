@@ -103,3 +103,19 @@ def test_pool_shares_po_and_baseline_and_never_used_for_test(tmp_path, monkeypat
     assert not run(final, final.cases[0])["baseline_reused"]
     args.baseline_pool = BaselinePool()
     assert not run(suite, suite.cases[0])["baseline_reused"]
+
+
+def test_run_local_cohorts_are_compared_by_content(tmp_path):
+    from harness.shared_baseline import data_digest
+    (tmp_path / "val.csv").write_text("v")
+    def run(name, rows, **changes):
+        folder = tmp_path / name / "artifacts"
+        folder.mkdir(parents=True)
+        (folder / "train_subset.csv").write_text(rows)
+        write_json(folder / "splits.json", {"validation_ids": [1], **changes, "files": {
+            "train": str(folder / "train_subset.csv"), "val": str(tmp_path / "val.csv")}})
+        return data_digest(folder / "splits.json")
+    first = run("a", "x")
+    assert run("b", "x") == first
+    assert run("c", "y") != first
+    assert run("d", "x", validation_ids=[2]) != first
