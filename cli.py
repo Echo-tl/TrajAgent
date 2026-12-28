@@ -98,6 +98,8 @@ def main(argv=None):
                         help="JSON list of control policies. Tests the comparison itself, then exits without evolving.")
     evolve.add_argument("--rounds", type=int, choices=range(1, 21), help="CRR defaults to and caps at 3 rounds. Other modes default to 2.")
     evolve.add_argument("--pilot", action="store_true", help="One epoch for user, recovery and event tasks. MulT-TTE Porto uses 1024 training rows for two epochs.")
+    evolve.add_argument("--fixed-optimizer-updates", type=int,
+                        help="MHSA control: exact optimizer updates per trial, including baseline and final arms.")
     evolve.add_argument("--search-turns", type=int, choices=range(1, 21),
                         help="Formal PO turns per case for sequence models and MulT-TTE (default 4).")
     evolve.add_argument("--screen-turns", type=int, choices=range(1, 21),

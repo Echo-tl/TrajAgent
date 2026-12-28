@@ -27,6 +27,11 @@ from harness.budgets import budget_for
 
 
 def comparison_budget(args, suite):
+    updates = getattr(args, "fixed_optimizer_updates", None)
+    if updates is not None:
+        if suite.model != "MHSA" or type(updates) is not int or updates < 1:
+            raise ValueError("--fixed-optimizer-updates requires MHSA and a positive integer.")
+        suite = suite.model_copy(update={"budget": suite.budget.model_copy(update={"fixed_optimizer_updates": updates})})
     cap = getattr(args, "comparison_max_epochs", None)
     patience = getattr(args, "comparison_patience", None)
     if suite.model not in ("TrajBERT", "TrajGPT", "MulT-TTE", "GETNext", "S2TUL", "TrajCL", "MHSA", "STHR", "MM-STGED", "MobilityGPT", "VOLUNTEER", "CACSR", "MMTEC"):
@@ -97,6 +102,8 @@ def prepare_suites(args, task):
     if (turns is not None or screen is not None) and (args.pilot or task.mode != "po"
             or route["backend"] not in ("generation", "recovery", "trajgpt", "getnext", "s2tul", "trajcl", "mhsa", "sthr", "mmstged", "mobilitygpt", "volunteer", "cacsr", "mmtec", "travel_time")):
         raise ValueError("Search budget overrides require a formal sequence or MulT-TTE PO study.")
+    if getattr(args, "fixed_optimizer_updates", None) is not None and task.model != "MHSA":
+        raise ValueError("--fixed-optimizer-updates is supported only for MHSA.")
     user_count = getattr(args, "sample_users", None)
     if user_count is not None and task.model != "VOLUNTEER":
         raise ValueError("--sample-users during evolution requires VOLUNTEER.")
@@ -304,7 +311,7 @@ def run_workflow(args):
     options = argparse.Namespace(
         suite=suite_paths["diagnosis"], backend="real", data_root=args.data_root,
         gpu_id=args.gpu_id, version=parent.policy_version, mock_fault=None, llm_model=args.llm_model,
-        llm_base_url=args.llm_base_url, experience_retrieval=True, distilled_experiences=prior,
+        llm_base_url=args.llm_base_url, trajectory_policy=v1, experience_retrieval=True, distilled_experiences=prior,
         compare_to=None, output_dir=output / "diagnosis", save_weights=args.save_weights,
         baseline_pool=BaselinePool() if comparison == "crr" else None, parallel=parallel)
     report, directory = evaluate_suite(options, parent)

@@ -172,7 +172,7 @@ def evaluate(args):
             suite=folder / "final_suite.json", backend="real", data_root=args.data_root,
             gpu_id=protocol["device"], version=policy.policy_version, mock_fault=None,
             llm_model=suite.llm_model, llm_base_url=args.llm_base_url,
-            experience_retrieval=plan[arm].get("experience_retrieval", True),
+            trajectory_policy=v1, experience_retrieval=plan[arm].get("experience_retrieval", True),
             distilled_experiences=None if v1 and arm in ("A", "B") else memory,
             compare_to=None, output_dir=output / arm, save_weights=True, sealed_final=True)
         report, directory = evaluate_suite(options, policy)
@@ -183,12 +183,23 @@ def evaluate(args):
                 or {c["seed"] for c in cases} != seeds
                 or held_out_hash() != test_hash):
             raise ValueError(f"Invalid final evaluation: {directory}")
+        if v1:
+            if snapshot(memory_key + "_memory") != memories[memory_key]:
+                raise ValueError("Memory changed during final evaluation.")
+            plan[arm]["distilled_injections"] = {
+                str(c["seed"]): sum(len(ctx.get("selected_ids", [])) for ctx in c.get("policy_contexts", []))
+                for c in cases}
         scores[arm] = {c["seed"]: c["test_metrics"] for c in cases}
     for arm, original in reused.items():
         scores[arm] = scores[original]
+        if v1:
+            plan[arm]["distilled_injections"] = plan[original]["distilled_injections"]
     if ablation:
         summary = ablation_summary(scores, suite)
         summary["arms"] = plan
+        if v1:
+            summary["paired_memory_seeds"] = sorted(seed for seed in seeds if all(
+                plan[arm]["distilled_injections"][str(seed)] for arm in ("C", "D")))
         summary.update(same_policy=same_policy, same_memory_entries=same_memory, reused_arms=reused)
     else:
         summary = summarize(scores) if travel else summarize_sequence(scores, suite)

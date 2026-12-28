@@ -104,6 +104,10 @@ class SequenceBackend:
                             root, dict(os.environ, PYTHONPATH=str(repo), OMP_NUM_THREADS=str(cfg.threads),
                                        MKL_NUM_THREADS=str(cfg.threads), PYTHONUNBUFFERED="1"),
                             paths["log"], train=True)
+        if getattr(cfg, "fixed_optimizer_updates", None) is not None:
+            measured = json.loads((root / "split_info.json").read_text(encoding="utf8"))
+            if measured.get("optimizer_steps") != cfg.fixed_optimizer_updates:
+                raise ValueError("Training did not consume the exact optimizer budget.")
         if getattr(cfg, "calibration", False) or self.validation_only:
             info_path = root / "split_info.json"
             info = json.loads(info_path.read_text(encoding="utf8"))
@@ -246,6 +250,10 @@ class MHSABackend(SequenceBackend):
 
     def model_configuration(self, overrides):
         config = super().model_configuration(overrides)
+        updates = getattr(self.config, "fixed_optimizer_updates", None)
+        if updates is not None:
+            config["fixed_optimizer_updates"] = updates
+            config.pop("early_stopping_patience", None)
         if config["base_emb_size"] % config["nhead"] != 0:
             raise ValueError("base_emb_size must be divisible by nhead.")
         return config

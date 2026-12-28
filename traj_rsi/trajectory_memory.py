@@ -29,7 +29,8 @@ def compact_steps(rows, baseline, sign):
     for row in rows:
         step = {k: row[k] for k in ("stage", "turn", "tool", "effective_changes", "augmentation",
                                     "outcome", "gain") if row[k] is not None}
-        for field in ("step_id", "snapshot_id", "decision_facts", "rule_trace", "fallback_index",
+        for field in ("step_id", "snapshot_id", "parent_config", "parent_training", "trial_config", "trial_training",
+                      "decision_facts", "rule_trace", "fallback_index",
                       "parent_kind", "tool_source", "retrieval_enabled",
                       "reason", "inner_feedback", "outer_feedback", "feedback_consistent", "parent_config_sha256", "parent_augmentation",
                       "rule_id", "skipped_rules", "config_sha256", "validation", "exp_id", "parent_exp_id"):
@@ -71,6 +72,7 @@ def incremental_steps(steps, sign):
                 continue
             if not trained:
                 trained.append(dict(exp_id=step["parent_exp_id"], edits={}, config=step.get("parent_config_sha256"),
+                                    params=step.get("parent_config"), training=step.get("parent_training"),
                                     score=step["validation"] - sign * step["gain"],
                                     inner=(step.get("inner_feedback") or {}).get("parent_validation"),
                                     augmentation=step.get("parent_augmentation")))
@@ -92,6 +94,7 @@ def incremental_steps(steps, sign):
             if other["exp_id"] == step["parent_exp_id"] or not differing(other):
                 continue
             row = dict(step, parent_exp_id=other["exp_id"], parent_config_sha256=other["config"],
+                       parent_config=other["params"], parent_training=other["training"],
                        parent_augmentation=other["augmentation"], gain=sign * (step["validation"] - other["score"]),
                        effective_changes=[dict(parameter=k, before=other["edits"].get(k, base[k]),
                                                after=edits.get(k, base[k]), present_before=True, present_after=True)
@@ -102,6 +105,7 @@ def incremental_steps(steps, sign):
                                              gain=sign * (inner - other["inner"]))
             rows.append(row)
         trained.append(dict(exp_id=step["exp_id"], edits=edits, config=step.get("config_sha256"),
+                            params=step.get("trial_config"), training=step.get("trial_training"),
                             score=step["validation"], inner=inner, augmentation=step.get("augmentation")))
     return rows
 
@@ -375,8 +379,10 @@ class TrajectoryMemory:
                     step.setdefault("parent_exp_id", None)
                     yield dict(step, scope=self.task, suite_purpose="diagnosis", run_id=row["run"],
                                role=row["role"], policy_version=row["policy"], seed=row["seed"],
-                               partition_sha256=row["partition"], protocol_sha256=self.protocol,
+                               partition_sha256=row["partition"], protocol_sha256=self.suite.training_protocol(),
                                single_outer=self.single_outer, epochs=self.suite.budget.epochs,
+                               training_budget=self.suite.budget.model_dump(include={"epochs", "fixed_optimizer_updates",
+                                   "early_stopping_patience", "sample_sequences", "sample_users"}),
                                llm_model=self.suite.llm_model, step_id=f"{step['stage']}:{step['turn']}",
                                outcome="improved" if gain > 0 else "regressed" if gain < 0 else "tied")
 

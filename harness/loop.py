@@ -6,7 +6,7 @@ from .skill_manager import stage_knowledge
 
 from .conditional_policy import resolve, signals
 from .search_rules import apply_rules, snapshot
-from .context import build_context
+from .context import build_context, training_state
 from .diagnostic_context import DiagnosticReport
 from .env_runner import ExecutionError
 from .backend import config_diff, read_model_config
@@ -73,9 +73,13 @@ class UnifiedAgentLoop:
 
     def _memory(self, turn, remaining, error_type, moment="before"):
         state = self.state
-        return working_memory(state.task, state.run_id, state.records, state.stage, turn,
+        memory = working_memory(state.task, state.run_id, state.records, state.stage, turn,
                               state.config.stage_turns, None if remaining == float("inf") else round(max(0, remaining), 3),
                               error_type, state.config.target_validation, moment)
+        best = next((r for r in state.records if r.exp_id == memory.best_exp_id), None)
+        facts = training_state(state.root, best, memory.metric, memory.higher_is_better)
+        return memory.model_copy(update={**facts, "epochs": state.config.epochs,
+                                         "protocol_sha256": state.config.protocol_sha256})
 
     def _sample(self, allowed, messages, tools, turn, remaining, injected, snapshot_id):
         """Ask for the same decision several times and validate each answer without training."""
@@ -121,7 +125,9 @@ class UnifiedAgentLoop:
             parent = next((r for r in self.state.records if r.exp_id == parent_id), None)
             parent_config = read_model_config(self.state.root, parent)
             if parent:
-                before = before.model_copy(update={"parent_exp_id": parent_id, "parent_augmentation": parent.augmentation})
+                parent_state = training_state(self.state.root, parent, before.metric, before.higher_is_better)
+                before = before.model_copy(update={**parent_state, "parent_exp_id": parent_id,
+                                                   "parent_augmentation": parent.augmentation})
             configs = {r.exp_id: read_model_config(self.state.root, r) for r in self.state.records
                        if r.status == "success"}
             best_config = configs.get(before.best_exp_id)
@@ -151,12 +157,13 @@ class UnifiedAgentLoop:
             bundles = memory_bundles(items, rule_state, parent_id, decision["limit"], decision)
             if bundles:
                 decision["memory_bundles"] = bundles
-            if turn == 1:
+            if items:
                 context["bundle_evidence"] = [
-                    {k: item.get(k) for k in ("source", "experience_id", "direction", "evidence_grade", "action")}
+                    {k: item.get(k) for k in ("source", "experience_id", "direction", "evidence_grade", "action", "retrieval_match")}
                     for item in items if item.get("evidence_grade") == "A"]
             context.update(memory_trigger=matched, memory_mode="fixed", ranking_ids={"fixed": ids},
-                           selected_ids=ids, eligible=audit.get("eligible", 0), retrieval_enabled=active,
+                           selected_ids=ids, match_classes=audit.get("match_classes", {}),
+                           eligible=audit.get("eligible", 0), retrieval_enabled=active,
                            repeated=before.repeated_action, error=before.last_error_type)
         retrieval = {"trigger": trigger if injected else None, "items": items}
         # Keep local evidence references stable between equivalent runs.

@@ -22,6 +22,7 @@ class Budget(CheckedModel):
     sample_users: Optional[int] = Field(default=None, ge=1, exclude_if=lambda v: v is None)
     sample_sequences: Optional[int] = Field(default=None, ge=1, exclude_if=lambda v: v is None)
     epochs: int = Field(ge=1)
+    fixed_optimizer_updates: Optional[int] = Field(default=None, strict=True, ge=1, exclude_if=lambda v: v is None)
     early_stopping_patience: Optional[int] = Field(default=None, ge=1, exclude_if=lambda v: v is None)
     stage_turns: int = Field(ge=1, le=20)
     timeout_seconds: Optional[int] = Field(ge=1)
@@ -49,6 +50,8 @@ class Suite(CheckedModel):
 
     @model_validator(mode="after")
     def check_cases(self):
+        if self.budget.fixed_optimizer_updates is not None and self.model != "MHSA":
+            raise ValueError("Fixed optimizer updates require MHSA.")
         if self.screen_turns is not None and self.screen_turns > self.budget.stage_turns:
             raise ValueError("Screening cannot exceed the formal search budget.")
         case_ids = [case.case_id for case in self.cases]
@@ -60,6 +63,13 @@ class Suite(CheckedModel):
                     partitions[case.partition.sha256] != case.partition.user_ids for case in self.cases)):
             raise ValueError("Case IDs and partition/seed pairs must be unique, with disjoint cohorts.")
         return self
+
+    def training_protocol(self):
+        """Compatible training evidence across roles, search seeds and memory snapshots."""
+        return digest_json({**self.model_dump(include={"task", "model", "dataset", "city", "metric_name",
+                                                        "higher_is_better", "data_sha256", "mode"}),
+                            "training": self.budget.model_dump(include={"epochs", "early_stopping_patience",
+                                "fixed_optimizer_updates", "sample_users", "sample_sequences", "threads"})})
 
     def protocol(self):
         # Policy model can be the intervention. All other suite inputs must match.

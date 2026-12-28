@@ -146,6 +146,7 @@ class DistilledExperience(CheckedModel):
 
     def prompt_item(self):
         gains = [item.validation_gain for item in self.supporting_evidence]
+        retrieval = self.usage.get("_retrieval", {})
         direction = "mixed"
         if gains and not self.counterexamples:
             if min(gains) >= 0 and max(gains) > 0:
@@ -154,7 +155,8 @@ class DistilledExperience(CheckedModel):
                 direction = "negative"
         return {
             "experience_id": self.experience_id, "source": "distilled", "rule": self.rule,
-            **({"usage": self.usage} if self.usage else {}),
+            **({"usage": {k: v for k, v in self.usage.items() if k != "_retrieval"}} if self.usage else {}),
+            **({"retrieval_match": retrieval} if retrieval else {}),
             **({"lesson": {k: v for k, v in self.lesson.items() if k != "fingerprint"}} if self.lesson else {}),
             "direction": direction, **self.support_statistics(),
             "evidence_grade": self.evidence_grade, "applicability_type": self.action_type(),
@@ -314,14 +316,32 @@ class ExperienceMemory:
                          entry.scope.metric, entry.scope.higher_is_better) == scope
                      and entry.stage == memory.stage
                      and entry.conditions.get("parent_augmentation") == memory.parent_augmentation]
-
-        if audit is not None:
-            audit["eligible"] = len(distilled)
         parent = parent_config if parent_config is not None else best_config
         parent_hash = digest(parent) if parent is not None else None
 
         def same_parent(entry):
             return parent_hash is not None and entry.conditions.get("parent_config_sha256") == parent_hash
+
+        current_epochs = getattr(memory, "epochs", None)
+        current_protocol = getattr(memory, "protocol_sha256", None)
+
+        def match_class(entry):
+            conditions = entry.conditions
+            for key, current in (("protocol_sha256", current_protocol), ("epochs", current_epochs)):
+                if conditions.get(key) is not None and current is not None and conditions[key] != current:
+                    return "cross_state"
+            complete = (current_protocol is not None and conditions.get("protocol_sha256") == current_protocol
+                        and current_epochs is not None and conditions.get("epochs") == current_epochs)
+            for key in ("capacity_level", "training_progress", "training_steps", "training_steps_budgeted", "early_stopped"):
+                current = getattr(memory, key, None)
+                if conditions.get(key) != current:
+                    complete = False
+            if memory.model == "MHSA":
+                complete = (complete and conditions.get("parent_config") == parent
+                            and getattr(memory, "training_progress", None) not in (None, "unknown")
+                            and getattr(memory, "training_steps", None) is not None
+                            and getattr(memory, "capacity_level", None) is not None)
+            return "exact" if complete and same_parent(entry) else "similar"
 
         def applicable(entry):
             exact = entry.action.get("changes")
@@ -337,15 +357,29 @@ class ExperienceMemory:
                 or ("after" if exact else "direction") not in c for c in edits
             ):
                 return False
+            if (match_class(entry) == "cross_state" or
+                    (entry.usage.get("generalization", {}).get("local_only") and not same_parent(entry))):
+                return False
             # A direction alone does not prescribe a specific destination.
             return not exact or {**parent, **{c["parameter"]: c["after"] for c in exact}} not in tested
 
+        classes = {entry.experience_id: match_class(entry) for entry in distilled}
+
         def reliability(entry):
-            if entry.usage.get("generalization", {}).get("local_only") and not same_parent(entry):
-                return 0.0
+            multiplier = {"exact": 1.0, "similar": 0.65, "cross_state": 0.25}[match_class(entry)]
+            if entry.conditions.get("epochs") not in (None, current_epochs):
+                multiplier *= 0.5
+            if entry.conditions.get("early_stopped") is True:
+                multiplier *= 0.75
             # Paired success is an association, not credit for a particular edit.
-            # Bound its multiplier to [0.5, 1.5], neutral for unobserved experiences.
-            return entry.usage.get("direction_reliability", 0.5) * (0.5 + entry.usage.get("paired_reliability", 0.5))
+            return multiplier * entry.usage.get("direction_reliability", 0.5) * (0.5 + entry.usage.get("paired_reliability", 0.5))
+
+        for entry in distilled:
+            entry.usage["_retrieval"] = {"class": classes[entry.experience_id],
+                                         "confidence_multiplier": reliability(entry)}
+        if audit is not None:
+            audit["eligible"] = len(distilled)
+            audit["match_classes"] = classes
 
         def next_edits():
             """Rank applicable edits from the selected parent, alternating benefits and warnings."""
@@ -367,8 +401,9 @@ class ExperienceMemory:
                                        if type(c["before"]) in (int, float) else str(c.get("after")))
                                       for c in changes))
                 if effect > 0 and not entry.counterexamples:
-                    same = same_parent(entry)
-                    rows.append(((same, entry.evidence_grade == "A", effect * reliability(entry), bool(exact)), mean(gains) > 0, family, entry))
+                    match = match_class(entry)
+                    rows.append(((match == "exact", match == "similar", entry.evidence_grade == "A",
+                                  effect * reliability(entry), bool(exact)), mean(gains) > 0, family, entry))
             sides, families = {True: [], False: []}, set()
             for _, positive, family, entry in sorted(rows, key=lambda r: r[0], reverse=True):
                 action = edit_key(entry)
@@ -407,7 +442,8 @@ class ExperienceMemory:
                     priority_key = (novel, positive)
                 else:
                     priority_key = (related, novel)
-                return (same_parent(entry), *priority_key,
+                match = match_class(entry)
+                return (match == "exact", match == "similar", *priority_key,
                         similarity, entry.evidence_grade == "A", reliability(entry),
                         len(independent_gains(entry)), entry.experience_id)
 
@@ -417,7 +453,7 @@ class ExperienceMemory:
                 prioritized = {entry.experience_id for entry in matched}
                 # Backfill only distinct edits. Keep every source in the underlying catalog.
                 ordered = matched + [entry for entry in distilled if entry.experience_id not in prioritized]
-                ordered.sort(key=same_parent, reverse=True)
+                ordered.sort(key=lambda e: (match_class(e) == "exact", same_parent(e)), reverse=True)
                 unique = {}
                 for entry in ordered:
                     unique.setdefault(edit_key(entry), entry)

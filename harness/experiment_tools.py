@@ -115,8 +115,7 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
         error = None
         if not changes:
             error = "po_no_change"
-        elif bundle and legal_config(state.po_rule_state, config) and (
-                not decision.get("step_size") or valid_edit(decision["allowed"], changes, decision.get("requirements"))):
+        elif bundle and legal_config(state.po_rule_state, config):
             state.trace("memory_bundle_used", experience_id=bundle, effective_changes=changes, limit=limit)
         elif "allowed" in decision and (not valid_edit(decision["allowed"], changes, decision.get("requirements"))
                                         or not legal_config(state.po_rule_state, config)):

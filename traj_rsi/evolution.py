@@ -235,8 +235,9 @@ def select_for_competition(parent, candidates, audit, states, higher_is_better):
     for patch in candidates:
         record = records[patch.patch_id]
         final = patch.feedback["execution_review"]["final"]
-        if (not any(issue.startswith("support:") for issue in final["issues"])
-                and not final.get("reference", {}).get("insufficient_coverage")):
+        # Memory conflicts and insufficient replay support are never promotable via the exploration slot.
+        if crr.promotable_review(final):
+            final["admission"] = "qualified"
             record["admission"] = "qualified"
             strong.append(patch)
             continue
@@ -253,6 +254,7 @@ def select_for_competition(parent, candidates, audit, states, higher_is_better):
             if delta is None or delta * (1 if higher_is_better else -1) <= 0:
                 continue
             data = ctx["rule_state"]
+            edit = dict(edit, cited=ctx.get("cited", []))
             if (allows(signature(resolve_at(parent, ctx), ctx), edit, data)
                     and not allows(signature(resolve_at(policy, ctx), ctx), edit, data)):
                 lost += 1
@@ -268,6 +270,8 @@ def select_for_competition(parent, candidates, audit, states, higher_is_better):
         record["exploration_rank"] = rank
         if rank == 1:
             record["admission"] = "exploration"
+            patch.feedback["execution_review"]["final"]["admission"] = "exploration"
+            record["validation_status"] = "pending_validation"
         else:
             record.update(status="screened_out", reason="Another proposal ranked higher for the exploration slot.")
     audit["exploration_patch_id"] = pool[0][1].patch_id if pool else None
@@ -320,6 +324,7 @@ def competition_round(comparer, registry, study_id, index, parent, candidates, s
                     candidate_evaluation_id=round_id, acceptance_status="accepted" if result["accepted"] else "rejected",
                     reasons=result["reasons"], mean_validation_gain=check.get("mean_gain"),
                     competition=result["competition"], full_search=check, budget_spent=result["budget_spent"],
+                    pending_validation=result.get("pending_validation", []),
                     pooled=check.get("pooled"),
                     cases=[dict(case_id=str(p["seed"]), validation_gain=p["gain"]) for p in check.get("pairs", [])],
                     any_case_completed=True, train_calls=audit["train_calls"])
@@ -697,6 +702,7 @@ def cycle(args):
     if comparison == "crr":
         comparer = crr.Comparer(argparse.Namespace(
             trajectory_policy=v1,
+            policy_min_gain=getattr(args, "policy_min_gain", None) or getattr(criteria, "min_mean_net_validation_gain", 0.01),
             backend=args.backend, gpu_id=getattr(args, "gpu_id", None), data_root=args.data_root,
             llm_base_url=args.llm_base_url, experience_retrieval=args.experience_retrieval,
             baseline_pool=args.baseline_pool, parallel=getattr(args, "parallel", None)), selection, output / "searches", read_json(initial_path))
@@ -722,7 +728,7 @@ def cycle(args):
                "stop_reason": "interrupted", "rounds": [], "candidate_audits": [],
                "candidates_per_round": candidate_count, "max_evaluated_candidates_per_round": candidate_count if comparer else 1,
                "max_policy_edits": max_edits, "pilot_budget_per_round": pilot_budget, "comparison": comparison,
-               **({"competition_settings": crr.settings()} if comparer else {})}
+               **({"competition_settings": crr.settings(comparer.options.policy_min_gain)} if comparer else {})}
     rejections = stalls = 0
     if v1:
         summary.update(trajectory_policy="v1", search_retrieval=False, normal_retrieval=True,

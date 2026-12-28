@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from math import isfinite, sqrt
 from pathlib import Path
 from statistics import mean, stdev
+import shutil
 from uuid import uuid4
 
 from eval_harness.report import read_jsonl
@@ -16,6 +17,7 @@ from harness.search_rules import apply_rules, valid_edit
 from harness.state import write_json
 from .fork_audit import active
 from .proposer import policy_diff
+from .writeback import read_gated
 
 SEEDS = 3
 MAX_ROUNDS = 3
@@ -40,10 +42,13 @@ def round_budget(turns, candidates):
     return competition_cost(turns, candidates) + competition_cost(turns, 1)
 
 
-def settings():
-    return dict(protocol="full_search_rc_v2", competition_seed=ROLLOUT_SEED,
+def settings(minimum_gain=None):
+    return dict(protocol="full_search_rc_v3", competition_seed=ROLLOUT_SEED,
                 recheck_seed=RECHECK_SEED, seeds=SEEDS,
-                references_in_recheck=1, patience=PATIENCE, acceptance_gate="paired_win_loss_consistency")
+                references_in_recheck=1, patience=PATIENCE,
+                recheck_memory="round_start_frozen_snapshot",
+                minimum_gain=minimum_gain,
+                acceptance_gate="independent_and_frozen_memory_min_gain_loo_and_positive_ci95")
 
 
 def triggered(parent, candidate, ctx):
@@ -204,7 +209,7 @@ def comparison(reference, candidate, sign):
 
 
 def verdict(competition, recheck):
-    """Require a winning balance overall and at least an even balance on new seeds."""
+    """Legacy CRR compares two cohorts under the same retrieval regime."""
     new_gains = [pair["gain"] for pair in recheck["pairs"]]
     wins = sum(g > 0 for g in new_gains)
     losses = sum(g < 0 for g in new_gains)
@@ -231,6 +236,63 @@ def verdict(competition, recheck):
                 pooled=pooled, passed=not reasons, reasons=reasons)
 
 
+def promotable_review(final):
+    issues = final.get("issues", [])
+    return ("issues" in final and not final.get("reference", {}).get("insufficient_coverage")
+            and not any(i == "memory_conflict" or i.startswith(("target:", "support:")) for i in issues))
+
+
+def joint_verdict(competition, recheck, minimum, promotion_eligible, with_memory):
+    """Require material independent and frozen-memory gains before policy promotion."""
+    new_gains = [pair["gain"] for pair in recheck["pairs"]]
+    wins = sum(g > 0 for g in new_gains)
+    losses = sum(g < 0 for g in new_gains)
+
+    def evidence(result):
+        gains = [pair["gain"] for pair in result["pairs"]]
+        error = result.get("standard_error")
+        average = result.get("mean_gain")
+        return dict(count=len(gains), wins=sum(g > 0 for g in gains),
+                    losses=sum(g < 0 for g in gains), ties=sum(g == 0 for g in gains),
+                    mean_gain=average, standard_error=error,
+                    mean_over_se=(average / error if average is not None and error is not None and error > 0
+                                  else None))
+
+    independent = evidence(competition)
+    joint = evidence(recheck)
+    reasons = [*competition["errors"], *recheck["errors"]]
+    if not with_memory:
+        reasons.append("No frozen memory was available for joint validation.")
+    if not isfinite(minimum) or minimum <= 0:
+        raise ValueError("A positive finite model gain threshold is required.")
+    for label, raw, stats in (("competition", competition, independent), ("recheck", recheck, joint)):
+        if not raw["complete"] or stats["count"] != SEEDS or not raw["behavior_changed"]:
+            reasons.append(f"{label}: incomplete pairs or unchanged search.")
+            continue
+        gains = sorted(p["gain"] for p in raw["pairs"])
+        stats["worst_leave_one_out"] = mean(gains[:-1])
+        if stats["mean_gain"] < minimum:
+            reasons.append(f"{label}: below model minimum gain {minimum}.")
+        # Two-sided Student t interval, three independent seed pairs (df = 2).
+        error = stats["standard_error"]
+        if error is None or not isfinite(error) or error < 0:
+            reasons.append(f"{label}: invalid paired standard error.")
+        else:
+            radius = 4.302652729749464 * error
+            stats["ci95"] = [stats["mean_gain"] - radius, stats["mean_gain"] + radius]
+            if stats["ci95"][0] <= 0:
+                reasons.append(f"{label}: paired 95% interval includes zero.")
+        if stats["wins"] < 2 or stats["worst_leave_one_out"] < minimum:
+            reasons.append(f"{label}: improvement depends on a single seed.")
+    if not promotion_eligible:
+        reasons.append("Exploration only: resolve evidence or memory conflicts before promotion.")
+    return dict(recheck, wins=wins, losses=losses, ties=len(new_gains) - wins - losses,
+                independent=independent, confirmation=joint, minimum_gain=minimum,
+                recheck_mode="frozen_memory" if with_memory else "empty_memory_fallback",
+                memory_sha256=recheck.get("memory_sha256"), memory_frozen=with_memory,
+                passed=not reasons, promotion_eligible=promotion_eligible, reasons=reasons)
+
+
 class Comparer:
     trajectory_policy = False
 
@@ -243,13 +305,21 @@ class Comparer:
         self.completed_rollouts = []
 
     def cohort(self, role, policy, first, distilled, parent=None, reference=()):
-        isolated = self.trajectory_policy and role != "normal"
+        memory_confirmation = role in ("recheck_reference", "recheck_candidate") and distilled is not None
+        isolated = self.trajectory_policy and role != "normal" and not memory_confirmation
+        experience_enabled = (bool(distilled is not None or role == "normal")
+                              if self.trajectory_policy else bool(getattr(self.options, "experience_retrieval", False)))
         options = vars(self.options).copy()
+        options["trajectory_policy"] = self.trajectory_policy
         if isolated:
             options.update(experience_retrieval=False)
             distilled = None
         elif self.trajectory_policy:
-            options.update(experience_retrieval=True)
+            options.update(experience_retrieval=experience_enabled)
+            if not experience_enabled:
+                distilled = None
+        experience_enabled = bool(options.get("experience_retrieval"))
+        options["distilled_experiences"] = distilled
         directory = self.root / str(first) / role / policy.policy_version
         evaluation = uuid4().hex
 
@@ -258,9 +328,10 @@ class Comparer:
         def run(seed):
             case = self.suite.cases[0].model_copy(update=dict(seed=seed, case_id=f"search-{seed}"))
             llm_seed = seed
-            args = Namespace(**options, distilled_experiences=distilled, llm_seed=llm_seed)
+            args = Namespace(**{**options, "llm_seed": llm_seed})
             def attempt():
-                args.shared_prefix = SharedPrefix(matched[seed], parent, policy) if seed in matched else None
+                args.shared_prefix = (SharedPrefix(matched[seed], parent, policy)
+                                      if seed in matched and not memory_confirmation else None)
                 return run_case(args, self.suite, case, self.data, directory, evaluation, self.suite.llm_model, policy)
             row = run_with_retry(args, case, directory, attempt)
             if isolated and (row["retrieval_hits"] or any(
@@ -276,7 +347,8 @@ class Comparer:
         report = dict(evaluation_id=evaluation, version=policy.policy_version, llm_model=self.suite.llm_model,
                       suite_purpose="diagnosis", single_outer=True, cases=rows)
         if self.trajectory_policy:
-            report.update(trajectory_policy="v1", role=role, experience_retrieval=not isolated,
+            report.update(trajectory_policy="v1", role=role,
+                          experience_retrieval=experience_enabled,
                           distilled_experiences_sha256=digest_file(distilled) if distilled else None)
         write_json(directory / "report.json", report)
         self.completed_rollouts.append((role, directory, report))
@@ -320,6 +392,9 @@ class Comparer:
             reserved -= competition_cost(turns, 0)
         if reserved > remaining:
             return dict(outcome, budget_spent=True, reasons=["Insufficient budget for a competition and its recheck."])
+        memory_available = bool(self.trajectory_policy and distilled is not None and read_gated(distilled))
+        frozen_memory = self._freeze_memory(distilled) if memory_available else None
+        memory_hash = digest_file(frozen_memory) if frozen_memory else None
         if prepared_reference is None:
             refs = self.cohort("reference", parent, first, distilled)
         else:
@@ -338,6 +413,10 @@ class Comparer:
             return dict(outcome, reasons=["No complete matched competition."])
         if self.trajectory_policy:
             eligible = [k for k in eligible if results[k]["behavior_changed"]] or eligible
+            qualified = {p.patch_id for p in candidates if self._promotion_eligible(p)}
+            # Exploration can earn diagnostic evidence but cannot displace a promotable winner.
+            eligible = [key for key in eligible if key in qualified and results[key]["mean_gain"] > 0] or eligible
+            outcome["pending_validation"] = [p.patch_id for p in candidates if p.patch_id not in qualified]
         winner = max(eligible, key=lambda key: (results[key]["mean_gain"], -results[key]["standard_error"]))
         outcome["winner"] = winner
         if self.trajectory_policy and not results[winner]["behavior_changed"]:
@@ -348,8 +427,69 @@ class Comparer:
         if self.used - start + competition_cost(turns, 1) > remaining:
             return dict(outcome, budget_spent=True, reasons=["Insufficient budget for independent RC validation."])
         first = RECHECK_SEED + (index - 1) * SEEDS
-        reference = self.cohort("recheck_reference", parent, first, distilled)
-        candidate = self.cohort("recheck_candidate", policy, first, distilled, parent, reference)
-        check = verdict(results[winner], comparison(reference, candidate, self.sign))
-        return dict(outcome, recheck=check, accepted=check["passed"],
-                    reasons=check["reasons"] or ["Positive gains and consistent paired wins on competition and recheck."])
+        catalog = frozen_memory if self.trajectory_policy else distilled
+        reference = self.cohort("recheck_reference", parent, first, catalog)
+        if frozen_memory and digest_file(frozen_memory) != memory_hash:
+            raise ValueError("Frozen memory changed during reference recheck.")
+        candidate = self.cohort("recheck_candidate", policy, first, catalog, parent, reference)
+        if frozen_memory and digest_file(frozen_memory) != memory_hash:
+            raise ValueError("Frozen memory changed during candidate recheck.")
+        joint = comparison(reference, candidate, self.sign)
+        if self.trajectory_policy:
+            selected = next(p for p in candidates if p.patch_id == winner)
+            eligible = self._promotion_eligible(selected)
+            minimum = self.options.policy_min_gain
+            check = joint_verdict(results[winner], joint, minimum, eligible, frozen_memory is not None)
+        else:
+            check = verdict(results[winner], joint)
+        check["memory_sha256"] = memory_hash
+        check["memory_frozen"] = bool(self.trajectory_policy and frozen_memory)
+        if self.trajectory_policy and frozen_memory:
+            activity = {}
+            for role, rows in (("reference", reference), ("candidate", candidate)):
+                activity[role] = [dict(seed=row["seed"],
+                    eligible=sum(ctx.get("eligible", 0) for ctx in row.get("policy_contexts", [])),
+                    injections=sum(len(ctx.get("selected_ids", [])) for ctx in row.get("policy_contexts", [])),
+                    cited_matches=sum(bool(link["agent_cited"] and link["action_matches"])
+                                      for step in row.get("experience_steps", []) for link in step.get("links", [])),
+                    citations=sum(bool(link["agent_cited"]) for step in row.get("experience_steps", [])
+                                  for link in step.get("links", []))) for row in rows]
+            check["memory_activity"] = activity
+            covered = [{r["seed"] for r in arm if r["injections"]} for arm in activity.values()]
+            check["memory_paired_seeds"] = sorted(set.intersection(*covered))
+            if len(check["memory_paired_seeds"]) < 2:
+                check["reasons"].append("Insufficient paired distilled memory exposure on recheck.")
+                check["passed"] = False
+        check["joint_validation"] = bool(self.trajectory_policy and frozen_memory
+                                         and len(check["memory_paired_seeds"]) >= 2)
+        if self.trajectory_policy and not check["passed"] and joint["complete"] and joint["mean_gain"] > 0:
+            if winner not in outcome["pending_validation"]:
+                outcome["pending_validation"].append(winner)
+
+        success = ("Independent and frozen-memory gains passed the paired promotion gate."
+                   if self.trajectory_policy else "Positive gains and consistent paired wins on competition and recheck.")
+        return dict(outcome, recheck=check, accepted=check["passed"], reasons=check["reasons"] or [success])
+
+    @staticmethod
+    def _freeze_memory(distilled):
+        if distilled is None:
+            return None
+        source = Path(distilled)
+        checksum = digest_file(source)
+        snapshot = source.with_name(f"crr-frozen-{checksum}.json")
+        if not snapshot.is_file() or digest_file(snapshot) != checksum:
+            snapshot.parent.mkdir(parents=True, exist_ok=True)
+            temporary = snapshot.with_name(snapshot.name + f".{uuid4().hex}.tmp")
+            try:
+                shutil.copyfile(source, temporary)
+                if digest_file(temporary) != checksum:
+                    raise ValueError("Memory changed while taking the round snapshot.")
+                temporary.replace(snapshot)
+            finally:
+                temporary.unlink(missing_ok=True)
+        return snapshot
+
+    @staticmethod
+    def _promotion_eligible(patch):
+        final = patch.feedback.get("execution_review", {}).get("final", {})
+        return final.get("admission") == "qualified" and promotable_review(final)

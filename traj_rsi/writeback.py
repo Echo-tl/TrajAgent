@@ -66,7 +66,7 @@ def assess_transfer(entries):
         if not parent or not changes:
             continue
         context = {k: v for k, v in entry.conditions.items()
-                   if k not in ("parent_config_sha256", "policy_version", "policy_versions")}
+                   if k not in ("parent_config_sha256", "parent_config", "policy_version", "policy_versions")}
         key = json.dumps([entry.scope.model_dump(), entry.stage.value, context, changes], sort_keys=True)
         families[key][parent] = entry
 

@@ -72,8 +72,23 @@ def test_acceptance_needs_new_seed_gain_and_consistent_paired_wins():
 
     # Never lost, but the condition was not reached on half of the seeds.
     assert judge([.10, 0, .13], [0, .15, 0])
-    # Sparse improvements can pass even below two standard errors.
+    # Legacy verdict behavior is retained for non-policy CRR.
     assert judge([.011, 0, 0], [.038, .001, 0])
+    # Policy promotion requires independent and joint gains to be material, stable, and multi-seed.
+    def measured(values, *, changed=True):
+        rows = cohort(values, "b")
+        result = crr.comparison(refs, rows, 1)
+        result["behavior_changed"] = changed
+        result["standard_error"] = float(np.std(values, ddof=1) / np.sqrt(len(values)))
+        return result
+    assert crr.joint_verdict(measured([.03, .03, .03]), measured([.03, .03, .03]),
+                             .01, True, True)["passed"]
+    assert not crr.joint_verdict(measured([.03, .03, .03]), measured([.03, .03, .03]),
+                                 .01, False, True)["passed"]
+    assert not crr.joint_verdict(measured([.03, .03, .03]), measured([.03, -.01, 0]),
+                                 .01, True, True)["passed"]
+    assert not crr.joint_verdict(measured([.03, .03, .03], changed=False),
+                                 measured([.03, .03, .03]), .01, True, True)["passed"]
     assert judge([1, 0, 0], [2, -1, 0])
     assert not judge([3, -1, -1], [2, 1, -1])  # 3 wins, 3 losses overall
     assert not judge([1, 1, 1], [3, -1, -1])  # positive mean, losing recheck
@@ -329,10 +344,23 @@ def test_v1_competition_then_writeback_and_final(study, monkeypatch):
     assert any(d["memory"]["injected"] for c in study.proposals[-1]["trajectories"]
                if c["role"] == "normal" for d in c["decisions"])
     assert sum(read_json(p)["role"] == "normal" for p in reports) == 2
+    check = decision["full_search"]
+    assert check["joint_validation"] and check["memory_frozen"] and check["memory_sha256"]
+    assert check["recheck_mode"] == "frozen_memory"
+    assert check["memory_paired_seeds"] == [2000, 2001, 2002]
+    rechecks = {}
     for report in reports:
         data = read_json(report)
-        assert data["experience_retrieval"] == (data["role"] == "normal")
+        role = data["role"]
+        if role.startswith("recheck_"):
+            rechecks.setdefault(report.parents[2], {})[role] = data["distilled_experiences_sha256"]
+        elif role != "normal":
+            assert data["distilled_experiences_sha256"] is None
+        assert data["experience_retrieval"] == (role == "normal" or role.startswith("recheck_"))
         assert all(bool(c["retrieval_hits"]) == data["experience_retrieval"] for c in data["cases"])
+    assert rechecks and check["memory_sha256"] in [r["recheck_reference"] for r in rechecks.values()]
+    for roles in rechecks.values():
+        assert roles["recheck_reference"] and roles["recheck_reference"] == roles["recheck_candidate"]
     folder = next((study.root / "out").rglob("workflow.json")).parent
     frozen = read_json(folder / "frozen_memory.json")["entries"]
     assert any(e["usage"].get("direction_reliability", 0) > 0.5 for e in frozen)
@@ -344,6 +372,7 @@ def test_v1_competition_then_writeback_and_final(study, monkeypatch):
     calls = []
     run_suite = final.evaluate_suite
     def sealed(options, policy):
+        assert options.trajectory_policy
         calls.append((options.experience_retrieval, options.distilled_experiences))
         report, root = run_suite(options, policy)
         assert all(bool(c["retrieval_hits"]) == options.experience_retrieval for c in report["cases"])
@@ -352,6 +381,7 @@ def test_v1_competition_then_writeback_and_final(study, monkeypatch):
     result = final.evaluate(SimpleNamespace(workflow=folder / "workflow.json", data_root=study.root,
                                             llm_base_url="http://x"))
     assert set(result["scores"]) == set("ABCD")
+    assert len(result["paired_memory_seeds"]) == 3
     assert calls == [(False, None)] * 2 + [(True, folder / "frozen_memory.json")] * 2
 
 
@@ -668,6 +698,7 @@ def test_all_three_compete_and_independent_rc_is_stored(study):
     assert len(decision["competition"]) == 3
     assert decision["pooled"]["count"] == 6
     assert decision["pooled"]["mean_gain"] > 2 * decision["pooled"]["standard_error"]
+    assert not decision["full_search"]["joint_validation"]
     assert decision["acceptance_status"] == "accepted"
     assert summary["max_evaluated_candidates_per_round"] == 3
     assert decision["train_calls"] <= 78
@@ -817,3 +848,54 @@ def test_retry_is_bounded_and_never_repeats_sealed_scoring(tmp_path):
                         sealed_scoring_started=sealed)
         row = run_with_retry(N(backend="real"), N(case_id="case"), tmp_path, attempt)
         assert len(calls) == row["physical_train_calls"] == expected
+
+
+@pytest.mark.parametrize("issue", ["memory_conflict", "target:0", "target:1", "target:2", "support:capacity"])
+def test_unresolved_evidence_never_promotes(issue):
+    from types import SimpleNamespace
+    review = dict(issues=[issue], admission="qualified")
+    patch = SimpleNamespace(feedback={"execution_review": {"final": review}})
+    assert not crr.Comparer._promotion_eligible(patch)
+
+
+@pytest.mark.parametrize("exposure", [0, 1, 2, 3])
+def test_frozen_memory_needs_paired_exposure_and_qualified_winner(tmp_path, monkeypatch, exposure):
+    from types import SimpleNamespace as NS
+    catalog = tmp_path / "memory.json"
+    catalog.write_text("[]")
+    monkeypatch.setattr(crr, "read_gated", lambda path: ["distilled"])
+    comparer = object.__new__(crr.Comparer)
+    comparer.trajectory_policy = True
+    comparer.options = NS(policy_min_gain=.01)
+    comparer.completed_rollouts, comparer.used, comparer.sign = [], 0, 1
+    comparer.suite = NS(budget=NS(stage_turns=2))
+    snapshots = []
+    def cohort(role, policy, first, distilled, *args):
+        if role.startswith("recheck"):
+            snapshots.append(distilled)
+        return [dict(seed=first+i, status="done", training_failures=0, partition_sha256="p",
+                     baseline_weights_sha256="w", baseline_validation=.4, run_dir="test",
+                     validation={"base": .4, "qualified": .43, "exploration": .49}[policy],
+                     po_trials=[dict(status="success", parent_config={}, effective_changes=[policy])],
+                     policy_contexts=[dict(selected_ids=["m"] if policy == "base" or i < exposure else [])])
+                for i in range(3)]
+    comparer.cohort = cohort
+    patches = [NS(patch_id=p, changes=p, feedback={"execution_review": {"final": dict(issues=[], admission=p)}})
+               for p in ("exploration", "qualified")]
+    result = comparer.compete("base", patches, catalog, 1, 100)
+    assert result["winner"] == "qualified" and "exploration" in result["pending_validation"]
+    assert result["accepted"] == result["recheck"]["joint_validation"] == (exposure >= 2)
+    assert snapshots[0] == snapshots[1] != catalog
+    assert len(result["recheck"]["memory_paired_seeds"]) == exposure
+
+
+def test_single_seed_dominance_and_uncertainty_block_promotion():
+    from statistics import mean, stdev
+    def measured(values):
+        return dict(complete=True, behavior_changed=True, errors=[], mean_gain=mean(values),
+                    standard_error=stdev(values) / 3**.5, pairs=[dict(gain=g) for g in values])
+    stable = measured([.03, .03, .03])
+    for gains in ([.0001, .0001, .06], [0, -.004, .016], [0, .004, 0], [.02, .02, .10]):
+        check = crr.joint_verdict(stable, measured(gains), .01, True, True)
+        assert not check["passed"] and check["confirmation"]["ci95"][0] <= 0
+    assert not crr.joint_verdict(stable, stable, .01, True, False)["passed"]

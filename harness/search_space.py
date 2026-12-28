@@ -7,29 +7,29 @@ LIMITS = {"gt": operator.gt, "ge": operator.ge, "lt": operator.lt, "le": operato
 
 
 def memory_bundles(items, data, parent_id, limit, decision=None):
-    """A narrow alternative to a first-turn cap. Never expand the ordinary action domain."""
-    if data["facts"].get("turn") != 1 or data.get("assigned") or not limit:
+    """Only cited, measured alternatives may supersede ordinary rule restrictions."""
+    rule = (decision or {}).get("source") == "rules"
+    if data.get("assigned") or (not rule and (data["facts"].get("turn") != 1 or not limit)):
         return {}
     parent = data["configs"].get(parent_id, {})
     result = {}
     for item in items:
         if (item.get("source") != "distilled" or item.get("evidence_grade") != "A"
-                or item.get("direction") != "positive"):
+                or item.get("direction") != "positive"
+                or item.get("retrieval_match", {}).get("class") != "exact"
+                or item["retrieval_match"].get("confidence_multiplier", 0) < 0.5):
             continue
         action = item.get("action") or {}
         edits = action.get("changes")
         if not edits and len(action.get("tested_changes", [])) == 1:
             edits = action["tested_changes"][0]
-        if not edits or not limit < len(edits) <= 5:
+        if not edits or len(edits) > 5 or (not rule and len(edits) <= limit):
             continue
         update = {e["parameter"]: e["after"] for e in edits if e.get("parameter") in parent
                   and "after" in e and e.get("before") == parent[e["parameter"]] != e["after"]}
         cfg = {**parent, **update}
-        if decision and decision.get("step_size"):
-            from .search_rules import valid_edit
-            changes = [dict(parameter=k, before=parent[k], after=v) for k, v in update.items()]
-            if not valid_edit(decision["allowed"], changes, decision.get("requirements")):
-                continue
+        if not update.keys() <= data["space"].keys():
+            continue
         if len(update) == len(edits) and cfg not in data["configs"].values() and legal_config(data, cfg):
             result[item["experience_id"]] = update
     return result

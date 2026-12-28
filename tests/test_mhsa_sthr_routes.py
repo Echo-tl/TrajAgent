@@ -439,3 +439,51 @@ def test_shared_source_manifest_does_not_hash_split_spec(tmp_path, monkeypatch):
     resolved = splits.manifest(source)
     assert resolved["inner"] == [10]
     assert resolved["evolve"] == [[11]]
+
+
+@pytest.mark.parametrize("batch_size", [2, 6])
+def test_mhsa_fixed_update_control(tmp_path, monkeypatch, batch_size):
+    import torch
+    from harness.context import training_state
+    from harness.search_rules import matches
+    from harness.schemas import RuleCondition
+
+    root = _synthetic_geolife_dir(tmp_path / "dataset/input_format")
+    task = TaskSpec(model="MHSA", dataset="geolife", city="Beijing", task="Next_Location_Prediction",
+                    mode="po", metric_name="Acc@5", higher_is_better=True)
+    args = SimpleNamespace(data_root=tmp_path, pilot=False, llm_model="offline", llm_tool_mode="auto",
+                           llm_extra_body={}, fixed_optimizer_updates=7)
+    diagnosis, selection, final = prepare_suites(args, task)
+    assert all(s.budget.fixed_optimizer_updates == 7 for s in (diagnosis, selection, final))
+    assert diagnosis.training_protocol() == selection.training_protocol() == final.training_protocol()
+    assert diagnosis.training_protocol() != diagnosis.model_copy(update={
+        "budget": diagnosis.budget.model_copy(update={"fixed_optimizer_updates": None})}).training_protocol()
+    profile, model = load_profile(task.task, task.dataset, task.model, mode="po")
+    state = SimpleNamespace(root=tmp_path, task=task, config=diagnosis.budget.model_copy(
+        update={"epochs": 3, "early_stopping_patience": 1}))
+    cfg = MHSABackend(state, None, profile, model).model_configuration(
+        dict(batch_size=batch_size, num_encoder_layers=1, dim_feedforward=64))
+    assert cfg["fixed_optimizer_updates"] == 7 and "early_stopping_patience" not in cfg
+    monkeypatch.chdir(tmp_path)
+    Path("model.json").write_text(json.dumps(cfg))
+    data = dict(files={k: str(root / (k + ".csv")) for k in ("train", "val")}, validation_ids=list(range(6)))
+    actual = []
+    original = torch.optim.AdamW.step
+    def counted(self, *a, **kw):
+        actual.append(1)
+        return original(self, *a, **kw)
+    monkeypatch.setattr(torch.optim.AdamW, "step", counted)
+    train_mhsa(data, cfg, "cpu", weights=False)
+    info = json.loads(Path("split_info.json").read_text())
+    assert len(actual) == info["optimizer_steps"] == info["optimizer_steps_budgeted"] == 7
+    assert info["validation_steps"] == [3, 5, 7] and not info["early_stopped"]
+    assert info["best_optimizer_step"] in info["validation_steps"]
+    assert info["epochs_run"] == (3 if batch_size == 2 else 7)
+    record = SimpleNamespace(artifacts={"model_config": "model.json", "split_info": "split_info.json"})
+    facts = training_state(tmp_path, record, task.metric_name, True)
+    assert facts["training_steps"] == 7 and facts["best_epoch"] == info["best_epoch"]
+    assert facts["training_progress"] in ("improving", "regressing", "plateau")
+    conditions = [RuleCondition(field=k, operator="==", value=v) for k, v in
+                  (("capacity_level", "small"), ("training_progress", facts["training_progress"]))]
+    rule = SimpleNamespace(condition={"all": conditions})
+    assert matches(rule, facts) and not matches(rule, dict(facts, capacity_level="large"))

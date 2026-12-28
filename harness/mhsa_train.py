@@ -175,16 +175,35 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=2)
 
     epochs = int(cfg["epochs"])
+    fixed_updates = cfg.get("fixed_optimizer_updates")
+    if fixed_updates is not None and (type(fixed_updates) is not int or fixed_updates < 1):
+        raise ValueError("fixed_optimizer_updates must be a positive integer.")
+    target_updates = fixed_updates
     patience = cfg.get("early_stopping_patience")
     best_score = -1.0
     best_epoch = 0
     best_metrics = None
     best_weights = None
     history = []
+    optimizer_steps = 0
 
-    for epoch in range(epochs):
+    # A fixed budget uses the same validation and scheduler milestones for every batch size.
+    # Cycling the loader reshuffles between complete passes, including when the budget exceeds epochs.
+    best_step = 0
+    validation_steps = []
+    if target_updates is None:
+        milestones = [i * len(train_loader) for i in range(1, epochs + 1)]
+    else:
+        checks = min(epochs, target_updates)
+        milestones = [(i * target_updates + checks - 1) // checks for i in range(1, checks + 1)]
+    batches = iter(train_loader)
+    for check, milestone in enumerate(milestones):
         model.train()
-        for indices in train_loader:
+        while optimizer_steps < milestone:
+            indices = next(batches, None)
+            if indices is None:
+                batches = iter(train_loader)
+                indices = next(batches)
             user_idx, in_loc, in_slot, in_weekday, in_cat, in_dur, out_loc, pad_mask, _ = train_tensors.batch(indices)
             # Location logits dominate the cost. Padding and unknown targets never enter the loss.
             scored = ~pad_mask
@@ -195,19 +214,24 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             )
             loss = F.cross_entropy(logits, out_loc[scored])
             step(optimizer, loss)
+            optimizer_steps += 1
 
         metrics = evaluate(val_tensors)
         scheduler.step(metrics["Acc@5"])
         history.append(metrics)
+        validation_steps.append(optimizer_steps)
         if metrics["Acc@5"] > best_score:
             best_score = metrics["Acc@5"]
-            best_epoch = epoch
+            best_epoch = (optimizer_steps - 1) // len(train_loader)
+            best_step = optimizer_steps
             best_metrics = metrics
             best_weights = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
-        print(f"Epoch {epoch + 1}/{epochs}: validation {metrics}", flush=True)
-        if patience is not None and (epoch - best_epoch) >= patience:
+        print(f"Validation {check + 1}/{len(milestones)} at step {optimizer_steps}: {metrics}", flush=True)
+        if target_updates is None and patience is not None and (check - best_epoch) >= patience:
             break
 
+    if target_updates is not None and optimizer_steps != target_updates:
+        raise RuntimeError("Incomplete MHSA update budget.")
     if best_weights is None or best_metrics is None:
         raise ValueError("MHSA training produced no valid validation metrics.")
 
@@ -237,10 +261,15 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             "num_pois": vocab["num_pois"],
             "num_cats": vocab["num_cats"],
             "best_epoch": best_epoch + 1,
-            "epochs_run": len(history),
-            "epochs_budgeted": epochs,
+            "epochs_run": (optimizer_steps + len(train_loader) - 1) // len(train_loader),
+            "epochs_budgeted": epochs if target_updates is None else (target_updates + len(train_loader) - 1) // len(train_loader),
+            "validation_steps": validation_steps,
+            "best_optimizer_step": best_step,
             "steps_per_epoch": len(train_loader),
+            "optimizer_steps": optimizer_steps,
+            "optimizer_steps_budgeted": target_updates if target_updates is not None else epochs * len(train_loader),
+            "fixed_optimizer_updates": fixed_updates,
             "history": history,
-            "early_stopped": len(history) < epochs,
+            "early_stopped": target_updates is None and len(history) < epochs,
         },
     )

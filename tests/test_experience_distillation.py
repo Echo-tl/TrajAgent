@@ -315,3 +315,52 @@ def test_grade_recomputed_when_evidence_changes():
         assert bool(accepted) == (grade != "C")
         if rejected:
             assert rejected[0]["evidence_grade"] == "C"
+
+
+def test_mhsa_parent_training_evidence_and_cited_rule_override():
+    from harness.experience import digest
+    from harness.memory import working_memory
+    from harness.schemas import TaskSpec
+    from harness.search_space import memory_bundles, cited_bundle
+
+    parent = {"base_emb_size": 32, "nhead": 8, "epochs": 3}
+    task = TaskSpec(model="MHSA", dataset="geolife", city="Beijing", task="Next_Location_Prediction",
+                    mode="po", metric_name="Acc@5", higher_is_better=True)
+    scope = dict(task=task.task, dataset=task.dataset, model=task.model, city=task.city,
+                 metric=task.metric_name, higher_is_better=True)
+    state = dict(capacity_level="small", training_progress="improving", training_steps=7,
+                 training_steps_budgeted=7, early_stopped=False)
+    changes = [dict(parameter="base_emb_size", before=32, after=64)]
+    rows = [dict(observation(str(i), "partition"), seed=i, single_outer=True, stage="optimize_po",
+                 scope=scope, epochs=3, protocol_sha256="stable", parent_config=parent,
+                 parent_config_sha256=digest(parent), parent_training=state,
+                 training_budget=dict(epochs=3, fixed_optimizer_updates=7), effective_changes=changes)
+            for i in range(3)]
+    catalog = ExperienceMemory()
+    entry, = distill(rows)
+    assert entry.conditions["parent_config"] == parent and entry.conditions["training_budget"]["fixed_optimizer_updates"] == 7
+    entry.evidence_grade = "A"
+    catalog.distilled = [entry]
+    current = working_memory(task, "new", [], Stage.OPTIMIZE_PO, 2, 4, None).model_copy(
+        update=dict(state, epochs=3, protocol_sha256="stable"))
+    def lookup(memory, config=parent):
+        return [x.prompt_item() for x in catalog.retrieve(memory, triggers=(), parent_config=config)]
+    assert not lookup(current.model_copy(update={"protocol_sha256": "different"}))
+    assert not lookup(current.model_copy(update={"epochs": 4}))
+    items = lookup(current)
+    assert items[0]["retrieval_match"]["class"] == "exact"
+    data = dict(model="MHSA", facts={"turn": 2}, configs={"p": parent},
+                space={"base_emb_size": dict(type="int", ge=16, le=256)},
+                divisibility=[dict(dividend="base_emb_size", divisor="nhead")])
+    decision = dict(source="rules", allowed={"nhead": {}}, step_size="small")
+    bundles = memory_bundles(items, data, "p", 1, decision)
+    assert cited_bundle(bundles, [entry.experience_id], changes) == entry.experience_id
+    assert not cited_bundle(bundles, [], changes)
+    for other in (lookup(current, dict(parent, nhead=4)),
+                  lookup(current.model_copy(update={"training_progress": "plateau"})),
+                  lookup(current.model_copy(update={"training_steps": 2}))):
+        assert other[0]["retrieval_match"]["class"] == "similar"
+        assert not memory_bundles(other, data, "p", 1, decision)
+    assert not memory_bundles([dict(items[0], action=dict(changes=[dict(changes[0], after=33)]))], data, "p", 1, decision)
+    data["configs"]["tried"] = dict(parent, base_emb_size=64)
+    assert not memory_bundles(items, data, "p", 1, decision)

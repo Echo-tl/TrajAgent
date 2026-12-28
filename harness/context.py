@@ -28,13 +28,36 @@ def training_summary(root, record, metric):
         return {}
     info = json.loads(path.read_text(encoding="utf8"))
     fields = ("train", "validation", "gallery", "num_cells", "num_users", "num_pois",
-              "num_edges", "steps_per_epoch", "epochs_run", "best_epoch", "early_stopped")
+              "num_edges", "steps_per_epoch", "epochs_run", "best_epoch", "early_stopped",
+              "optimizer_steps", "optimizer_steps_budgeted", "best_optimizer_step", "fixed_optimizer_updates")
     summary = {k: info[k] for k in fields if isinstance(info.get(k), (int, float))}
     history = info.get("history")
     if isinstance(history, list):
         summary["last_validation_scores"] = [row[metric] for row in history[-3:]
                                              if isinstance(row, dict) and isinstance(row.get(metric), (int, float))]
     return summary
+
+
+def training_state(root, record, metric, higher_is_better):
+    """Summarize the selected checkpoint using only its inner validation prefix."""
+    if not record:
+        return {}
+    config = read_model_config(root, record) or {}
+    info = training_summary(root, record, metric)
+    scores = info.get("last_validation_scores", [])
+    progress = "unknown"
+    if info.get("early_stopped"):
+        progress = "early_stopped"
+    elif len(scores) >= 2:
+        change = (scores[-1] - scores[-2]) * (1 if higher_is_better else -1)
+        progress = "improving" if change > 0 else "regressing" if change < 0 else "plateau"
+    # MHSA width relative to its 32-dimensional default. Keep raw width for finer rules.
+    width = config.get("base_emb_size")
+    level = None if width is None else ("small" if width <= 32 else "medium" if width <= 64 else "large")
+    return dict(capacity_level=level, capacity_width=width, training_progress=progress,
+                training_steps=info.get("optimizer_steps"), training_steps_budgeted=info.get("optimizer_steps_budgeted"),
+                best_epoch=info.get("best_epoch"), best_optimizer_step=info.get("best_optimizer_step"),
+                early_stopped=info.get("early_stopped"))
 
 
 def search_evidence(state, working, parent):
@@ -147,9 +170,9 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
             system += " Follow po_decision and the effective change limit relative to po_parent_configuration. "
             system += GUIDANCE.get(decision["action"], "")
             if decision.get("memory_bundles"):
-                system += (" First-turn exception: you may instead execute one complete memory_bundles edit "
+                system += (" You may follow a complete memory_bundles edit "
                            "exactly and cite its experience_id in experience_ids. Only this exact alternative "
-                           "overrides the rule whitelist and count cap. Do not mix bundles.")
+                           "overrides rule direction, step, priority and count. Always respect legality and avoid repeats. Do not mix bundles.")
             if any("ge" in option for option in decision.get("allowed", {}).values()):
                 system += " Relative step bounds ge and le are inclusive absolute values after the change."
             if "allowed" in decision:

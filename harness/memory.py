@@ -34,6 +34,8 @@ class WorkingMemory(CheckedModel):
     best_validation: Optional[float]
     best_exp_id: Optional[str]
     parent_exp_id: Optional[str]
+    epochs: Optional[int] = None
+    protocol_sha256: Optional[str] = None
     parent_augmentation: Optional[Dict[str, Any]]
     last_error_type: Optional[str]
     problem_type: str
@@ -43,6 +45,14 @@ class WorkingMemory(CheckedModel):
     gain_from_best: Optional[float] = None
     consecutive_non_improvements: int = 0
     repeated_action: Optional[bool] = None
+    capacity_level: Optional[str] = None
+    capacity_width: Optional[int] = None
+    best_epoch: Optional[int] = None
+    best_optimizer_step: Optional[int] = None
+    early_stopped: Optional[bool] = None
+    training_progress: Optional[str] = None
+    training_steps: Optional[int] = None
+    training_steps_budgeted: Optional[int] = None
 
 
 def summarize_trials(task, run_id, records):
@@ -103,6 +113,7 @@ def working_memory(task, run_id, records, stage, turn, total_turns, seconds,
         repeated = any(t.stage == stage and t.parent_exp_id == recent.parent_exp_id
                        and t.arguments == recent.arguments and t.exp_id != recent.exp_id for t in trials)
     return WorkingMemory(
+        training_progress="unknown",
         last_action=recent.arguments if recent else None,
         gain_from_parent=recent.change_from_parent if recent and recent.status == "success" else None,
         gain_from_best=last_gain, consecutive_non_improvements=streak, repeated_action=repeated,

@@ -76,6 +76,13 @@ def distill(rows, quality_by_experience=None, *, keep_ties=False):
         conditions = {key: row.get(key) for key in (
             "llm_model", "protocol_sha256", "epochs", "parent_config_sha256", "parent_augmentation",
         )}
+        for key in ("parent_config", "training_budget"):
+            if row.get(key) is not None:
+                conditions[key] = row[key]
+        state = row.get("parent_training") or {}
+        for key in ("capacity_level", "training_progress", "training_steps", "training_steps_budgeted", "early_stopped"):
+            if state.get(key) is not None:
+                conditions[key] = state[key]
         if action.get("changes"):
             action = {**action, "changes": sorted(action["changes"], key=digest_json)}
         identifier = digest_json([row["scope"], row["stage"], conditions, action])[:24]

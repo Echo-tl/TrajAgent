@@ -312,6 +312,7 @@ def test_memory_exception_is_exact_cited_first_turn_only():
     data["facts"]["turn"] = 1
     changes = [dict(parameter="lr", before=.2, after=.3), dict(parameter="hidden_size", before=32, after=64)]
     item = dict(source="distilled", evidence_grade="A", direction="positive", experience_id="x",
+                retrieval_match={"class": "exact", "confidence_multiplier": .8},
                 action=dict(changes=changes))
     bundles = memory_bundles([item], data, "best", 1)
     assert cited_bundle(bundles, ["x"], changes) == "x"

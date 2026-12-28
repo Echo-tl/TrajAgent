@@ -47,6 +47,8 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
                        runs_dir=output / "cases" / case.case_id, seed=case.seed, fixed_partition=case.partition,
                        gpu_id=getattr(args, "gpu_id", None),
                        experience_retrieval=args.experience_retrieval,
+                       trajectory_policy=bool(getattr(args, "trajectory_policy", False)),
+                       protocol_sha256=suite.training_protocol(),
                        distilled_experiences=getattr(args, "distilled_experiences", None),
                        save_weights=suite.model == "MulT-TTE" or sequence.nested_validation(suite) or getattr(args, "save_weights", False),
                        sequence_outer_validation=sequence.nested_validation(suite),

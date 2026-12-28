@@ -87,7 +87,12 @@ def snapshot(state, memory):
                  last_parameter_at_boundary=boundary, same_category_streak=streak,
                  last_change_count=len(last), untried_count=len(set(space) - touched),
                  best_gain_over_baseline=sign * (memory.best_validation - baseline)
-                 if baseline is not None and memory.best_validation is not None else None)
+                 if baseline is not None and memory.best_validation is not None else None,
+                 capacity_level=memory.capacity_level, capacity_width=memory.capacity_width,
+                 best_epoch=memory.best_epoch, best_optimizer_step=memory.best_optimizer_step,
+                 training_progress=memory.training_progress,
+                 training_steps=memory.training_steps,
+                 training_steps_budgeted=memory.training_steps_budgeted)
     data = dict(facts=facts, configs=configs, previous=previous, last=last, space=space,
                 categories=categories, touched=sorted(touched), successful=sorted(successful))
     attach_constraints(data, state.task.model, getattr(state, "po_profile", {"parameters": {}}))

@@ -67,7 +67,7 @@ def general_rules(entries):
         if any(type(x) not in (int, float) for x in (before, after)) or before == after:
             continue
         conditions = {k: v for k, v in entry.conditions.items()
-                      if k not in ("policy_versions", "policy_version", "parent_config_sha256")}
+                      if k not in ("policy_versions", "policy_version", "parent_config_sha256", "parent_config")}
         key = digest_json([entry.scope.model_dump(), entry.stage.value, conditions, change["parameter"], before, after])
         families[key].append(entry)
     for key, members in families.items():
@@ -76,7 +76,7 @@ def general_rules(entries):
         if len(members) < 2 or len({item.outcome for item in support} - {"tied"}) != 1:
             continue
         sample, change = members[0], members[0].action["changes"][0]
-        conditions = {k: v for k, v in sample.conditions.items() if k not in ("parent_config_sha256", "policy_version")}
+        conditions = {k: v for k, v in sample.conditions.items() if k not in ("parent_config_sha256", "parent_config", "policy_version")}
         conditions["policy_versions"] = sorted({
             version for e in members for version in e.conditions.get("policy_versions", [])})
         rule = sample.model_copy(update=dict(

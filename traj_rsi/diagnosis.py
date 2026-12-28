@@ -7,6 +7,7 @@ from eval_harness.replay import replay_run
 from eval_harness.report import read_jsonl
 from eval_harness.suite import digest_json
 from harness.backend import config_diff, read_model_config
+from harness.context import training_state
 from harness.memory import read_run, task_key
 from harness.schemas import Stage
 from . import porto_learning
@@ -184,6 +185,9 @@ def extract_run(root, case_id, version=None, provider_model=None, protocol=None,
             "online_experience_id": feedback.get("learned_experience_id"),
             "tool_result": step["tool_result"], "training_started": step["training_started"],
             "exp_id": trial.exp_id if trial else None, "parent_exp_id": parent_id,
+            "parent_config": parent_config, "trial_config": chosen,
+            "parent_training": training_state(root, parent, task.metric_name, task.higher_is_better),
+            "trial_training": training_state(root, trial, task.metric_name, task.higher_is_better),
             "parent_config_sha256": digest_json(parent_config) if parent_config is not None else None,
             "config_sha256": digest_json(chosen) if chosen is not None else None,
             "augmentation": trial.augmentation if trial else None,

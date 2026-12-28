@@ -121,7 +121,8 @@ class RuleCondition(CheckedModel):
                    "best_update_parameters", "untested_joint_members", "untried_parameters",
                    "available_parameters", "increase_available", "decrease_available", "adjacent_available",
                    "failed_parameters", "last_categories", "best_update_categories", "untried_categories",
-                   "available_categories"]
+                   "available_categories", "capacity_level", "capacity_width", "training_progress",
+                   "training_steps", "training_steps_budgeted", "best_epoch", "best_optimizer_step"]
     operator: Literal["==", "!=", ">", ">=", "<", "<=", "contains", "not_contains", "contains_all", "intersects"]
     value: Union[StrictBool, StrictInt, StrictFloat, str, Tuple[str, ...]]
 
@@ -134,7 +135,12 @@ class RuleCondition(CheckedModel):
             elif self.operator not in ("contains_all", "intersects") or not isinstance(self.value, tuple) or not self.value:
                 raise ValueError("Set tests require contains_all/intersects and a nonempty array.")
         elif self.field in ("last_category", "last_parameter_at_boundary", "last_parameter",
-                            "last_direction", "last_edit_type"):
+                            "last_direction", "last_edit_type", "capacity_level", "training_progress"):
+            if self.field == "capacity_level" and self.value not in ("small", "medium", "large"):
+                raise ValueError("Unknown capacity level.")
+            if self.field == "training_progress" and self.value not in (
+                    "unknown", "improving", "plateau", "regressing", "early_stopped"):
+                raise ValueError("Unknown training progress.")
             expected = bool if self.field == "last_parameter_at_boundary" else str
             if type(self.value) is not expected or self.operator not in ("==", "!="):
                 raise ValueError("Category and boundary conditions require equality with a matching type.")
@@ -272,6 +278,7 @@ class RunConfig(CheckedModel):
     epochs: int = Field(default=1, ge=1)
     calibration: bool = Field(default=False, exclude_if=lambda v: not v)
     early_stopping_patience: Optional[int] = Field(default=None, ge=1, exclude_if=lambda v: v is None)
+    fixed_optimizer_updates: Optional[int] = Field(default=None, strict=True, ge=1, exclude_if=lambda v: v is None)
     seed: int = Field(default=0, ge=0, le=2**32 - 1)
     gpu_id: Optional[int] = Field(default=None, ge=0)
     timeout_seconds: Optional[int] = Field(default=1800, ge=1)
@@ -284,6 +291,8 @@ class RunConfig(CheckedModel):
     threads: int = Field(default=4, ge=1)
     experience_runs: Tuple[Path, ...] = ()
     experience_retrieval: bool = True
+    trajectory_policy: bool = False
+    protocol_sha256: Optional[str] = None
     distilled_experiences: Optional[Path] = None
     target_validation: Optional[float] = None
     diagnosis_report: Optional[Path] = None
