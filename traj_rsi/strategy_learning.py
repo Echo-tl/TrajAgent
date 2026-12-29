@@ -11,7 +11,8 @@ from .strategy_evidence import contrasts, compact_reflection, interactions
 
 
 class Review(CheckedModel):
-    memory_ids: list[str] = Field(default_factory=list, max_length=2)
+    # Required in the schema sent to the LLM, because validate_memory rejects a missing citation.
+    memory_ids: list[str] = Field(max_length=2)
     slot: int
     assessment: Literal["keep", "revise"]
     evidence_ids: list[str] = Field(min_length=1)

@@ -94,7 +94,8 @@ class Proposal(CheckedModel):
     expected_effect: str = Field(min_length=1)
     memory_interaction: str = Field(min_length=1)
     risk: str = Field(min_length=1)
-    memory_ids: list[str] = Field(default_factory=list, max_length=2)
+    # Required in the schema sent to the LLM, because validate_memory rejects a missing citation.
+    memory_ids: list[str] = Field(max_length=2)
     lesson_id: str | None = None
     adjustment_reason: str = Field(default="", max_length=400)
     retest_id: str | None = None
@@ -269,7 +270,9 @@ def propose(payload, states, parent, suite, criteria, model, endpoint, options, 
               "Use memory_profile.summary and, when supplied, its actual examples. Historical usage is not "
               "a prediction. Grade describes evidence strength. Negative examples are warnings; do not "
               "exploit them. Do not treat missing statistics as zero. For each policy cite 1-2 visible experience_id values in memory_ids (empty if none), "
+              "always as the memory_ids field, not only in memory_interaction, "
               "and explain how their conditions, conflicts or reliability affect routing in memory_interaction. "
+              "Never list the same T ID in both evidence_ids and counterexample_ids. "
               "Never copy an example as a fixed configuration. "
               "Do not prescribe parameter values. Return only the requested JSON object.")
 
@@ -332,8 +335,10 @@ def propose(payload, states, parent, suite, criteria, model, endpoint, options, 
         validate_memory(proposal.memory_ids, profile)
         if not proposal.memory_interaction.strip():
             raise ValueError("Describe how frozen evidence informs routing.")
-        if set(proposal.evidence_ids) & set(proposal.counterexample_ids):
-            raise ValueError("Support and counterexamples must be disjoint.")
+        shared = sorted(set(proposal.evidence_ids) & set(proposal.counterexample_ids))
+        if shared:
+            raise ValueError("Support and counterexamples must be disjoint. Keep each of these IDs in only one of "
+                             f"evidence_ids and counterexample_ids: {shared}")
         if not set(proposal.evidence_ids + proposal.counterexample_ids) <= known:
             raise ValueError("Unknown trajectory ID.")
         fields = proposal.policy_rules.model_dump()

@@ -102,3 +102,12 @@ def test_review_and_revision_pin_citations_and_fail_closed_when_too_large():
     outcome = critique(dict(memory_profile=p, search_trajectories=[]), drafts, "offline", None, {}, None, 1)
     assert outcome["status"] == "unavailable"
     assert "budget" in outcome["errors"][0]
+
+
+def test_memory_citation_is_required_in_llm_schemas():
+    from traj_rsi.co_evolution import Proposal
+    from traj_rsi.strategy_learning import Critique
+
+    # validate_memory rejects a missing citation, so the schema must not present it as optional.
+    assert "memory_ids" in Proposal.model_json_schema()["required"]
+    assert "memory_ids" in Critique.model_json_schema()["$defs"]["Review"]["required"]
