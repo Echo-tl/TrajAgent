@@ -7,6 +7,28 @@ from traj_rsi.frozen_evidence import memory_view, prepare_messages, token_cost, 
 from traj_rsi.strategy_learning import critique
 
 
+def test_diagnosis_disables_thinking_only_after_length_limit(monkeypatch):
+    import sys
+    from types import SimpleNamespace as NS
+    from harness.llm_provider import inference_request
+    from traj_rsi import co_evolution, proposer
+
+    modes = []
+
+    def send(request, endpoint, timeout, *, waits, thinking):
+        sent = inference_request(request, endpoint, thinking=thinking)
+        modes.append(sent["extra_body"]["thinking"]["type"])
+        # A validation failure after the truncation must clear the retry flag.
+        choice = NS(finish_reason="length" if len(modes) == 1 else "stop", message=NS(content="{}"))
+        return NS(choices=[choice]), 0, None
+
+    monkeypatch.setitem(sys.modules, "openai", NS(OpenAIError=RuntimeError))
+    monkeypatch.setattr(proposer, "create_with_fallback", send)
+    data = dict(search_trajectories=[], failure_diagnosis={})
+    co_evolution.diagnose(data, "offline", "https://api.deepseek.com", {}, None, 1)
+    assert modes == ["enabled", "disabled", "enabled"]
+
+
 def catalog(n=25):
     items = [dict(experience_id=f"E{i:02}", evidence_grade="A", strata=["reliable"],
                   direction="positive", action={"x": i}, supporting_seeds=3, mean_support_gain=.1)

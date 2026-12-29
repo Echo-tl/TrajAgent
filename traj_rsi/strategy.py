@@ -44,7 +44,7 @@ class PolicyPatch(CheckedModel):
     reason: str
     changes: OptimizerPolicy
     expected_effect: str
-    validation_criteria: AcceptanceCriteria
+    validation_criteria: Optional[AcceptanceCriteria] = None
     diagnostic: Optional[DiagnosticHint] = None
     selection_suite_sha256: str
     rule: Literal["single_change", "single_change_avoid_noop", "skip_repeated_po", "llm_proposal"] = "single_change"

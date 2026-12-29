@@ -733,13 +733,13 @@ def cycle(args):
         if row.get("suite_purpose") == "diagnosis"
     ]
     criteria = getattr(args, "resolved_criteria", None)
-    if criteria is None:
+    if criteria is None and not v29:
         # Diagnosis traces contain multiple decisions for each case.
         by_case = {row["case_id"]: row for row in initial_trace_rows}
         criteria = Gate.for_model(selection.model).resolve(
             by_case.get(case.case_id, {}) for case in suites[0].cases
         )
-    if v1 and selection.model == "MHSA":
+    if v1 and not v29 and selection.model == "MHSA":
         criteria = criteria.model_copy(update={"min_mean_net_validation_gain": crr.MHSA_MIN_GAIN})
     trajectories = None
     initial_path = getattr(args, "initial_evaluation", None)
@@ -761,7 +761,7 @@ def cycle(args):
     if comparison == "crr":
         comparer = crr.Comparer(argparse.Namespace(
             trajectory_policy=v1, v29=v29,
-            policy_min_gain=criteria.min_mean_net_validation_gain,
+            policy_min_gain=None if v29 else criteria.min_mean_net_validation_gain,
             backend=args.backend, gpu_id=getattr(args, "gpu_id", None), data_root=args.data_root,
             llm_base_url=args.llm_base_url, experience_retrieval=args.experience_retrieval,
             baseline_pool=args.baseline_pool, parallel=getattr(args, "parallel", None)), selection, output / "searches", read_json(initial_path))
@@ -788,7 +788,7 @@ def cycle(args):
                "stop_reason": "interrupted", "rounds": [], "candidate_audits": [],
                "candidates_per_round": candidate_count, "max_evaluated_candidates_per_round": candidate_count if comparer else 1,
                "max_policy_edits": max_edits, "pilot_budget_per_round": pilot_budget, "comparison": comparison,
-               **({"competition_settings": crr.settings(comparer.options.policy_min_gain, mhsa=v1 and selection.model == "MHSA", v29=v29)} if comparer else {})}
+               **({"competition_settings": crr.settings(comparer.options.policy_min_gain, mhsa=v1 and not v29 and selection.model == "MHSA", v29=v29)} if comparer else {})}
     rejections = stalls = 0
     if v1:
         summary.update(trajectory_policy="v29" if v29 else "v1", search_retrieval=v29, normal_retrieval=True,

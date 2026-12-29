@@ -232,10 +232,10 @@ def run_workflow(args):
     if parallel is None:
         parallel = 3 if comparison == "crr" and args.gpu_id is not None else 1
     porto = result.selection.model == "MulT-TTE"
-    mhsa_policy = v1 and result.selection.model == "MHSA"
-    gate = Gate(min_gain=MHSA_MIN_GAIN, unit="abs") if mhsa_policy else Gate.for_model(result.selection.model)
+    mhsa_policy = v1 and not v29 and result.selection.model == "MHSA"
+    gate = None if v29 else (Gate(min_gain=MHSA_MIN_GAIN, unit="abs") if mhsa_policy else Gate.for_model(result.selection.model))
     identity = {"candidates_per_round": CANDIDATES_PER_ROUND, "suites": [s.model_dump(mode="json") for s in suites[1:]],
-                "source": harness_source(), "gate": gate.model_dump(),
+                "source": harness_source(), "gate": None if gate is None else gate.model_dump(),
                 "device": args.gpu_id, "endpoint_hash": digest_json(provider.base_url)}
     isolated = suites[0] != suites[1]
     targeted = not getattr(args, "shared_evolve", False)
@@ -252,7 +252,7 @@ def run_workflow(args):
         identity["memory_token_budget"] = getattr(args, "memory_token_budget", None) or DEFAULT_MEMORY_TOKENS
     if comparison == "crr":
         identity["comparison"] = {"kind": "crr", **competition_settings(
-            gate.min_gain if gate.unit == "abs" else None, mhsa=mhsa_policy, v29=v29)}
+            None if gate is None else (gate.min_gain if gate.unit == "abs" else None), mhsa=mhsa_policy, v29=v29)}
     if isolated:
         identity["diagnosis"] = suites[0].model_dump(mode="json")
     if porto or sequence.nested_validation(suites[0]):
@@ -368,8 +368,8 @@ def run_workflow(args):
         write_json(output / "initial_collection.json", dict(collected=len(tried), expected=3 * len(report["cases"]),
                    branches=[str(path) for path in branches]))
     diagnosis = diagnose(report, directory, suites[0], output, branches)
-    resolved = gate.resolve(report["cases"])
-    write_json(output / "protocol.json", {**identity, "resolved_criteria": resolved.model_dump()})
+    resolved = None if gate is None else gate.resolve(report["cases"])
+    write_json(output / "protocol.json", {**identity, "resolved_criteria": None if resolved is None else resolved.model_dump()})
     config = parse_args([*paths, "--diagnosis-report", str(diagnosis), "--backend", "real",
                          "--output-dir", str(output), "--rounds", str(rounds_requested),
                          "--experience-retrieval", "--auto-writeback", "--candidates-per-round", str(CANDIDATES_PER_ROUND)])

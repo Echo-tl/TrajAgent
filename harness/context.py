@@ -167,6 +167,8 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
             payload["po_parent_exp_id"] = parent_id
             payload["po_parent_configuration"] = read_model_config(state.root, parent)
             payload["po_decision"] = {**signals(working), **decision}
+            # Keep routing provenance in the trace only, outside the paired request.
+            payload["po_decision"].pop("mode_reason", None)
             system += " Follow po_decision and the effective change limit relative to po_parent_configuration. "
             if decision.get("search_mode"):
                 system += (" Use po_decision.search_mode as a soft search preference. Exploit: use the target"

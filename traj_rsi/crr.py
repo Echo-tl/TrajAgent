@@ -19,6 +19,7 @@ from .fork_audit import active
 from .proposer import policy_diff
 from .writeback import read_gated
 from . import v29_evaluation as v29
+from .v29_evaluation import POOLED_T_MIN, STAGE_MIN_WINS, STAGE_T_MIN
 
 SEEDS = 3
 MAX_ROUNDS = 3
@@ -50,9 +51,11 @@ MHSA_MIN_GAIN = 0.0035
 def settings(minimum_gain=None, *, mhsa=False, v29=False):
     if v29:
         return dict(protocol="v29", competition_seed=ROLLOUT_SEED, recheck_seed=RECHECK_SEED,
-                    seeds=SEEDS, references_in_recheck=1, patience=PATIENCE, minimum_gain=minimum_gain,
+                    seeds=SEEDS, references_in_recheck=1, patience=PATIENCE,
                     competition_memory="round_start_frozen_snapshot", recheck_memory="round_start_frozen_snapshot",
-                    acceptance_gate="performance_or_noninferior_efficiency", noninferiority_margin=minimum_gain)
+                    acceptance_gate="scale_free_paired_t_or_noninferior_efficiency",
+                    stage_min_wins=STAGE_MIN_WINS, stage_t_threshold=STAGE_T_MIN, pooled_t_threshold=POOLED_T_MIN,
+                    efficiency_noninferiority="recheck_and_pooled_mean_nonnegative")
     return dict(protocol="full_search_rc_v4", competition_seed=ROLLOUT_SEED,
                 recheck_seed=RECHECK_SEED, seeds=SEEDS,
                 references_in_recheck=1, patience=PATIENCE,
@@ -351,7 +354,7 @@ class Comparer:
             args = Namespace(**{**options, "llm_seed": llm_seed})
             def attempt():
                 args.shared_prefix = (SharedPrefix(matched[seed], parent, policy)
-                                      if seed in matched and not memory_confirmation else None)
+                                      if seed in matched and (self.v29 or not memory_confirmation) else None)
                 return run_case(args, self.suite, case, self.data, directory, evaluation, self.suite.llm_model, policy)
             row = run_with_retry(args, case, directory, attempt)
             if isolated and (row["retrieval_hits"] or any(
@@ -476,7 +479,7 @@ class Comparer:
             screen = outcome["promotion_screen"] = {}
             for key in eligible:
                 if self.v29:
-                    route, reasons = v29.screen(results[key], self.options.policy_min_gain)
+                    route, reasons = v29.screen(results[key])
                     stats = {k: v for k, v in results[key].items() if k != "pairs"}
                     screen[key] = dict(stats=stats, reasons=reasons, outcome=route)
                     if route == "Pending-M":
@@ -496,13 +499,13 @@ class Comparer:
                 leader = max(eligible, key=lambda k: results[k]["mean_gain"])
                 if self.v29:
                     if outcome["pending_validation"]:
-                        leader = v29.rank(results, outcome["pending_validation"], self.options.policy_min_gain)
+                        leader = v29.rank(results, outcome["pending_validation"])
                     outcome["promotion_outcome"] = screen[leader]["outcome"]
                 return dict(outcome, diagnostic_leader=leader, recheck_skipped=True,
                             reasons=["No candidate eligible for recheck.", *screen[leader]["reasons"]])
             eligible = ready
         if self.v29:
-            winner = v29.rank(results, eligible, self.options.policy_min_gain)
+            winner = v29.rank(results, eligible)
         else:
             winner = max(eligible, key=lambda key: (results[key]["mean_gain"], -results[key]["standard_error"]))
         outcome["winner"] = winner
@@ -510,6 +513,9 @@ class Comparer:
         if not self.v29 and results[winner]["mean_gain"] <= 0:
             return dict(outcome, reasons=["No candidate improved on the reference in the competition."])
         if self.used - start + competition_cost(turns, 1) > remaining:
+            if self.v29:
+                outcome.update(promotion_outcome="Pending", recheck_skipped=True)
+                outcome["pending_validation"].append(winner)
             return dict(outcome, budget_spent=True, reasons=["Insufficient budget for independent RC validation."])
         first = RECHECK_SEED + (index - 1) * SEEDS
         catalog = frozen_memory if self.trajectory_policy else distilled
@@ -522,7 +528,7 @@ class Comparer:
             raise ValueError("Frozen memory changed during candidate recheck.")
         joint = self._compare(reference, candidate, recheck_memory)
         if self.v29:
-            check = v29.decide(results[winner], joint, self.options.policy_min_gain)
+            check = v29.decide(results[winner], joint)
         elif self.trajectory_policy:
             selected = next(p for p in candidates if p.patch_id == winner)
             eligible = self._promotion_eligible(selected)

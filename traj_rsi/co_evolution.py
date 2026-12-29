@@ -38,8 +38,10 @@ def diagnose(payload, model, endpoint, options, log, index):
               "from current inventory. Null rates mean unobserved. "
               "Cite only supplied T IDs. Return a JSON diagnosis without generating policies.")
     errors = []
+    text = None
     for attempt in range(1, 4):
-        context = dict(kind="trajectory_diagnosis", round=index, attempt=attempt)
+        context = dict(kind="trajectory_diagnosis", round=index, attempt=attempt,
+                       retry_reason=proposer.truncation_reason(text))
         messages, _ = prepare_messages(system, body, options, context)
         text = proposer.call_proposer_llm(messages, model=model, base_url=endpoint, extra_body=options,
                                           log=log, context=context)
@@ -271,11 +273,16 @@ def propose(payload, states, parent, suite, criteria, model, endpoint, options, 
               "Never copy an example as a fixed configuration. "
               "Do not prescribe parameter values. Return only the requested JSON object.")
 
+    retry_reasons = {}
+
     def request(body, slot, attempt, kind="outer_proposer"):
-        context = dict(kind=kind, round=index, slot=slot, attempt=attempt)
+        key = (kind, slot)
+        context = dict(kind=kind, round=index, slot=slot, attempt=attempt,
+                       retry_reason=retry_reasons.get(key))
         messages, visible = prepare_messages(system, body, options, context)
         reply = proposer.call_proposer_llm(messages, model=model, base_url=endpoint, extra_body=options,
                                             log=log, context=context)
+        retry_reasons[key] = proposer.truncation_reason(reply)
         return proposer.extract_json_object(reply) or {}, visible
 
     failures = FailureIndex(archive, states, payload["routing_probes"])

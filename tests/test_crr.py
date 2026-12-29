@@ -931,7 +931,8 @@ def test_mhsa_three_seed_screen_and_recheck():
 
 
 
-def test_v29_frozen_competition(study, monkeypatch):
+@pytest.mark.parametrize("scenario", ["normal", "truncated", "budget"])
+def test_v29_frozen_competition(study, monkeypatch, scenario):
     from harness.policy_registry import read_json
     from harness.schemas import MetaPolicy
 
@@ -940,21 +941,37 @@ def test_v29_frozen_competition(study, monkeypatch):
         call = original(self, messages, tools, turn, timeout)
         context = json.loads(messages[-1]["content"]) if call.name == "try_parameters" else {}
         decision = context.get("po_decision", {})
-        if decision.get("mode_reason") == "last_turn_explore":
+        assert "mode_reason" not in decision
+        if turn == 4 and decision.get("search_mode") == "explore":
             return ToolCall("try_parameters", {"overrides": {"learning_rate": .0005}, "reason": "new rate"})
         return call
 
     stages = []
     frozen_by_round = {}
+    retries = set()
+    truncate = {("trajectory_diagnosis", None), ("outer_proposer", 0), ("outer_proposer", 3),
+                ("strategy_critic", None), ("strategy_reflector", None)}
 
     def propose(messages, **kwargs):
         data = json.loads(messages[-1]["content"])
         context = kwargs["context"]
         kind = context["kind"]
+        key = (kind, context.get("slot"))
+        if scenario == "truncated" and context["round"] == 1 and key in truncate:
+            if context["attempt"] == 1:
+                assert not context.get("retry_reason")
+                return "Truncated response (finish_reason=length)."
+            assert context["retry_reason"] == "Output truncated"
+            retries.add(key)
+        else:
+            assert not context.get("retry_reason")
         stages.append((context["round"], kind))
         if kind == "strategy_reflector":
             lessons = []
             assert len(data["candidates"]) == 3
+            if scenario == "budget":
+                assert any(record["outcome"] == "Pending" for record in data["candidates"])
+                return "{}"
             assert len(data["contrasts"]) == 6
             assert data["contrasts"]["C1-C0"]["scope"] == "component"
             if context["round"] == 1:
@@ -1053,12 +1070,32 @@ def test_v29_frozen_competition(study, monkeypatch):
     monkeypatch.setattr("traj_rsi.proposer.call_proposer_llm", propose)
     np.savez(next(study.root.rglob("TrajBERT_porto_train.npz")).with_name("TrajBERT_porto_test.npz"),
              traj=np.zeros((10, 2, 4)))
+    if scenario == "budget":
+        cohort = crr.Comparer.cohort
+
+        def overrun(self, role, *args, **kwargs):
+            rows = cohort(self, role, *args, **kwargs)
+            if role == "candidate":
+                self.used += crr.round_budget(4, 3)
+            return rows
+
+        monkeypatch.setattr(crr.Comparer, "cohort", overrun)
     code, path, summary = study(None, "--v29.4", "--memory-token-budget", "10000", "--rounds", "2", auto_final=True)
     assert code == 0
     audit = read_json(path.parent / "round-01-candidates.json")
     assert audit["valid_candidates"] == 3
     result = audit["competition"]
     assert len(result["competition"]) == 3
+    if scenario == "budget":
+        assert result["budget_spent"] and result["recheck_skipped"] and not result["accepted"]
+        assert result["promotion_outcome"] == "Pending"
+        assert result["winner"] in result["pending_validation"]
+        assert summary["rounds"][0]["acceptance_status"] == "pending"
+        assert summary["stop_reason"] == "train_budget"
+        assert (1, "strategy_reflector") in stages
+        return
+    if scenario == "truncated":
+        assert retries == truncate
     assert result["accepted"]
     assert result["promotion_outcome"] == "Accepted-P"
     assert result["competition"][result["winner"]]["memory_delta"]["changes"]["discovered"] > 0
@@ -1072,6 +1109,22 @@ def test_v29_frozen_competition(study, monkeypatch):
     reports = [read_json(f) for f in (path.parent / "searches").rglob("report.json")]
     assert len(reports) == 10
     assert all(report["experience_retrieval"] for report in reports)
+    for report in reports:
+        if report["role"] not in ("candidate", "recheck_candidate"):
+            continue
+        for row in report["cases"]:
+            trace = crr.read_jsonl(Path(row["run_dir"]) / "trace.jsonl")
+            calls = [e for e in trace if e["event"] == "decision" and e["stage"] == "optimize_po"]
+            first = row["policy_contexts"][0]["resolved"]
+            assert first["mode_reason"]
+            # The revised third candidate disables verification and diverges immediately.
+            if first["search_mode"] == "explore":
+                assert all(e["source"] != "shared_prefix" for e in calls)
+            else:
+                assert calls[0]["source"] == "shared_prefix"
+            if report["role"] == "recheck_candidate":
+                assert [e["source"] for e in calls[:3]] == ["shared_prefix"] * 3
+                assert calls[3]["source"] != "shared_prefix"
     second = read_json(path.parent / "round-02-candidates.json")
     assert summary["strategy_version"] == "29.4"
     assert summary["memory_token_budget"] == 10000
@@ -1162,7 +1215,11 @@ def test_v29_mode_selection_and_budget():
     assert route(policy, dict(state, remaining=1))["mode_reason"] == "last_turn_refine"
 
 
-@pytest.mark.parametrize("scenario", ["one_win", "no_memory", "tamper", "small_gain", "efficiency", "memory_only", "regression"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["one_win", "no_memory", "tamper", "noisy_recheck", "weak_pooled", "stage1_noisy",
+     "efficiency", "memory_only", "regression", "pooled_regression"],
+)
 def test_v29_recheck_guards(tmp_path, scenario):
     from types import SimpleNamespace as NS
 
@@ -1170,7 +1227,7 @@ def test_v29_recheck_guards(tmp_path, scenario):
     catalog.write_text("{}")
     comparer = object.__new__(crr.Comparer)
     comparer.v29 = comparer.trajectory_policy = True
-    comparer.options = NS(policy_min_gain=.01)
+    comparer.options = NS(policy_min_gain=None)
     comparer.completed_rollouts, comparer.used, comparer.sign = [], 0, 1
     comparer.suite = NS(budget=NS(stage_turns=4))
     calls = []
@@ -1181,17 +1238,26 @@ def test_v29_recheck_guards(tmp_path, scenario):
         calls.append((role, policy, first))
         if scenario == "tamper" and role == "candidate":
             distilled.write_text("changed")
-        gains = {"base": 0, "p1": .002, "p2": .003, "p3": .004 if scenario == "small_gain" else .03}
+        gains = {"base": 0, "p1": .002, "p2": .003, "p3": .03}
         values = [gains[policy]] * 3
-        if scenario in ("efficiency", "memory_only", "regression"):
+        if scenario == "stage1_noisy" and role == "candidate":
+            values = [.03, -.01, -.01] if policy != "p3" else [.04, .01, -.03]
+        elif scenario == "weak_pooled" and policy == "p3":
+            # Stage t = 1.15 (> 1.0) on both cohorts, but pooled 6-pair t = 1.81 (<= 2.015).
+            values = [.04, .02, -.01]
+        elif scenario in ("efficiency", "memory_only", "regression", "pooled_regression"):
             values = [0] * 3
             if scenario == "regression" and role == "recheck_candidate":
                 values = [-.04, .01, .01]
-        early = scenario in ("efficiency", "regression") and policy == "p3"
+            elif scenario == "pooled_regression" and policy == "p3":
+                values = [-.02, -.02, -.02] if role == "candidate" else [.01, .01, .01]
+        early = scenario in ("efficiency", "regression", "pooled_regression") and policy == "p3"
         trials = [dict(status="success", parent_config={}, effective_changes=[policy], step_id=f"optimize_po:{t}",
                        outer_validation=.4 if early or t == 4 else .2) for t in range(1, 5)]
         if role == "recheck_candidate" and scenario == "one_win":
             values = [.03, 0, 0]
+        elif role == "recheck_candidate" and scenario == "noisy_recheck":
+            values = [.03, .01, -.02]
         return [dict(seed=first+i, status="done", training_failures=0, partition_sha256="p",
                      baseline_weights_sha256="w", baseline_validation=.2, run_dir="test",
                      validation=.4 + gain,
@@ -1211,12 +1277,16 @@ def test_v29_recheck_guards(tmp_path, scenario):
         assert result["promotion_outcome"] == "Pending-M" and not result["accepted"]
         assert result["pending_validation"] == ["p3"]
         return
+    if scenario == "stage1_noisy":
+        assert len(calls) == 4 and result["recheck_skipped"]
+        assert result["promotion_outcome"] == "Rejected" and not result["accepted"]
+        return
     assert calls[-2:] == [("recheck_reference", "base", 2000), ("recheck_candidate", "p3", 2000)]
     if scenario == "efficiency":
         assert result["accepted"] and result["promotion_outcome"] == "Accepted-E"
         assert result["recheck"]["pooled"]["efficiency_gain"] == pytest.approx(.15)
         return
-    if scenario == "regression":
+    if scenario in ("regression", "pooled_regression"):
         assert not result["accepted"] and result["promotion_outcome"] == "Rejected"
         return
     assert not result["accepted"] and result["winner"] in result["pending_validation"]
@@ -1252,12 +1322,54 @@ def test_v29_curve_keeps_budget_and_uses_outer_mae():
 def test_v29_rank_prioritizes_performance_then_efficiency_then_memory():
     from traj_rsi.v29_evaluation import rank
 
-    def scores(p, e, m):
-        return dict(mean_gain=p, efficiency_gain=e, memory_delta=dict(gain=m), standard_error=0)
-    results = dict(a=scores(.03, .01, 0), b=scores(.025, .03, 0), c=scores(.01, .1, 10))
-    assert rank(results, list(results), .01) == "b"
+    def scores(p, e, m, se=.01, eff_se=.005):
+        return dict(mean_gain=p, efficiency_gain=e, memory_delta=dict(gain=m),
+                    standard_error=se, efficiency_standard_error=eff_se)
+    results = dict(a=scores(.03, .01, 0), b=scores(.025, .03, 0), c=scores(.01, .1, 10, se=.005))
+    assert rank(results, list(results)) == "b"
     results["a"] = scores(.03, .026, 1)
-    assert rank(results, list(results), .01) == "a"
+    assert rank(results, list(results)) == "a"
+    # Zero standard error compares performance strictly, breaking exact ties by efficiency then memory.
+    exact = dict(a=scores(.03, .01, 0, se=0, eff_se=0), b=scores(.025, .05, 5, se=0, eff_se=0))
+    assert rank(exact, list(exact)) == "a"
+    exact["b"] = scores(.03, .05, 0, se=0, eff_se=0)
+    assert rank(exact, list(exact)) == "b"
+
+
+def test_v29_scale_free_gate_is_invariant_across_metric_scales():
+    from statistics import mean, stdev
+    from traj_rsi.v29_evaluation import decide, screen
+
+    def stage(perf, eff, scale=1.0):
+        pairs = [dict(seed=i, gain=g * scale, efficiency_gain=e * scale,
+                      reference_training_failures=0, candidate_training_failures=0)
+                 for i, (g, e) in enumerate(zip(perf, eff))]
+        return dict(pairs=pairs, errors=[], complete=True, behavior_changed=True,
+                    mean_gain=mean(p["gain"] for p in pairs),
+                    standard_error=stdev(p["gain"] for p in pairs) / 3**.5,
+                    efficiency_gain=mean(p["efficiency_gain"] for p in pairs),
+                    memory_delta=dict(gain=0))
+
+    # Passing performance candidate scaled by 0.001x and 1000x gives identical outcomes.
+    for scale in (1e-3, 1.0, 1e3):
+        first = stage([.02, .03, .01], [0, 0, 0], scale)
+        second = stage([.025, .015, .005], [0, 0, 0], scale)
+        assert screen(first) == ("Performance", [])
+        verdict = decide(first, second)
+        assert verdict["passed"] and verdict["outcome"] == "Accepted-P"
+
+    # Efficiency-only candidate with non-negative final performance passes regardless of scale.
+    for scale in (1e-3, 1.0, 1e3):
+        first = stage([-.01, .02, .01], [.03, .02, .01], scale)
+        second = stage([.01, -.01, 0.0], [.025, .015, .005], scale)
+        assert screen(first)[0] == "Efficiency"
+        verdict = decide(first, second)
+        assert verdict["passed"] and verdict["outcome"] == "Accepted-E"
+
+    # V29 protocol settings record the scale-free statistical gate with no delta threshold.
+    cfg = crr.settings(v29=True)
+    assert cfg["acceptance_gate"] == "scale_free_paired_t_or_noninferior_efficiency"
+    assert "minimum_gain" not in cfg and "noninferiority_margin" not in cfg
 
 
 def test_v291_advisor_rejects_cross_candidate_evidence_and_handles_outage(monkeypatch):

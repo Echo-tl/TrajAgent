@@ -413,6 +413,12 @@ def extract_json_object(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def truncation_reason(reply):
+    if isinstance(reply, str) and reply.startswith("Truncated response"):
+        return "Output truncated"
+    return None
+
+
 def call_proposer_llm(messages: List[Dict[str, str]], model: str, base_url: Optional[str] = None,
                       timeout: Optional[float] = None, temperature: float = 0.2, extra_body=None, log=None, context=None) -> str:
     from openai import OpenAIError
@@ -853,7 +859,7 @@ def propose_with_llm(
             if policy_evidence is not None:
                 review["trajectory_input"] = dict(trajectory_audit, input_tokens=estimate(messages))
             audit.append(review)
-        if isinstance(raw_reply, str) and raw_reply.startswith("Truncated response"):
+        if truncation_reason(raw_reply):
             retry_reason = "Output truncated"
             review.update(status="truncated", reason=retry_reason)
             if repair_base is not None:

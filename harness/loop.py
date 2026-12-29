@@ -126,6 +126,10 @@ class UnifiedAgentLoop:
             parent_id = decision.get("rule_parent_id") or (
                 before.best_exp_id if decision["parent_mode"] == "best_overall" else fixed_id)
             parent = next((r for r in self.state.records if r.exp_id == parent_id), None)
+            # Both modes apply identical edits only when there are no overrides to inherit.
+            if (policy and policy.meta_policy and parent and parent_id == fixed_id == before.best_exp_id
+                    and not parent.overrides and "rule_parent_id" not in decision):
+                decision["parent_mode"] = "best_overall"
             parent_config = read_model_config(self.state.root, parent)
             if parent:
                 parent_state = training_state(self.state.root, parent, before.metric, before.higher_is_better)
