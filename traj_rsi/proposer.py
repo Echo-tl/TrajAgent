@@ -115,7 +115,10 @@ def policy_body(policy):
         except (ValidationError, TypeError):
             pass
     defaults = OptimizerPolicy(policy_version="defaults").model_dump(mode="json")
-    return {field: data.get(field, defaults[field]) for field in EVOLVABLE_FIELDS}
+    body = {field: data.get(field, defaults[field]) for field in EVOLVABLE_FIELDS}
+    if data.get("meta_policy"):
+        body["meta_policy"] = data["meta_policy"]
+    return body
 
 
 def leaves(policy):

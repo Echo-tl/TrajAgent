@@ -287,7 +287,8 @@ class ExperienceMemory:
         state, task, records = read_run(root)
         self.ingest(task, state["run_id"], records, state["config"])
 
-    def retrieve(self, memory, *, triggers=None, parent_config=None, audit=None, best_config=None, tested=()):
+    def retrieve(self, memory, *, triggers=None, parent_config=None, audit=None, best_config=None, tested=(),
+                 meta_policy=False):
         trigger = distilled_trigger(memory, triggers)
         if memory.problem_type == "continue" and not trigger and audit is None:
             return []
@@ -371,6 +372,8 @@ class ExperienceMemory:
                 multiplier *= 0.5
             if entry.conditions.get("early_stopped") is True:
                 multiplier *= 0.75
+            if meta_policy:
+                return multiplier * entry.usage.get("direction_reliability", 0.5)
             # Paired success is an association, not credit for a particular edit.
             return multiplier * entry.usage.get("direction_reliability", 0.5) * (0.5 + entry.usage.get("paired_reliability", 0.5))
 

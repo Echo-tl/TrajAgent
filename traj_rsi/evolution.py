@@ -5,6 +5,11 @@ import os
 from math import isfinite
 from statistics import mean
 from pathlib import Path
+from contextlib import closing
+from copy import copy
+from functools import partial
+from tempfile import TemporaryDirectory
+import sqlite3
 from uuid import uuid4
 
 from eval_harness.report import read_jsonl, save_comparison
@@ -70,6 +75,12 @@ def policy_activation(parent, candidate, cases):
             failures = case.get("tool_failures", {})
             if field == "include_previous_overrides":
                 count = sum(c["stage_name"] == "optimize_da" and c["turn"] > 1 for c in contexts) if not candidate.skip_repeated_da else 0
+            elif field == "meta_policy":
+                from harness.meta_policy import route
+                kind = "search_mode_or_parent_changed"
+                count = sum(parent.meta_policy.parent != candidate.meta_policy.parent or
+                            route(parent.meta_policy, c["meta_state"]) != route(candidate.meta_policy, c["meta_state"])
+                            for c in po if c.get("meta_state"))
             elif field == "rules":
                 kind = "rule_changed"
                 previous = candidate.model_copy(update={"rules": parent.rules})
@@ -120,6 +131,8 @@ def commit_decision(registry, patch, decision):
         if active.policy_version != patch.parent_policy_version:
             decision["acceptance_status"] = "rejected"
             decision["reasons"] = ["The active policy changed during evaluation."]
+            if "promotion_outcome" in decision:
+                decision["promotion_outcome"] = "Rejected"
         accepted = decision["acceptance_status"] == "accepted"
         current = patch.changes if accepted else active
         decision.update(active_policy_version=current.policy_version,
@@ -299,6 +312,8 @@ def competition_round(comparer, registry, study_id, index, parent, candidates, s
         # A runner-up may be proposed again. An idea that did not beat the reference may not.
         status = ("selected" if key == result["winner"] else "invalid" if not score["complete"]
                   else "not_confirmed" if score["mean_gain"] > 0 else "not_improved")
+        if key in result.get("pending_validation", []) and "promotion_outcome" in result:
+            status = "pending"
         records[key].update(status=status, competition=score)
         if key != winner:
             append_sim_entry(registry, candidate, dict(
@@ -319,13 +334,17 @@ def competition_round(comparer, registry, study_id, index, parent, candidates, s
     write_json(root / "candidate_policy.json", patch.changes.model_dump(mode="json"))
     write_json(root / "competition.json", result)
     check = result.get("recheck", {})
+    status = "accepted" if result["accepted"] else "rejected"
+    if result.get("promotion_outcome", "").startswith("Pending"):
+        status = "pending"
     decision = dict(comparison="crr", round_id=round_id, study_id=study_id, round_index=index,
                     backend="real", patch_id=winner, policy_rule=patch.rule,
                     selection_suite_sha256=patch.selection_suite_sha256,
                     candidate_policy_version=patch.changes.policy_version, parent_policy_version=parent.policy_version,
-                    candidate_evaluation_id=round_id, acceptance_status="accepted" if result["accepted"] else "rejected",
+                    candidate_evaluation_id=round_id, acceptance_status=status,
                     reasons=result["reasons"], mean_validation_gain=check.get("mean_gain"),
                     competition=result["competition"], full_search=check, budget_spent=result["budget_spent"],
+                    **({"promotion_outcome": result["promotion_outcome"]} if "promotion_outcome" in result else {}),
                     pending_validation=result.get("pending_validation", []),
                     recheck_skipped=result.get("recheck_skipped", False),
                     promotion_screen=result.get("promotion_screen", {}),
@@ -448,6 +467,35 @@ def write_back(initial, rows, args, llm_model, output, index, trajectories=None,
     write_gated(path, accepted, rejected, config, [f"study through round {index}"])
     return path, {"status": "written", "source_runs": len({r["run_id"] for r in rows}), "path": str(path), "admitted": len(accepted),
                   "rejected": len(rejected), "catalog_size": len(accepted)}
+
+
+def shadow_memory(rollout, *, trajectories, args, initial, study, index, output, frozen):
+    """Re-run the real gate on an isolated copy with exactly one additional arm."""
+    shadow = copy(trajectories)
+    with TemporaryDirectory(dir=output, prefix="shadow-") as folder:
+        shadow.path = Path(folder) / "memory.db"
+        with closing(sqlite3.connect(trajectories.path)) as source, closing(sqlite3.connect(shadow.path)) as target:
+            source.backup(target)
+        shadow.record_rollouts([rollout], study, index, None, False, [])
+        # No language synthesis during scoring. It runs once on the real combined write-back.
+        path, _ = write_back(initial, [], args, trajectories.suite.llm_model, Path(folder), index, shadow)
+        entries = read_json(path.with_suffix(".evidence.json"))
+    previous = {entry.experience_id: entry for entry in frozen}
+    counts = dict(verified=0, upgraded=0, discovered=0, contradicted=0, resolved=0)
+    for item in entries:
+        key = item["experience_id"]
+        old = previous.get(key)
+        usage = item["usage"]
+        grade = item["evidence_grade"]
+        if old:
+            counts["verified"] += max(0, usage.get("verification_count", 0) - old.usage.get("verification_count", 0))
+            counts["upgraded"] += int(old.evidence_grade == "B" and grade == "A")
+            counts["contradicted"] += int(grade == "C" and bool(item["counterexamples"]))
+            counts["resolved"] += int(old.usage.get("positive_suspended", False)
+                                      and not usage.get("positive_suspended") and grade in ("A", "B"))
+        elif grade in ("A", "B") and item["action"].get("changes"):
+            counts["discovered"] += 1
+    return counts
 
 
 def screen_round_candidates(parent, candidates, records):
@@ -644,8 +692,11 @@ def cycle(args):
             raise ValueError("--fork-audit requires a real nested PO validation suite.")
         per_round += 2 * len(selection.cases) * selection.budget.stage_turns
     comparison = getattr(args, "comparison", "full")
+    v29 = getattr(args, "v29", False)
     v1 = getattr(args, "trajectory_policy", False)
-    if v1:
+    if v29:
+        candidate_count = 3
+    elif v1:
         from .policy_evidence import ROLES
         candidate_count = len(ROLES)
     if v1 and (comparison != "crr" or proposer_mode != "llm" or not use_feedback):
@@ -658,7 +709,9 @@ def cycle(args):
             raise ValueError("Full-search competition requires a real nested PO study with its diagnosis evaluation.")
         args.rounds = min(args.rounds, crr.MAX_ROUNDS)
         turns = selection.budget.stage_turns
-        pilot_budget, per_round = 0, crr.competition_cost(turns, 0) + crr.round_budget(turns, candidate_count)
+        pilot_budget, per_round = 0, crr.round_budget(turns, candidate_count)
+        if not v29:
+            per_round += crr.competition_cost(turns, 0)
     per_round += pilot_budget
     limit = args.max_train_calls if args.max_train_calls is not None else args.rounds * (per_round + per_evidence)
     max_edits = getattr(args, "max_policy_edits", DEFAULT_MAX_POLICY_EDITS)
@@ -707,13 +760,14 @@ def cycle(args):
     comparer = None
     if comparison == "crr":
         comparer = crr.Comparer(argparse.Namespace(
-            trajectory_policy=v1,
+            trajectory_policy=v1, v29=v29,
             policy_min_gain=criteria.min_mean_net_validation_gain,
             backend=args.backend, gpu_id=getattr(args, "gpu_id", None), data_root=args.data_root,
             llm_base_url=args.llm_base_url, experience_retrieval=args.experience_retrieval,
             baseline_pool=args.baseline_pool, parallel=getattr(args, "parallel", None)), selection, output / "searches", read_json(initial_path))
     limits = TokenBudget.from_options(selection.llm_extra_body)
     synthesis = None
+    options = None
     if comparer and proposer_mode == "llm" and args.backend == "real":
         options = selection.llm_extra_body if proposer_model == selection.llm_model else {"token_budget": limits.model_dump()}
         synthesis = (proposer_model, proposer_base_url, options)
@@ -734,15 +788,21 @@ def cycle(args):
                "stop_reason": "interrupted", "rounds": [], "candidate_audits": [],
                "candidates_per_round": candidate_count, "max_evaluated_candidates_per_round": candidate_count if comparer else 1,
                "max_policy_edits": max_edits, "pilot_budget_per_round": pilot_budget, "comparison": comparison,
-               **({"competition_settings": crr.settings(comparer.options.policy_min_gain, mhsa=v1 and selection.model == "MHSA")} if comparer else {})}
+               **({"competition_settings": crr.settings(comparer.options.policy_min_gain, mhsa=v1 and selection.model == "MHSA", v29=v29)} if comparer else {})}
     rejections = stalls = 0
     if v1:
-        summary.update(trajectory_policy="v1", search_retrieval=False, normal_retrieval=True,
+        summary.update(trajectory_policy="v29" if v29 else "v1", search_retrieval=v29, normal_retrieval=True,
                        policy_config_evidence=trajectories.config_evidence, memory_comparisons=[])
         if auto_writeback and not getattr(args, "controls", None):
             # Build M0 from the diagnosis and its exploration branches before the first search.
             distilled, summary["initial_writeback"] = write_back(
                 initial_experiences, initial_trace_rows, args, selection.llm_model, output, 0, trajectories, synthesis)
+    if v29:
+        from .frozen_evidence import grade_map, DEFAULT_MEMORY_TOKENS
+        previous_grades = grade_map(initial_experiences) if initial_experiences else None
+        summary.update(strategy_version="29.4",
+                       memory_token_budget=getattr(args, "memory_token_budget", None) or DEFAULT_MEMORY_TOKENS,
+                       strategy_memory=str(registry / "strategy_memory.json"))
     round_results = []
     last_feedback = []
     write_json(output / "study.json", summary)
@@ -793,7 +853,20 @@ def cycle(args):
         summary["candidate_audits"].append(audit_path.name)
         write_json(output / "study.json", summary)
         prepared_reference = None
-        if v1:
+        if v29:
+            if summary["remaining_train_calls"] < per_round:
+                summary["stop_reason"] = "train_budget"
+                break
+            frozen = comparer._freeze_memory(distilled)
+            catalog = read_gated(frozen)
+            comparer.shadow_memory = partial(shadow_memory, trajectories=trajectories, args=args,
+                                             initial=initial_experiences, study=study_id, index=index,
+                                             output=output, frozen=catalog)
+            pair = dict(status="frozen", train_calls=0, catalog_size=len(catalog),
+                        memory_sha256=crr.digest_file(frozen))
+            audit["memory_comparison"] = pair
+            summary["memory_comparisons"].append(pair)
+        elif v1:
             catalog = read_gated(distilled) if distilled else []
             pair = dict(round_index=index, policy=parent.policy_version, catalog_size=len(catalog),
                         status="empty_memory", mean_gain=None, train_calls=0)
@@ -846,7 +919,35 @@ def cycle(args):
         if proposer_mode == "llm":
             diagnosis = None
             policy_evidence = None
-            if v1:
+            if v29:
+                from . import co_evolution, strategy_learning
+                from .policy_evidence import parameter_space
+                payload, replay = co_evolution.evidence(
+                    selection, parent, trajectories.groups(active_evaluation), catalog,
+                    read_json(frozen)["gate"]["grade_counts"], round_results, parameter_space(selection.model),
+                    previous_grades)
+                previous_grades = grade_map(catalog)
+                payload["memory_profile"]["token_budget"] = summary["memory_token_budget"]
+                payload["memory_profile"]["sha256"] = pair["memory_sha256"]
+                audit["memory_summary"] = payload["memory_profile"]["summary"]
+                strategy_archive = strategy_learning.history(registry)
+                payload["strategy_memory"] = strategy_archive[-9:]
+                diagnosis = co_evolution.diagnose(payload, proposer_model, proposer_base_url, options,
+                                                  output / "llm_calls.jsonl", index)
+                write_json(output / f"strategy_diagnosis_round_{index}.json", diagnosis)
+                audit["trajectory_diagnosis"] = diagnosis["status"]
+                payload["strategy_diagnosis"] = diagnosis
+                write_json(output / f"policy_evidence_round_{index}.json", payload)
+                candidates = co_evolution.propose(payload, replay, parent, selection, criteria, proposer_model,
+                                                  proposer_base_url, options, output / "llm_calls.jsonl", index, audit, strategy_archive)
+                if "critic" in audit:
+                    write_json(output / f"strategy_critic_round_{index}.json", audit["critic"])
+                if crr.digest_file(frozen) != pair["memory_sha256"]:
+                    raise ValueError("Frozen memory changed during proposal.")
+                if len(candidates) != 3:
+                    audit["incomplete_candidates"] = len(candidates)
+                    candidates = []
+            elif v1:
                 from .policy_evidence import build_evidence
                 from .proposer import model_parameter_groups
                 groups = trajectories.groups(active_evaluation)
@@ -885,8 +986,9 @@ def cycle(args):
             audit["gated_long_term_memory"] = gated_memory
             states = crr.search_states(evidence_dirs[-1] if evidence_dirs else Path(initial_path).parent) if comparer else ()
             if v1:
-                audit["replay_states"] = len(history_states)
-            for slot in range(1, candidate_count + 1):
+                audit["replay_states"] = len(replay if v29 else history_states)
+            legacy_slots = () if v29 else range(1, candidate_count + 1)
+            for slot in legacy_slots:
                 record = {"slot": slot, "status": "proposing", "attempts": []}
                 if v1:
                     record["role"] = tuple(ROLES)[slot - 1]
@@ -924,7 +1026,7 @@ def cycle(args):
                 if v1:
                     from .policy_feedback import replay_overlap
                     audit["replay_overlap"] = replay_overlap(parent, candidates, states)
-            if v1 and candidates:
+            if v1 and not v29 and candidates:
                 candidates = select_for_competition(parent, candidates, audit, states, selection.higher_is_better)
                 audit["replay_overlap"] = replay_overlap(parent, candidates, states)
             if comparer and not candidates:
@@ -939,6 +1041,13 @@ def cycle(args):
                                             "patch": proposal.model_dump(mode="json")})
         if comparer and not candidates and audit.get("action") != "COLLECT_EVIDENCE":
             stalls += 1
+            if v29:
+                audit.update(valid_candidates=audit.get("incomplete_candidates", 0), selected_patch_id=None)
+                write_json(audit_path, audit)
+                summary["outer_token_usage"] = outer_usage(output / "llm_calls.jsonl")
+                if not summary["rounds"]:
+                    summary["experience_writeback"] = dict(summary["initial_writeback"], round_index=0)
+                continue
             if ("observation" in audit or v1) and auto_writeback:
                 distilled, summary["experience_writeback"] = write_back(
                     initial_experiences, latest_trace_rows, args, selection.llm_model, output, index, trajectories, synthesis)
@@ -982,7 +1091,7 @@ def cycle(args):
             break
         if comparer:
             tested = competition_round(comparer, registry, study_id, index, parent, candidates, selection,
-                                       distilled, audit, summary["remaining_train_calls"], prepared_reference)
+                                       frozen if v29 else distilled, audit, summary["remaining_train_calls"], prepared_reference)
             patch = tested[0] if tested else None
             winner = patch.changes.policy_version if patch and audit["competition"]["winner"] else None
             accepted = bool(tested and tested[2]["acceptance_status"] == "accepted")
@@ -990,12 +1099,30 @@ def cycle(args):
             trajectories.record_rollouts(comparer.completed_rollouts[1:] if prepared_reference else comparer.completed_rollouts,
                                          study_id, index, winner, accepted,
                                          recheck.get("pairs", []))
-            if v1:
+            if v29:
+                if tested:
+                    audit["reflection"] = strategy_learning.reflect(
+                        registry, output, study_id, index, trajectories.groups(active_evaluation), parent,
+                        candidates, audit, tested[2], proposer_model, proposer_base_url, options, output / "llm_calls.jsonl")
+                audit["hypothesis_feedback"] = [
+                    dict(hypothesis=c.reason, policy=c.changes.policy_version,
+                         pending=c.patch_id in audit["competition"].get("pending_validation", []),
+                         screening=audit["competition"].get("promotion_screen", {}).get(c.patch_id, {}).get("outcome"),
+                         competition=audit["competition"]["competition"].get(c.patch_id, {}).get("mean_gain"),
+                         recheck=recheck.get("mean_gain") if c.changes.policy_version == winner else None)
+                    for c in candidates]
+            elif v1:
                 from .policy_feedback import hypothesis_feedback
                 last_feedback = hypothesis_feedback(trajectories.groups(active_evaluation), index, parent,
                                                     candidates, audit["competition"])
                 audit["hypothesis_feedback"] = last_feedback
             round_results.append(dict(round_index=index, winner=winner, accepted=accepted,
+                                      hypotheses=audit.get("hypothesis_feedback", []) if v29 else [],
+                                      promotion_outcome=audit["competition"].get("promotion_outcome"),
+                                      competition={c.changes.policy_version: {
+                                          k: v for k, v in audit["competition"]["competition"].get(c.patch_id, {}).items()
+                                          if k in ("mean_gain", "standard_error", "wins", "changed_seeds", "efficiency_gain", "memory_delta")}
+                                          for c in candidates},
                                       policies={c.changes.policy_version: policy_diff(parent, c.changes) for c in candidates},
                                       reasons=tested[2]["reasons"] if tested else audit["competition"]["reasons"],
                                       rc_summary={k: v for k, v in recheck.items() if k != "pairs"},
@@ -1045,6 +1172,8 @@ def cycle(args):
                  "remaining_train_calls": summary["remaining_train_calls"],
                  "distilled_experiences": str(distilled) if distilled is not None else None}
         if v1:
+            if v29:
+                entry["reflection"] = audit["reflection"]
             entry["memory_comparison"] = pair
             entry["total_train_calls"] = decision["train_calls"] + pair["train_calls"]
         if trajectories:

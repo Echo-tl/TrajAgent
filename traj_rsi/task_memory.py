@@ -26,6 +26,8 @@ def copy_state(source, target, gated):
     target.mkdir(parents=True, exist_ok=True)
     for name in ("registry.json", "trajectories.sqlite3", "evolution_memory.jsonl"):
         shutil.copyfile(source / name, target / name)
+    if (source / "strategy_memory.json").is_file():
+        shutil.copyfile(source / "strategy_memory.json", target / "strategy_memory.json")
     archive = gated.with_suffix(".evidence.json")
     if archive.exists():
         shutil.copyfile(archive, target / "gated.evidence.json")

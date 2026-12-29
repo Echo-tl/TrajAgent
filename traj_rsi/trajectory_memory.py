@@ -208,6 +208,12 @@ class TrajectoryMemory:
                                or r["seed"] != case["seed"] for r in rows):
                 raise ValueError("Trajectory evidence does not match the evaluation.")
             steps = compact_steps(rows, base, sign)
+            contexts = {ctx["turn"]: ctx for ctx in case.get("policy_contexts", []) if ctx.get("meta_state")}
+            for step in steps:
+                ctx = contexts.get(step["turn"])
+                if ctx and step["stage"] == "optimize_po":
+                    step.update(meta_state=ctx["meta_state"], search_mode=ctx["resolved"]["search_mode"],
+                                target_memory_id=ctx["resolved"]["target_memory_id"])
             if getattr(self, "config_evidence", False):
                 if steps:
                     steps[0]["selected_exp_id"] = case.get("selected_exp_id")
@@ -254,6 +260,7 @@ class TrajectoryMemory:
     def experience_usage(self, *, update_reliability=False, catalog=()):
         """Recompute usage from unique diagnosis steps, including unsuccessful attempts."""
         stats = {}
+        verified = defaultdict(lambda: defaultdict(list))
         matched = defaultdict(lambda: defaultdict(list))
         paired = defaultdict(lambda: defaultdict(dict))
         joint = defaultdict(lambda: defaultdict(dict))
@@ -305,6 +312,8 @@ class TrajectoryMemory:
                                 direction = link["experience_type"]
                                 if direction in ("positive", "negative") and seed is not None:
                                     last_use[eid] = runs[run][0]
+                                    if step.get("search_mode") == "verify" and step.get("target_memory_id") == eid:
+                                        verified[eid][partition, seed].append(step["gain"])
                                     matched[eid][partition, seed].append(
                                         step["gain"] if direction == "positive" else -step["gain"])
                 if len(adopted) == 1:
@@ -331,6 +340,10 @@ class TrajectoryMemory:
                 usage.update(paired_wins=wins, paired_losses=losses, paired_mean_gain=mean(outcomes),
                              paired_ties=len(outcomes) - wins - losses,
                              paired_reliability=(wins + 1) / (wins + losses + 2))
+            if update_reliability and verified[eid]:
+                votes = [mean(group) for group in verified[eid].values()]
+                usage.update(verification_count=len(votes), positive_count=sum(v > 0 for v in votes),
+                             negative_count=sum(v < 0 for v in votes))
             if update_reliability and matched[eid]:
                 # Did the observed action reproduce the predicted sign? Not a causal retrieval label.
                 signs = [mean(values) for values in matched[eid].values()]

@@ -38,6 +38,7 @@ class UnifiedAgentLoop:
 
     def run(self, allowed: Tuple[str, ...], instruction: str):
         observations = []
+        self.verify_steps = 0
         if self.experiences is None:
             self.experiences = ExperienceMemory()
             if self.state.config.experience_retrieval:
@@ -116,6 +117,8 @@ class UnifiedAgentLoop:
             before = before.model_copy(update={"gain_from_parent": rule_state["facts"]["gain_from_parent"]})
             inputs = signals(before)
             decision = resolve(policy, **inputs)
+            if policy and policy.meta_policy:
+                decision["parent_mode"] = "best_overall" if policy.meta_policy.parent == "best" else "fixed_baseline"
             fixed_id = before.parent_exp_id
             if policy and policy.rules and not (turn == 1 and self.initial_overrides is not None):
                 decision = apply_rules(policy, decision, rule_state, fixed_id, before.best_exp_id, rule_trace)
@@ -139,7 +142,11 @@ class UnifiedAgentLoop:
         assigned = turn == 1 and before.stage == Stage.OPTIMIZE_PO and self.initial_overrides is not None
         active = enabled and not assigned
         retrieved = self.experiences.retrieve(before, triggers=triggers, parent_config=parent_config,
-                                              audit=audit if context else None, best_config=best_config, tested=tested) if active else []
+                                              audit=audit if context else None, best_config=best_config,
+                                              tested=tested, meta_policy=bool(context and policy and policy.meta_policy)) if active else []
+        if context and policy and policy.meta_policy:
+            from .meta_policy import prioritize_evidence
+            retrieved = prioritize_evidence(retrieved)
         injected, items = [], []
         remaining_tokens = EXPERIENCE_TOKEN_BUDGET
         for entry in retrieved:
@@ -153,6 +160,14 @@ class UnifiedAgentLoop:
         matched = distilled_trigger(before, triggers) if ids else None
         trigger = (matched or before.problem_type) if injected else None
         if context:
+            if policy and policy.meta_policy and not assigned:
+                from .meta_policy import memory_options, route
+                meta_state = dict(turn=turn, remaining=self.state.config.stage_turns - turn + 1,
+                                  stagnation=before.consecutive_non_improvements,
+                                  verified=self.verify_steps, options=memory_options(items))
+                decision.update(route(policy.meta_policy, meta_state))
+                self.verify_steps += int(decision["search_mode"] == "verify")
+                context["meta_state"] = meta_state
             from .search_space import memory_bundles
             bundles = memory_bundles(items, rule_state, parent_id, decision["limit"], decision)
             if bundles:
@@ -218,6 +233,9 @@ class UnifiedAgentLoop:
                 }
         payload = json.loads(messages[-1]["content"])
         if context:
+            if context.get("meta_state"):
+                request = json.dumps([messages, tools], sort_keys=True, ensure_ascii=False)
+                context["request_digest"] = sha256(request.encode()).hexdigest()
             context.update(parameter_groups=getattr(self.state, "parameter_groups", {}),
                            prioritized_categories=payload.get("parameter_priority", []))
         self.state.trace("policy_context", turn=turn, records=len(self.state.records),

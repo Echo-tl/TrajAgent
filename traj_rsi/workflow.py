@@ -218,7 +218,8 @@ def run_workflow(args):
     suites = prepare_suites(args, result.selection)
     from eval_harness import sequence
     comparison = comparison_mode(args, suites)
-    v1 = getattr(args, "trajectory_policy", False)
+    v29 = getattr(args, "v29", False)
+    v1 = v29 or getattr(args, "trajectory_policy", False)
     if v1 and (comparison != "crr" or getattr(args, "controls", None)):
         raise ValueError("--trajectory-policy requires nested PO with CRR and no control policies.")
     controls = read_json(args.controls) if getattr(args, "controls", None) else None
@@ -243,11 +244,15 @@ def run_workflow(args):
         identity["initial_branches"] = ["initial", "explore_a", "explore_b"]
     identity["targeted"] = targeted
     if v1:
-        identity["trajectory_policy"] = "v1"
-        identity.update(memory_execution="paired", policy_config_evidence=True)
+        identity["trajectory_policy"] = "v29" if v29 else "v1"
+        identity.update(memory_execution="frozen" if v29 else "paired", policy_config_evidence=True)
+    if v29:
+        from .frozen_evidence import DEFAULT_MEMORY_TOKENS
+        identity["strategy_version"] = "29.4"
+        identity["memory_token_budget"] = getattr(args, "memory_token_budget", None) or DEFAULT_MEMORY_TOKENS
     if comparison == "crr":
         identity["comparison"] = {"kind": "crr", **competition_settings(
-            gate.min_gain if gate.unit == "abs" else None, mhsa=mhsa_policy)}
+            gate.min_gain if gate.unit == "abs" else None, mhsa=mhsa_policy, v29=v29)}
     if isolated:
         identity["diagnosis"] = suites[0].model_dump(mode="json")
     if porto or sequence.nested_validation(suites[0]):
@@ -286,7 +291,7 @@ def run_workflow(args):
         root = getattr(args, "memory_root", None) or default_root
         if v1:
             # Do not inherit free-form policies or mix checkpoints across protocols.
-            root = root / "trajectory-policy-v1-config"
+            root = root / ("trajectory-policy-v29" if v29 else "trajectory-policy-v1-config")
         legacy = getattr(args, "import_memory", None)
         shared = TaskMemory(root.resolve(), identity, legacy)
         if not isolated and not nested and not shared.source and not getattr(args, "memory_root", None):
@@ -301,6 +306,12 @@ def run_workflow(args):
     memory = registry / "gated.json"
     prior = memory if memory.is_file() else None
     parent, blocked = quarantine(registry, active_policy(registry))
+    if v29 and parent.meta_policy is None:
+        if (registry / "registry.json").exists():
+            raise ValueError("V29 checkpoint has no meta-policy.")
+        from harness.schemas import MetaPolicy, OptimizerPolicy
+        parent = OptimizerPolicy(policy_version="po-v29-initial", meta_policy=MetaPolicy())
+        write_json(registry / "registry.json", {"current": parent.model_dump(mode="json"), "decisions": []})
     inherited = dict(enabled=bool(shared), source=str(shared.source) if shared and shared.source else None,
                      root=str(shared.root) if shared else None, policy=parent.policy_version, experiences=count,
                      quarantined_guidance=blocked)
@@ -365,6 +376,8 @@ def run_workflow(args):
     config.fork_audit = getattr(args, "fork_audit", False)
     config.targeted = targeted
     config.trajectory_policy = v1
+    config.v29 = v29
+    config.memory_token_budget = identity.get("memory_token_budget")
     config.comparison, config.controls, config.parallel = comparison, controls, parallel
     if comparison == "crr":
         config.baseline_pool = options.baseline_pool

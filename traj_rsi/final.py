@@ -119,7 +119,7 @@ def evaluate(args):
             or policies["frozen"].policy_version != result["active_policy"]):
         raise ValueError("Policy version mismatch.")
     memories = {key: snapshot(key + "_memory") for key in policies}
-    v1 = protocol.get("trajectory_policy") == "v1"
+    v1 = protocol.get("trajectory_policy") in ("v1", "v29")
     ablation = v1 or getattr(args, "ablation", False)
     arms = {"initial": ("initial", "initial"), "frozen": ("frozen", "initial")}
     if ablation:

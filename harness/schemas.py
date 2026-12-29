@@ -205,7 +205,27 @@ class SearchRule(CheckedModel):
     fallback: Tuple[RuleAction, ...] = Field(default=(), max_length=2)
 
 
+class MetaPolicy(CheckedModel):
+    """First applicable rule wins. Exploration is always available as fallback."""
+    order: Tuple[Literal["conflict", "stalled", "reliable", "uncertain"], ...] = (
+        "conflict", "reliable", "uncertain", "stalled")
+    stall_after: StrictInt = Field(default=2, ge=1, le=4)
+    max_verify_steps: StrictInt = Field(default=1, ge=0, le=3)
+    similar_A_action: Literal["exploit", "verify"] = "exploit"
+    similar_B_action: Literal["verify", "explore"] = "verify"
+    opening: Literal["adaptive", "explore", "verify"] = "adaptive"
+    finish: Literal["refine", "adaptive", "explore"] = "refine"
+    parent: Literal["best", "baseline"] = "best"
+
+    @model_validator(mode="after")
+    def complete_order(self):
+        if len(self.order) != 4 or len(set(self.order)) != 4:
+            raise ValueError("Specify each search condition exactly once.")
+        return self
+
+
 class OptimizerPolicy(CheckedModel):
+    meta_policy: Optional[MetaPolicy] = None
     policy_version: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     parent_policy_version: Optional[str] = None
     patch_id: Optional[str] = None
@@ -242,6 +262,10 @@ class OptimizerPolicy(CheckedModel):
     def upgrade_po_guards(cls, data):
         if isinstance(data, dict):
             data = dict(data)
+            # Read older V29 snapshots. New proposals use MetaPolicy directly and reject retired fields.
+            meta = data.get("meta_policy")
+            if isinstance(meta, dict) and "min_confidence" in meta:
+                data["meta_policy"] = {k: v for k, v in meta.items() if k != "min_confidence"}
             data.pop("experience_top_k", None)  # Discard obsolete limits from historical snapshots.
             for field in ("skip_repeated_po", "avoid_noop_po", "include_parent_config"):
                 if data.get(field) is False:

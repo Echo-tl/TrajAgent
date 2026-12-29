@@ -168,6 +168,11 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
             payload["po_parent_configuration"] = read_model_config(state.root, parent)
             payload["po_decision"] = {**signals(working), **decision}
             system += " Follow po_decision and the effective change limit relative to po_parent_configuration. "
+            if decision.get("search_mode"):
+                system += (" Use po_decision.search_mode as a soft search preference. Exploit: use the target"
+                           " or refine the best known edit. Verify: test target_memory_id in isolation on the"
+                           " stated parent, controlling unrelated changes. Explore: prefer novel untried edits."
+                           " Cite used memories in experience_ids. Explain deviations. Respect legality and budget.")
             system += GUIDANCE.get(decision["action"], "")
             if decision.get("memory_bundles"):
                 system += (" You may follow a complete memory_bundles edit "

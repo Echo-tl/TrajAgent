@@ -74,6 +74,8 @@ def main(argv=None):
     evolve.add_argument("--data-root", type=Path, default=os.environ.get("AUGMOVE_DATA_ROOT"))
     evolve.add_argument("--gpu-id", type=int)
     evolve.add_argument("--output-dir", type=Path, default=Path("eval_runs/workflows"))
+    evolve.add_argument("--memory-token-budget", type=int,
+                        help="Estimated token cap for frozen examples per outer request (default 8192).")
     evolve.add_argument("--memory-root", type=Path, help="Optional override; defaults to project/runtime/long_term_memory regardless of --output-dir")
     memory = evolve.add_mutually_exclusive_group()
     memory.add_argument("--no-long-term-memory", action="store_true", help="Run without reading or publishing shared memory")
@@ -89,6 +91,8 @@ def main(argv=None):
                         "full runs separate complete searches.")
     evolve.add_argument("--parallel", type=int, choices=range(1, 9),
                         help="Trainings that share the GPU at the same time. Default: 3 for crr on a GPU, otherwise 1.")
+    evolve.add_argument("--v29", "--v29.1", "--v29.2", "--v29.3", "--v29.4", action="store_true",
+                        help="V29.4: frozen memory evidence, diagnosis, mutation, critique and reflection with frozen-memory CRR.")
     evolve.add_argument("--trajectory-policy", action="store_true",
                         help="V1: run with memory, then compare three PO strategies without retrieval, "
                              "keep memory write-back and run four arms at final evaluation.")
@@ -113,6 +117,8 @@ def main(argv=None):
     evolve.add_argument("--no-final-test", action="store_true",
                         help="Freeze the formal workflow without starting the sealed four-arm test.")
     args = parser.parse_args(argv)
+    if getattr(args, "memory_token_budget", None) is not None and args.memory_token_budget <= 0:
+        parser.error("--memory-token-budget must be positive")
     previous_wait = os.environ.get("TRAJAGENT_BALANCE_WAIT_SECONDS")
     if getattr(args, "balance_wait_seconds", None) is not None:
         if args.balance_wait_seconds < 0:

@@ -17,7 +17,8 @@ def memory_bundles(items, data, parent_id, limit, decision=None):
         if (item.get("source") != "distilled" or item.get("evidence_grade") != "A"
                 or item.get("direction") != "positive"
                 or item.get("retrieval_match", {}).get("class") != "exact"
-                or item["retrieval_match"].get("confidence_multiplier", 0) < 0.5):
+                or ("search_mode" not in (decision or {})
+                    and item["retrieval_match"].get("confidence_multiplier", 0) < 0.5)):
             continue
         action = item.get("action") or {}
         edits = action.get("changes")

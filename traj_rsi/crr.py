@@ -18,6 +18,7 @@ from harness.state import write_json
 from .fork_audit import active
 from .proposer import policy_diff
 from .writeback import read_gated
+from . import v29_evaluation as v29
 
 SEEDS = 3
 MAX_ROUNDS = 3
@@ -46,7 +47,12 @@ def round_budget(turns, candidates):
 MHSA_MIN_GAIN = 0.0035
 
 
-def settings(minimum_gain=None, *, mhsa=False):
+def settings(minimum_gain=None, *, mhsa=False, v29=False):
+    if v29:
+        return dict(protocol="v29", competition_seed=ROLLOUT_SEED, recheck_seed=RECHECK_SEED,
+                    seeds=SEEDS, references_in_recheck=1, patience=PATIENCE, minimum_gain=minimum_gain,
+                    competition_memory="round_start_frozen_snapshot", recheck_memory="round_start_frozen_snapshot",
+                    acceptance_gate="performance_or_noninferior_efficiency", noninferiority_margin=minimum_gain)
     return dict(protocol="full_search_rc_v4", competition_seed=ROLLOUT_SEED,
                 recheck_seed=RECHECK_SEED, seeds=SEEDS,
                 references_in_recheck=1, patience=PATIENCE,
@@ -164,16 +170,28 @@ class SharedPrefix:
         self.calls = {e["turn"]: e for e in read_jsonl(Path(reference["run_dir"]) / "trace.jsonl")
                       if e["event"] == "decision" and e["stage"] == "optimize_po"}
         self.parent, self.policy = parent, policy
+        self.digests = {ctx["turn"]: ctx["request_digest"] for ctx in reference.get("policy_contexts", [])
+                        if ctx.get("request_digest")}
+        if policy.meta_policy:
+            self.live = not self.digests
+            return
         self.live = not {field.split(".")[0] for field in policy_diff(parent, policy)} <= TRACKED
 
     def call(self, turn, context):
-        self.live = self.live or turn not in self.calls or triggered(self.parent, self.policy, context)
+        if self.policy.meta_policy:
+            self.live = (self.live or turn not in self.calls or turn not in self.digests
+                         or self.digests[turn] != context.get("request_digest"))
+        else:
+            self.live = self.live or turn not in self.calls or triggered(self.parent, self.policy, context)
         if self.live:
             return None
         event = self.calls[turn]
         arguments = event.get("arguments")
         if arguments is not None and event.get("reason") is not None:
             arguments = {**arguments, "reason": event["reason"]}
+        citations = event.get("agent_report", {}).get("cited_experience_ids")
+        if self.policy.meta_policy and citations and arguments is not None:
+            arguments = {**arguments, "experience_ids": citations}
         return ToolCall(event["tool"], arguments, source="shared_prefix")
 
 
@@ -295,9 +313,11 @@ def joint_verdict(competition, recheck, minimum, promotion_eligible, with_memory
 
 class Comparer:
     trajectory_policy = False
+    v29 = False
 
     def __init__(self, options, suite, root, initial):
-        self.trajectory_policy = getattr(options, "trajectory_policy", False)
+        self.v29 = getattr(options, "v29", False)
+        self.trajectory_policy = self.v29 or getattr(options, "trajectory_policy", False)
         self.options, self.suite, self.root = options, suite, Path(root)
         self.sign = 1 if suite.higher_is_better else -1
         self.data = Path(read_json(Path(initial["cases"][0]["run_dir"]) / "state.json")["config"]["formatted_input"])
@@ -306,7 +326,7 @@ class Comparer:
 
     def cohort(self, role, policy, first, distilled, parent=None, reference=()):
         memory_confirmation = role in ("recheck_reference", "recheck_candidate") and distilled is not None
-        isolated = self.trajectory_policy and role != "normal" and not memory_confirmation
+        isolated = self.trajectory_policy and not self.v29 and role != "normal" and not memory_confirmation
         experience_enabled = (bool(distilled is not None or role == "normal")
                               if self.trajectory_policy else bool(getattr(self.options, "experience_retrieval", False)))
         options = vars(self.options).copy()
@@ -337,6 +357,11 @@ class Comparer:
             if isolated and (row["retrieval_hits"] or any(
                     ctx.get("retrieval_enabled") or ctx.get("injected") for ctx in row["policy_contexts"])):
                 raise ValueError("Long-term memory detected during isolated trajectory-policy evaluation.")
+            if self.v29 and row["status"] == "done":
+                # Training is complete. Keep outer scores out of the optimizer's prompts.
+                outer = read_json(Path(row["run_dir"]) / "outer_metrics.json")
+                for trial in row["po_trials"]:
+                    trial["outer_validation"] = outer.get(trial["exp_id"], {}).get(self.suite.metric_name)
             return dict(row, llm_seed=llm_seed)
 
         seeds = range(first, first + SEEDS)
@@ -347,7 +372,7 @@ class Comparer:
         report = dict(evaluation_id=evaluation, version=policy.policy_version, llm_model=self.suite.llm_model,
                       suite_purpose="diagnosis", single_outer=True, cases=rows)
         if self.trajectory_policy:
-            report.update(trajectory_policy="v1", role=role,
+            report.update(trajectory_policy="v29" if self.v29 else "v1", role=role,
                           experience_retrieval=experience_enabled,
                           distilled_experiences_sha256=digest_file(distilled) if distilled else None)
         write_json(directory / "report.json", report)
@@ -379,6 +404,24 @@ class Comparer:
                     catalog_sha256=digest_file(catalog) if catalog else None,
                     status="paired" if result["complete"] else "invalid")
 
+    shadow_memory = None
+
+    def _shadow(self):
+        if self.v29 and self.shadow_memory:
+            return self.shadow_memory(self.completed_rollouts[-1])
+        return {}
+
+    def _compare(self, refs, rows, reference_memory):
+        result = comparison(refs, rows, self.sign)
+        if self.v29:
+            candidate_memory = self._shadow()
+            changes = {key: candidate_memory[key] - value for key, value in reference_memory.items()}
+            # Count independently verified evidence, not citations or rejected entries.
+            gain = sum(changes.get(key, 0) for key in ("verified", "upgraded", "discovered", "resolved"))
+            delta = dict(reference=reference_memory, candidate=candidate_memory, changes=changes, gain=gain)
+            v29.objectives(result, refs, rows, self.suite.budget.stage_turns, self.sign, delta)
+        return result
+
     def compete(self, parent, candidates, distilled, index, remaining, *, prepared_reference=None):
         self.completed_rollouts.clear()
         start = self.used
@@ -387,17 +430,29 @@ class Comparer:
         results = {}
         outcome = dict(competition=results, winner=None, accepted=False, budget_spent=False)
         # Reserve the recheck first. Otherwise a full competition could be paid for and never confirmed.
-        qualified = {p.patch_id for p in candidates if not self.trajectory_policy or self._promotion_eligible(p)}
+        qualified = {p.patch_id for p in candidates if self.v29 or not self.trajectory_policy or self._promotion_eligible(p)}
         reserved = competition_cost(turns, len(candidates)) + (competition_cost(turns, 1) if qualified else 0)
         if prepared_reference is not None:
             reserved -= competition_cost(turns, 0)
         if reserved > remaining:
             return dict(outcome, budget_spent=True, reasons=["Insufficient budget for a competition and its recheck."])
-        memory_available = bool(self.trajectory_policy and qualified and distilled is not None and read_gated(distilled))
-        frozen_memory = self._freeze_memory(distilled) if memory_available else None
+        frozen_memory = None
+        if self.v29:
+            if len(candidates) != 3 or len(qualified) != 3:
+                raise ValueError("V29 requires three distinct candidates.")
+            if prepared_reference is not None or distilled is None:
+                raise ValueError("V29 requires a fresh reference and a frozen catalog.")
+            frozen_memory = self._freeze_memory(distilled)
+            distilled = frozen_memory
+        elif self.trajectory_policy and qualified and distilled is not None and read_gated(distilled):
+            frozen_memory = self._freeze_memory(distilled)
         memory_hash = digest_file(frozen_memory) if frozen_memory else None
+        if self.v29:
+            outcome["memory_sha256"] = memory_hash
         if prepared_reference is None:
             refs = self.cohort("reference", parent, first, distilled)
+            if self.v29 and digest_file(distilled) != memory_hash:
+                raise ValueError("Frozen memory changed during reference competition.")
         else:
             role, _, report = prepared_reference
             refs = report["cases"]
@@ -406,9 +461,12 @@ class Comparer:
                     or [r["seed"] for r in refs] != list(range(first, first + SEEDS))):
                 raise ValueError("Invalid precomputed memory-free reference.")
             self.completed_rollouts.append(prepared_reference)
+        reference_memory = self._shadow()
         for patch in candidates:
             rows = self.cohort("candidate", patch.changes, first, distilled, parent, refs)
-            results[patch.patch_id] = comparison(refs, rows, self.sign)
+            if self.v29 and digest_file(distilled) != memory_hash:
+                raise ValueError("Frozen memory changed during V29 competition.")
+            results[patch.patch_id] = self._compare(refs, rows, reference_memory)
         eligible = [key for key, result in results.items() if result["complete"]]
         if not eligible:
             return dict(outcome, reasons=["No complete matched competition."])
@@ -417,6 +475,13 @@ class Comparer:
             outcome["pending_validation"] = [p.patch_id for p in candidates if p.patch_id not in qualified]
             screen = outcome["promotion_screen"] = {}
             for key in eligible:
+                if self.v29:
+                    route, reasons = v29.screen(results[key], self.options.policy_min_gain)
+                    stats = {k: v for k, v in results[key].items() if k != "pairs"}
+                    screen[key] = dict(stats=stats, reasons=reasons, outcome=route)
+                    if route == "Pending-M":
+                        outcome["pending_validation"].append(key)
+                    continue
                 stats, reasons = stage_verdict(results[key], self.options.policy_min_gain, mhsa=mhsa)
                 if key not in qualified:
                     reasons.append("Exploration only.")
@@ -429,13 +494,20 @@ class Comparer:
             if not ready:
                 # Record a rejected round for diagnosis/write-back without selecting a recheck winner.
                 leader = max(eligible, key=lambda k: results[k]["mean_gain"])
+                if self.v29:
+                    if outcome["pending_validation"]:
+                        leader = v29.rank(results, outcome["pending_validation"], self.options.policy_min_gain)
+                    outcome["promotion_outcome"] = screen[leader]["outcome"]
                 return dict(outcome, diagnostic_leader=leader, recheck_skipped=True,
                             reasons=["No candidate eligible for recheck.", *screen[leader]["reasons"]])
             eligible = ready
-        winner = max(eligible, key=lambda key: (results[key]["mean_gain"], -results[key]["standard_error"]))
+        if self.v29:
+            winner = v29.rank(results, eligible, self.options.policy_min_gain)
+        else:
+            winner = max(eligible, key=lambda key: (results[key]["mean_gain"], -results[key]["standard_error"]))
         outcome["winner"] = winner
         policy = next(p.changes for p in candidates if p.patch_id == winner)
-        if results[winner]["mean_gain"] <= 0:
+        if not self.v29 and results[winner]["mean_gain"] <= 0:
             return dict(outcome, reasons=["No candidate improved on the reference in the competition."])
         if self.used - start + competition_cost(turns, 1) > remaining:
             return dict(outcome, budget_spent=True, reasons=["Insufficient budget for independent RC validation."])
@@ -444,11 +516,14 @@ class Comparer:
         reference = self.cohort("recheck_reference", parent, first, catalog)
         if frozen_memory and digest_file(frozen_memory) != memory_hash:
             raise ValueError("Frozen memory changed during reference recheck.")
+        recheck_memory = self._shadow()
         candidate = self.cohort("recheck_candidate", policy, first, catalog, parent, reference)
         if frozen_memory and digest_file(frozen_memory) != memory_hash:
             raise ValueError("Frozen memory changed during candidate recheck.")
-        joint = comparison(reference, candidate, self.sign)
-        if self.trajectory_policy:
+        joint = self._compare(reference, candidate, recheck_memory)
+        if self.v29:
+            check = v29.decide(results[winner], joint, self.options.policy_min_gain)
+        elif self.trajectory_policy:
             selected = next(p for p in candidates if p.patch_id == winner)
             eligible = self._promotion_eligible(selected)
             minimum = self.options.policy_min_gain
@@ -476,11 +551,18 @@ class Comparer:
                 check["passed"] = False
         check["joint_validation"] = bool(self.trajectory_policy and frozen_memory
                                          and len(check["memory_paired_seeds"]) >= 2)
-        if self.trajectory_policy and not check["passed"] and joint["complete"] and joint["mean_gain"] > 0:
+        if self.v29:
+            if not check["joint_validation"] and check["outcome"] != "Rejected":
+                check["outcome"] = "Pending"
+            outcome["promotion_outcome"] = check["outcome"]
+            if check["outcome"].startswith("Pending"):
+                outcome["pending_validation"].append(winner)
+        elif self.trajectory_policy and not check["passed"] and joint["complete"] and joint["mean_gain"] > 0:
             if winner not in outcome["pending_validation"]:
                 outcome["pending_validation"].append(winner)
 
-        success = ("Independent and frozen-memory gains passed the paired promotion gate."
+        success = ("Both frozen-memory cohorts passed paired validation." if self.v29 else
+                   "Independent and frozen-memory gains passed the paired promotion gate."
                    if self.trajectory_policy else "Positive gains and consistent paired wins on competition and recheck.")
         return dict(outcome, recheck=check, accepted=check["passed"], reasons=check["reasons"] or [success])
 

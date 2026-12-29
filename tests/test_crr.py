@@ -928,3 +928,360 @@ def test_mhsa_three_seed_screen_and_recheck():
         weak = measured(values)
         for a, b in [(weak, good), (good, weak)]:
             assert not crr.joint_verdict(a, b, crr.MHSA_MIN_GAIN, True, True, mhsa=True)["passed"]
+
+
+
+def test_v29_frozen_competition(study, monkeypatch):
+    from harness.policy_registry import read_json
+    from harness.schemas import MetaPolicy
+
+    original = cli.OpenAICompatibleProvider.complete
+    def complete(self, messages, tools, turn, timeout):
+        call = original(self, messages, tools, turn, timeout)
+        context = json.loads(messages[-1]["content"]) if call.name == "try_parameters" else {}
+        decision = context.get("po_decision", {})
+        if decision.get("mode_reason") == "last_turn_explore":
+            return ToolCall("try_parameters", {"overrides": {"learning_rate": .0005}, "reason": "new rate"})
+        return call
+
+    stages = []
+    frozen_by_round = {}
+
+    def propose(messages, **kwargs):
+        data = json.loads(messages[-1]["content"])
+        context = kwargs["context"]
+        kind = context["kind"]
+        stages.append((context["round"], kind))
+        if kind == "strategy_reflector":
+            lessons = []
+            assert len(data["candidates"]) == 3
+            assert len(data["contrasts"]) == 6
+            assert data["contrasts"]["C1-C0"]["scope"] == "component"
+            if context["round"] == 1:
+                assert data["contrasts"]["C3-C0"]["scope"] == "combination"
+            assert "search_trajectories" not in data
+            for record in data["candidates"]:
+                pairs = record["competition"]["pairs"]
+                assert len(pairs) == 3
+                assert all(p["candidate"] and p["reference"] for p in pairs.values())
+                key = f"C{record['slot']}-C0"
+                assert all(isinstance(p["candidate"][0], str) for p in pairs.values())
+                lessons.append(dict(slot=record["slot"], hypothesis_status="inconclusive",
+                                    analysis=[dict(contrast_id=key, scope=data["contrasts"][key]["scope"],
+                                                   interpretation="compare to reference")],
+                                    optional_adjustments=["max_verify_steps"], alternative_explanation="noise",
+                                    memory_interaction="shared targets", expected_behavior_change="late search",
+                                    evidence_ids=[next(iter(pairs))], observation="shared early behavior",
+                                    inherit=["parent"], revise=["finish"], next_hypothesis="change final mode"))
+            return json.dumps(dict(lessons=lessons))
+        profile = data["memory_profile"]
+        index = context["round"]
+        assert profile["sha256"] == frozen_by_round.setdefault(index, profile["sha256"])
+        assert profile["summary"]["admitted"] > 0
+        assert (profile["summary"]["grade_changes"] is None) == (index == 1)
+        assert len(data["strategy_memory"]) == (0 if index == 1 else 3)
+        if context.get("slot") != 0:
+            examples = profile["examples"]
+            selection = context["memory_selection"]
+            assert selection["available"] == profile["summary"]["admitted"]
+            assert selection["selected"] == len(examples)
+            assert selection["estimated_tokens"] <= selection["token_budget"] <= 10000
+            assert selection["estimated_input"] <= selection["input_target"]
+            if kind != "policy_revision":
+                assert len(examples) > 6
+            assert examples and all(e["action"] and e["conditions"] and e["strata"] for e in examples)
+            ids = [e["experience_id"] for e in examples]
+        if kind == "trajectory_diagnosis":
+            if context["round"] == 2:
+                assert len(data["strategy_memory"]) == 3
+                assert data["strategy_memory"][2]["next_hypothesis"] == "change final mode"
+                assert data["failure_diagnosis"]["rates"]["action_overlap"] is not None
+            finding = dict(problem="stagnation", evidence_ids=[data["search_trajectories"][0]["id"]],
+                           possible_cause="limited diversity", severity="medium")
+            return json.dumps(dict(primary_problem="plateau", diagnosis=[finding],
+                                   optimization_directions=["late exploration"]))
+        assert data["strategy_diagnosis"]["primary_problem"] == "plateau"
+        assert "min_confidence" not in data["current_policy"]
+        if kind == "strategy_critic":
+            assert all(set(c["proposal"]["memory_ids"]) <= set(ids) for c in data["candidates"])
+            if context["round"] == 2:
+                assert data["candidates"][1]["history_matches"]
+            assert [r["operator"] for r in data["candidates"]] == ["mutation", "evidence", "innovation"]
+            return json.dumps(dict(reviews=[
+                dict(slot=i, assessment="revise" if i == 3 else "keep", issue="budget",
+                     memory_ids=data["candidates"][i-1]["proposal"]["memory_ids"],
+                     suggestion="reduce verification", evidence_ids=[data["search_trajectories"][0]["id"]])
+                for i in (1, 2, 3)]))
+        slot = context["slot"]
+        if kind == "policy_revision":
+            draft = data["draft"]
+            if context["round"] == 2:
+                draft["policy_rules"] = data["current_policy"]
+            else:
+                draft["policy_rules"]["max_verify_steps"] = 0
+            return json.dumps(draft)
+        if slot == 0:
+            assert "search_trajectories" not in data
+            return json.dumps({"hypotheses": ["late exploration", "baseline", "both"]})
+        if kwargs["context"]["round"] == 2:
+            assert data["evolution_history"][0]["accepted"]
+            assert profile["summary"]["historical_modes"]["exploit"]["count"] > 0
+            settings = MetaPolicy(parent="best" if slot == 1 else "baseline",
+                                  finish="explore" if slot == 3 else "refine")
+        else:
+            settings = MetaPolicy(parent="baseline" if slot != 1 else "best",
+                                  finish="explore" if slot != 2 else "refine")
+        lesson_id = None
+        if context["round"] == 2 and slot == 2:
+            assert data["operator"] == "evidence"
+            assert data["strategy_memory"][2]["analysis"][0]["scope"] == "combination"
+            if context["attempt"] == 3:
+                settings = MetaPolicy(parent="baseline", finish="refine", max_verify_steps=0)
+            lesson_id = "unknown" if context["attempt"] == 1 else data["strategy_memory"][2]["lesson_id"]
+        if context["round"] == 1 and slot == 1 and context["attempt"] == 1:
+            settings = MetaPolicy(parent="baseline", finish="explore", stall_after=1)
+        memory_id = ids[0]
+        if index == 1 and slot == 2 and context["attempt"] == 1:
+            memory_id = "not-in-snapshot"
+        return json.dumps(dict(lesson_id=lesson_id, hypothesis=data["hypothesis"], target_problem="stagnation",
+                               memory_ids=[memory_id],
+                               evidence_ids=[data["search_trajectories"][0]["id"]], counterexample_ids=[],
+                               policy_rules=settings.model_dump(), expected_effect="reduce error",
+                               memory_interaction="verify", risk="regression"))
+
+    monkeypatch.setattr(cli.OpenAICompatibleProvider, "complete", complete)
+    monkeypatch.setattr("traj_rsi.proposer.call_proposer_llm", propose)
+    np.savez(next(study.root.rglob("TrajBERT_porto_train.npz")).with_name("TrajBERT_porto_test.npz"),
+             traj=np.zeros((10, 2, 4)))
+    code, path, summary = study(None, "--v29.4", "--memory-token-budget", "10000", "--rounds", "2", auto_final=True)
+    assert code == 0
+    audit = read_json(path.parent / "round-01-candidates.json")
+    assert audit["valid_candidates"] == 3
+    result = audit["competition"]
+    assert len(result["competition"]) == 3
+    assert result["accepted"]
+    assert result["promotion_outcome"] == "Accepted-P"
+    assert result["competition"][result["winner"]]["memory_delta"]["changes"]["discovered"] > 0
+    assert any(s["memory_delta"]["changes"]["discovered"] == 0 for s in result["competition"].values())
+    assert not list(path.parent.glob("shadow-*"))
+    assert audit["trajectory_diagnosis"] == "validated"
+    assert all(stage["memory_delta"]["reference"] for stage in result["competition"].values())
+    assert all(stage["efficiency_gain"] is not None for stage in result["competition"].values())
+    assert result["recheck"]["memory_sha256"] == audit["memory_comparison"]["memory_sha256"]
+    assert summary["rounds"][0]["experience_writeback"]["status"] == "written"
+    reports = [read_json(f) for f in (path.parent / "searches").rglob("report.json")]
+    assert len(reports) == 10
+    assert all(report["experience_retrieval"] for report in reports)
+    second = read_json(path.parent / "round-02-candidates.json")
+    assert summary["strategy_version"] == "29.4"
+    assert summary["memory_token_budget"] == 10000
+    assert summary["reserved_train_calls_per_round"] == crr.round_budget(4, 3)
+    assert "Mutation" in audit["candidates"][0]["attempts"][0]["error"]
+    assert audit["candidates"][2]["revision"] == "validated"
+    assert audit["candidates"][2]["patch"]["changes"]["meta_policy"]["max_verify_steps"] == 0
+    assert second["candidates"][2]["revision"] == "kept_draft"
+    memory = read_json(Path(summary["strategy_memory"]))["lessons"]
+    assert len(memory) == 6
+    assert "memory_ids" in audit["candidates"][1]["attempts"][0]["error"]
+    assert frozen_by_round == {1: result["memory_sha256"], 2: second["competition"]["memory_sha256"]}
+    for k, report in enumerate((audit, second)):
+        c2 = report["candidates"][1]
+        assert c2["operator"] == "evidence"
+        assert c2["draft"]["evidence_ids"] and c2["memory_ids"]
+        assert memory[3*k+1]["proposed_memory_ids"] == c2["memory_ids"]
+        assert memory[3*k+1]["frozen_sha256"] == frozen_by_round[k+1]
+    assert memory[0]["analysis"][0]["fields"] == ["finish"]
+    assert memory[0]["analysis"][0]["evidence_strength"] == "consistent"
+    assert memory[2]["analysis"][0]["scope"] == "combination"
+    assert "Historical failure" in second["candidates"][1]["attempts"][1]["error"]
+    assert memory[4]["rules"] != memory[1]["rules"]
+    assert "lesson_id" in second["candidates"][1]["attempts"][0]["error"]
+    assert all(set(note["citations"]) == set(note["evidence_ids"]) for note in memory)
+    from traj_rsi import strategy_learning, task_memory
+    pointer = next((study.root / "memory").rglob("latest.json"))
+    checkpoint = pointer.parent / read_json(pointer)["checkpoint"]
+    restored = study.root / "restored"
+    task_memory.copy_state(checkpoint, restored, checkpoint / "gated.json")
+    assert strategy_learning.recent(restored) == memory
+    assert second["candidates"][1]["inherited_lesson"] == memory[2]["lesson_id"]
+    inherited = second["candidates"][1]["patch"]["changes"]["meta_policy"]
+    assert inherited["parent"] == memory[2]["rules"]["parent"]
+    assert inherited["finish"] != memory[2]["rules"]["finish"]
+    assert memory[2]["outcome"] == "runner_up"
+    assert any(note["outcome"] == "Rejected" for note in memory[3:])
+    for index in (1, 2):
+        order = [k for r, k in stages if r == index]
+        assert order[0] == "trajectory_diagnosis"
+        assert order[-3:] == ["strategy_critic", "policy_revision", "strategy_reflector"]
+        assert read_json(path.parent / f"strategy_reflection_round_{index}.json")["status"] == "validated"
+    assert second["competition"]["recheck_skipped"]
+    assert not second["competition"]["accepted"]
+    assert second["competition"]["memory_sha256"] != result["memory_sha256"]
+    for report in reports:
+        seed = report["cases"][0]["seed"]
+        expected = result if seed < 1003 or seed >= 2000 else second["competition"]
+        assert report["distilled_experiences_sha256"] == expected["memory_sha256"]
+    assert set(read_json(next(study.root.rglob("final/comparison.json")))["scores"]) == set("ABCD")
+
+
+def test_v29_mode_selection_and_budget():
+    from harness.meta_policy import memory_options, route
+    from harness.schemas import MetaPolicy
+
+    def item(name, grade, after):
+        return dict(source="distilled", evidence_grade=grade, experience_id=name,
+                    direction="positive", mean_support_gain=.02,
+                    action=dict(changes=[dict(parameter="batch_size", before=32, after=after)]))
+
+    policy = MetaPolicy()
+    state = dict(turn=1, remaining=4, stagnation=0, verified=0, options=[])
+    assert route(policy, state)["search_mode"] == "explore"
+    a, b = item("a", "A", 8), item("b", "B", 64)
+    state["options"] = memory_options([a])
+    assert route(policy, state)["search_mode"] == "exploit"
+    cautious = MetaPolicy(similar_A_action="verify", similar_B_action="explore")
+    assert route(cautious, state)["search_mode"] == "verify"
+    a["retrieval_match"] = {"class": "exact", "confidence_multiplier": .01}
+    state["options"] = memory_options([a])
+    assert route(cautious, state)["search_mode"] == "exploit"
+    state["options"] = memory_options([b])
+    assert route(cautious, state)["search_mode"] == "explore"
+    b["retrieval_match"] = {"class": "exact"}
+    state["options"] = memory_options([b])
+    assert route(cautious, state)["search_mode"] == "verify"
+    saved = OptimizerPolicy.model_validate({"policy_version": "old", "meta_policy": {"min_confidence": .7}})
+    assert "min_confidence" not in saved.meta_policy.model_dump()
+    assert route(policy, state)["target_memory_id"] == "b"
+    assert route(policy, state)["search_mode"] == "verify"
+    joint = item("joint", "A", 64)
+    joint["action"]["changes"].append(dict(parameter="lr", before=.001, after=.002))
+    assert not any(o["conflict"] for o in memory_options([a, joint]))
+    state["options"] = memory_options([a, b])
+    assert route(policy, state)["mode_reason"] == "conflict"
+    assert route(policy, dict(state, verified=1))["search_mode"] == "explore"
+    assert route(policy, dict(state, remaining=1))["mode_reason"] == "last_turn_refine"
+
+
+@pytest.mark.parametrize("scenario", ["one_win", "no_memory", "tamper", "small_gain", "efficiency", "memory_only", "regression"])
+def test_v29_recheck_guards(tmp_path, scenario):
+    from types import SimpleNamespace as NS
+
+    catalog = tmp_path / "memory.json"
+    catalog.write_text("{}")
+    comparer = object.__new__(crr.Comparer)
+    comparer.v29 = comparer.trajectory_policy = True
+    comparer.options = NS(policy_min_gain=.01)
+    comparer.completed_rollouts, comparer.used, comparer.sign = [], 0, 1
+    comparer.suite = NS(budget=NS(stage_turns=4))
+    calls = []
+    if scenario == "memory_only":
+        comparer._shadow = lambda: dict(upgraded=int(calls[-1][1] == "p3"))
+
+    def cohort(role, policy, first, distilled, *args):
+        calls.append((role, policy, first))
+        if scenario == "tamper" and role == "candidate":
+            distilled.write_text("changed")
+        gains = {"base": 0, "p1": .002, "p2": .003, "p3": .004 if scenario == "small_gain" else .03}
+        values = [gains[policy]] * 3
+        if scenario in ("efficiency", "memory_only", "regression"):
+            values = [0] * 3
+            if scenario == "regression" and role == "recheck_candidate":
+                values = [-.04, .01, .01]
+        early = scenario in ("efficiency", "regression") and policy == "p3"
+        trials = [dict(status="success", parent_config={}, effective_changes=[policy], step_id=f"optimize_po:{t}",
+                       outer_validation=.4 if early or t == 4 else .2) for t in range(1, 5)]
+        if role == "recheck_candidate" and scenario == "one_win":
+            values = [.03, 0, 0]
+        return [dict(seed=first+i, status="done", training_failures=0, partition_sha256="p",
+                     baseline_weights_sha256="w", baseline_validation=.2, run_dir="test",
+                     validation=.4 + gain,
+                     po_trials=trials,
+                     policy_contexts=[dict(selected_ids=[] if scenario == "no_memory" else ["m"])])
+                for i, gain in enumerate(values)]
+
+    comparer.cohort = cohort
+    patches = [NS(patch_id=name, changes=name) for name in ("p1", "p2", "p3")]
+    if scenario == "tamper":
+        with pytest.raises(ValueError, match="Frozen memory changed"):
+            comparer.compete("base", patches, catalog, 1, 100)
+        return
+    result = comparer.compete("base", patches, catalog, 1, 100)
+    if scenario == "memory_only":
+        assert len(calls) == 4 and result["recheck_skipped"]
+        assert result["promotion_outcome"] == "Pending-M" and not result["accepted"]
+        assert result["pending_validation"] == ["p3"]
+        return
+    assert calls[-2:] == [("recheck_reference", "base", 2000), ("recheck_candidate", "p3", 2000)]
+    if scenario == "efficiency":
+        assert result["accepted"] and result["promotion_outcome"] == "Accepted-E"
+        assert result["recheck"]["pooled"]["efficiency_gain"] == pytest.approx(.15)
+        return
+    if scenario == "regression":
+        assert not result["accepted"] and result["promotion_outcome"] == "Rejected"
+        return
+    assert not result["accepted"] and result["winner"] in result["pending_validation"]
+
+
+def test_v29_diagnosis_invalid_references_fall_back_to_statistics(monkeypatch):
+    from traj_rsi import co_evolution
+
+    attempts = []
+    def reply(messages, **kwargs):
+        attempts.append(kwargs["context"]["attempt"])
+        return json.dumps(dict(primary_problem="x", optimization_directions=["explore"],
+                               diagnosis=[dict(problem="x", severity="low", evidence_ids=["T99.1"],
+                                               possible_cause="x")]))
+
+    monkeypatch.setattr(co_evolution.proposer, "call_proposer_llm", reply)
+    data = dict(search_trajectories=[dict(id="T1.1")], failure_diagnosis=dict(stalled=1))
+    report = co_evolution.diagnose(data, "offline", None, {}, None, 1)
+    assert report["status"] == "statistics_only" and report["statistics"]["stalled"] == 1
+    assert attempts == [1, 2, 3]
+
+
+def test_v29_curve_keeps_budget_and_uses_outer_mae():
+    from traj_rsi.v29_evaluation import search_curve
+
+    trial = dict(status="success", step_id="optimize_po:2", validation=.01, outer_validation=.25)
+    row = dict(baseline_validation=.4, po_trials=[trial, dict(status="train_failed")])
+    assert search_curve(row, 4, -1) == [.4, .25, .25, .25]
+    del trial["outer_validation"]
+    assert search_curve(row, 4, -1) is None
+
+
+def test_v29_rank_prioritizes_performance_then_efficiency_then_memory():
+    from traj_rsi.v29_evaluation import rank
+
+    def scores(p, e, m):
+        return dict(mean_gain=p, efficiency_gain=e, memory_delta=dict(gain=m), standard_error=0)
+    results = dict(a=scores(.03, .01, 0), b=scores(.025, .03, 0), c=scores(.01, .1, 10))
+    assert rank(results, list(results), .01) == "b"
+    results["a"] = scores(.03, .026, 1)
+    assert rank(results, list(results), .01) == "a"
+
+
+def test_v291_advisor_rejects_cross_candidate_evidence_and_handles_outage(monkeypatch):
+    from traj_rsi import strategy_learning as learning
+
+    calls = []
+    def reply(messages, **kwargs):
+        calls.append(kwargs["context"]["attempt"])
+        if len(calls) == 2:
+            assert "slot 2" in json.loads(messages[1]["content"])["repair_feedback"]
+        return json.dumps(dict(lessons=[
+            dict(slot=i, evidence_ids=["S1.competition.1"], hypothesis_status="inconclusive",
+                 observation="tie", inherit=["parent"], revise=["finish"], next_hypothesis="test finish")
+            for i in (1, 2, 3)]))
+
+    monkeypatch.setattr(learning.proposer, "call_proposer_llm", reply)
+    result = learning._advice("strategy_reflector", "", learning.Reflection, {},
+                              {i: {f"S{i}.competition.1"} for i in (1, 2, 3)}, "offline", None, {}, None, 1)
+    assert result["status"] == "unavailable" and "lessons" not in result
+    assert calls == [1, 2]
+
+    def outage(*args, **kwargs):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(learning.proposer, "call_proposer_llm", outage)
+    result = learning.critique(dict(search_trajectories=[]), [], "offline", None, {}, None, 1)
+    assert result == dict(status="unavailable", errors=["offline", "offline"])
