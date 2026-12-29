@@ -6,7 +6,7 @@ from harness.policy_registry import read_json
 from harness.schemas import CheckedModel, MetaPolicy
 from harness.state import write_json
 from . import proposer
-from .frozen_evidence import prepare_messages, validate_memory
+from .frozen_evidence import clipped, prepare_messages, validate_memory
 from .strategy_evidence import contrasts, compact_reflection, interactions
 
 
@@ -16,8 +16,8 @@ class Review(CheckedModel):
     slot: int
     assessment: Literal["keep", "revise"]
     evidence_ids: list[str] = Field(min_length=1)
-    issue: str = Field(min_length=1, max_length=600)
-    suggestion: str = Field(max_length=600)
+    issue: clipped(600) = Field(min_length=1)
+    suggestion: clipped(600)
 
 
 class Critique(CheckedModel):
@@ -27,22 +27,22 @@ class Critique(CheckedModel):
 class Attribution(CheckedModel):
     contrast_id: str
     scope: Literal["component", "combination"]
-    interpretation: str = Field(min_length=1, max_length=300)
+    interpretation: clipped(300) = Field(min_length=1)
 
 
 class Lesson(CheckedModel):
     slot: int
     evidence_ids: list[str] = Field(min_length=1)
     hypothesis_status: Literal["supported", "partially_supported", "unsupported", "inconclusive"]
-    observation: str = Field(min_length=1, max_length=600)
+    observation: clipped(600) = Field(min_length=1)
     inherit: list[str] = Field(max_length=8)
     revise: list[str] = Field(min_length=1, max_length=8)
     optional_adjustments: list[str] = Field(default_factory=list, max_length=8)
     analysis: list[Attribution] = Field(default_factory=list, max_length=3)
-    alternative_explanation: str = Field(default="", max_length=300)
-    memory_interaction: str = Field(default="", max_length=300)
-    expected_behavior_change: str = Field(default="", max_length=300)
-    next_hypothesis: str = Field(min_length=1, max_length=600)
+    alternative_explanation: clipped(300) = ""
+    memory_interaction: clipped(300) = ""
+    expected_behavior_change: clipped(300) = ""
+    next_hypothesis: clipped(600) = Field(min_length=1)
 
 
 class Reflection(CheckedModel):

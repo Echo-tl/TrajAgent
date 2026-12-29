@@ -1,5 +1,6 @@
 """Memory-aware proposals for V29. Only typed controller settings reach the inner agent."""
 from collections import Counter, defaultdict
+from itertools import combinations, permutations, product
 from statistics import mean
 
 from pydantic import Field
@@ -10,7 +11,7 @@ from . import proposer, strategy_learning
 from .prompt_evidence import compact_json
 from .strategy import PolicyPatch
 from .strategy_evidence import stage_view, select
-from .frozen_evidence import build_profile, prepare_messages, validate_memory
+from .frozen_evidence import build_profile, clipped, prepare_messages, validate_memory
 
 
 class Finding(CheckedModel):
@@ -86,7 +87,7 @@ def representative_steps(steps, limit=32):
 
 
 class Proposal(CheckedModel):
-    hypothesis: str = Field(min_length=1, max_length=800)
+    hypothesis: clipped(800) = Field(min_length=1)
     target_problem: str = Field(min_length=1)
     evidence_ids: list[str] = Field(min_length=1)
     counterexample_ids: list[str]
@@ -97,10 +98,10 @@ class Proposal(CheckedModel):
     # Required in the schema sent to the LLM, because validate_memory rejects a missing citation.
     memory_ids: list[str] = Field(max_length=2)
     lesson_id: str | None = None
-    adjustment_reason: str = Field(default="", max_length=400)
+    adjustment_reason: clipped(400) = ""
     retest_id: str | None = None
-    retest_reason: str = Field(default="", max_length=400)
-    expected_behavior_change: str = Field(default="", max_length=400)
+    retest_reason: clipped(400) = ""
+    expected_behavior_change: clipped(400) = ""
 
 
 def evidence(suite, parent, groups, catalog, grades, history, space, previous_grades=None):
@@ -210,6 +211,35 @@ def signature(policy, states):
         result = route(policy, state)
         actions.append((result["search_mode"], result["target_memory_id"]))
     return policy.parent, tuple(actions)
+
+
+FIELD_VALUES = dict(finish=("explore", "adaptive", "refine"), opening=("explore", "verify", "adaptive"),
+                    parent=("baseline", "best"), similar_A_action=("verify", "exploit"),
+                    similar_B_action=("explore", "verify"), max_verify_steps=(0, 1, 2, 3), stall_after=(1, 2, 3, 4),
+                    order=tuple(permutations(("conflict", "reliable", "uncertain", "stalled"))))
+
+
+def distinct_edits(rules, states, excluded, fields=FIELD_VALUES, limit=6):
+    """One- and two-field edits whose replayed behavior differs from every excluded one and from each other."""
+    known, used, found = set(excluded), Counter(), []
+    names = [name for name in FIELD_VALUES if name in fields]
+    for size in (1, 2):
+        options = []
+        for group in combinations(names, size):
+            for values in product(*(FIELD_VALUES[name] for name in group)):
+                edit = dict(zip(group, values))
+                if all(getattr(rules, name) != value for name, value in edit.items()):
+                    behavior = signature(rules.model_copy(update=edit), states)
+                    if behavior not in known:
+                        options.append((edit, behavior))
+        while options and len(found) < limit:
+            # Spread the examples over different fields.
+            edit, behavior = min(options, key=lambda item: sum(used[name] for name in item[0]))
+            used.update(edit.keys())
+            known.add(behavior)
+            found.append(edit)
+            options = [item for item in options if item[1] not in known]
+    return found
 
 
 class FailureIndex:
@@ -325,10 +355,31 @@ def propose(payload, states, parent, suite, criteria, model, endpoint, options, 
     def candidate_view(operator):
         view = stage_view(payload, operator)
         if operator == "evidence":
-            return view
+            return dict(view, inheritable_lesson_ids=list(lessons))
         return dict(view, strategy_memory=[
             select(note, ("lesson_id", "outcome", "next_hypothesis")) for note in proposal_view["strategy_memory"]
         ])
+
+    def output_schema(operator):
+        """Offer only lesson IDs that validation accepts."""
+        schema = Proposal.model_json_schema()
+        schema["properties"]["lesson_id"] = (dict(type="string", enum=list(lessons))
+                                             if operator == "evidence" and lessons else dict(type="null"))
+        if operator == "evidence" and lessons:
+            schema["required"].append("lesson_id")
+        return schema
+
+    def alternatives(operator):
+        """Verified edits for a retry, relative to the rules this slot has to start from."""
+        excluded = seen | {old for _, old, _ in failures.rows}
+        if operator != "evidence" or not lessons:
+            return distinct_edits(parent.meta_policy, states, excluded)
+        found = []
+        for key, lesson in reversed(lessons.items()):
+            for edit in distinct_edits(MetaPolicy.model_validate(lesson["rules"]), states, excluded,
+                                       set(lesson["revise"]) - set(lesson["inherit"]), 3):
+                found.append(dict(lesson_id=key, edits_to_lesson_rules=edit))
+        return found[:6]
 
     def validate(response, operator, profile):
         proposal = Proposal.model_validate(response)
@@ -350,7 +401,7 @@ def propose(payload, states, parent, suite, criteria, model, endpoint, options, 
         if operator == "evidence" and lessons:
             lesson = lessons.get(proposal.lesson_id)
             if not lesson:
-                raise ValueError("Cite an available strategy lesson_id with a nonempty revise list.")
+                raise ValueError(f"Set lesson_id to one of these inheritable lessons: {list(lessons)}")
             original = MetaPolicy.model_validate(lesson["rules"]).model_dump()
             if any(fields[key] != original[key] for key in lesson["inherit"]):
                 raise ValueError("Preserve the cited lesson's inherit fields.")
@@ -363,45 +414,60 @@ def propose(payload, states, parent, suite, criteria, model, endpoint, options, 
             if extra and not proposal.adjustment_reason.strip():
                 raise ValueError("Explain extra changes in adjustment_reason: " + str(sorted(extra)))
         if proposal.lesson_id and operator != "evidence":
-            raise ValueError("Only the evidence slot can claim inherited rules.")
+            raise ValueError("Only the evidence slot can claim inherited rules. Set lesson_id to null.")
         if proposal.lesson_id and proposal.lesson_id not in lessons:
-            raise ValueError("Unknown strategy lesson.")
+            raise ValueError("No strategy lesson can be inherited in this round. Set lesson_id to null.")
         behavior = signature(proposal.policy_rules, states)
         if behavior in seen:
-            raise ValueError("Duplicate replay behavior. Change the opening, finish, or routing priorities.")
+            raise ValueError("Duplicate replay behavior. Apply one of distinct_edits, which "
+                             "are relative to current_policy unless they name a lesson_id.")
         return proposal, changed, behavior, failures.check(proposal, behavior)
 
-    drafts = []
-    for slot, (operator, idea) in enumerate(zip(strategies, ideas), 1):
-        record = dict(slot=slot, operator=operator, hypothesis=idea, attempts=[], status="screened_out")
-        audit["candidates"].append(record)
-        body = dict(candidate_view(operator), hypothesis=idea, operator=operator, output_schema=Proposal.model_json_schema(),
-                    instruction=strategies[operator] + " Cite only T IDs in search_trajectories. "
-                                "Return complete rules. Only evidence refinement requires a lesson_id when available.",
-                    other_candidates=[p.policy_rules.model_dump() for p in drafts])
-        for attempt in range(1, 4):
+    drafts = {}
+
+    def draft(record, body, attempts):
+        """Ask until one proposal passes. Every rejection tells the LLM what to change."""
+        slot, operator = record["slot"], record["operator"]
+        for attempt in attempts:
             response, visible = request(body, slot, attempt)
             try:
                 proposal, changed, behavior, warnings = validate(response, operator, visible)
             except ValueError as error:
                 body["previous_rules"] = response.get("policy_rules")
-                alternatives = []
-                for field, values in (("opening", ("explore", "verify")), ("finish", ("explore", "refine")),
-                                      ("parent", ("baseline", "best"))):
-                    for value in values:
-                        variant = parent.meta_policy.model_copy(update={field: value})
-                        trial = signature(variant, states)
-                        if trial not in seen and all(trial != old for _, old, _ in failures.rows):
-                            alternatives.append({field: value})
-                body["distinct_edits_to_parent"] = alternatives
+                body["distinct_edits"] = alternatives(operator)
                 body["repair_feedback"] = str(error)[:500]
                 record["attempts"].append(dict(attempt=attempt, error=body["repair_feedback"]))
                 continue
             seen.add(behavior)
             record["attempts"].append(dict(attempt=attempt, replayed=len(states)))
             record.update(history_matches=warnings, changed_fields=changed, draft=proposal.model_dump(mode="json"), status="draft")
-            drafts.append(proposal)
-            break
+            drafts[slot] = proposal
+            return
+
+    def proposal_body(operator, idea):
+        return dict(candidate_view(operator), hypothesis=idea, operator=operator, output_schema=output_schema(operator),
+                    instruction=strategies[operator] + " Cite only T IDs in search_trajectories. Return complete rules. " +
+                                ("Set lesson_id to one of inheritable_lesson_ids." if operator == "evidence" and lessons
+                                 else "Set lesson_id to null."),
+                    other_candidates=[p.policy_rules.model_dump() for p in drafts.values()])
+
+    for slot, (operator, idea) in enumerate(zip(strategies, ideas), 1):
+        record = dict(slot=slot, operator=operator, hypothesis=idea, attempts=[], status="screened_out")
+        audit["candidates"].append(record)
+        draft(record, proposal_body(operator, idea), range(1, 4))
+    # One failed slot would discard the valid drafts too, so give only that slot a second, new idea.
+    for record in audit["candidates"]:
+        if record["slot"] in drafts:
+            continue
+        operator = record["operator"]
+        body = proposal_body(operator, "The earlier idea failed validation. Choose a different testable hypothesis.")
+        body.update(failed_hypothesis=record["hypothesis"], distinct_edits=alternatives(operator),
+                    repair_feedback="Earlier errors: " + " | ".join(a["error"][:160] for a in record["attempts"]))
+        record["second_idea"] = True
+        draft(record, body, range(4, 7))
+        if record["slot"] in drafts:
+            record["hypothesis"] = drafts[record["slot"]].hypothesis
+    drafts = [drafts[slot] for slot in sorted(drafts)]
     if len(drafts) != 3:
         return []
 
@@ -427,7 +493,7 @@ def propose(payload, states, parent, suite, criteria, model, endpoint, options, 
             body = dict(candidate_view(record["operator"]),
                         operator=record["operator"], draft=record["draft"], critic=advice,
                         other_candidates=[p.policy_rules.model_dump() for i, p in enumerate(drafts, 1) if i != slot],
-                        output_schema=Proposal.model_json_schema(),
+                        output_schema=output_schema(record["operator"]),
                         instruction=strategies[record["operator"]] + " Address the review in one revised proposal.")
             prior = signature(proposal.policy_rules, states)
             seen.remove(prior)

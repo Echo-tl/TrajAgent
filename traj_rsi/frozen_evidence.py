@@ -1,5 +1,8 @@
 """Read-only views of the gated catalog for V29.4 outer decisions."""
 from collections import Counter, defaultdict
+from typing import Annotated
+
+from pydantic import BeforeValidator, Field
 
 from harness.meta_policy import memory_options
 from harness.token_budget import TokenBudget, estimate
@@ -216,6 +219,13 @@ def prepare_messages(system, body, options, context):
         selected=len(view["examples"]), token_budget=budget, estimated_tokens=token_cost(view["examples"])
         if view["examples"] else 0, estimated_input=size, input_target=target, fixed_input=fixed)
     return messages, view
+
+
+def clipped(limit):
+    """Text with a length limit. An overlong explanation is cut, since it should not void a whole LLM reply."""
+    def cut(value):
+        return value[:limit - 3] + "..." if isinstance(value, str) and len(value) > limit else value
+    return Annotated[str, BeforeValidator(cut), Field(max_length=limit)]
 
 
 def validate_memory(ids, profile):
