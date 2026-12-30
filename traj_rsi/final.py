@@ -16,6 +16,29 @@ from harness.schemas import OptimizerPolicy
 from harness.state import write_json
 
 
+def memory_rates(cases):
+    steps = [step for case in cases for step in case.get("experience_steps", [])]
+    result = {}
+    for mode in ("all", "standard", "verified", "advisory"):
+        hits = exposures = adopted = wins = 0
+        for step in steps:
+            links = [link for link in step.get("links", [])
+                     if mode == "all" or link.get("memory_mode", "standard") == mode]
+            modes = step.get("memory_modes", ["standard"] * len(step["injected"]))
+            count = len(modes) if mode == "all" else modes.count(mode)
+            hits += bool(count)
+            exposures += count
+            for link in links:
+                if link["agent_cited"] and link["action_matches"] and link["validation_gain"] is not None:
+                    adopted += 1
+                    wins += link["validation_gain"] > 0
+        result[mode] = dict(turns=len(steps), hits=hits, exposures=exposures, adopted=adopted,
+                            wins=wins, hit_rate=hits / len(steps) if steps else None,
+                            adoption_rate=adopted / exposures if exposures else None,
+                            win_rate=wins / adopted if adopted else None)
+    return result
+
+
 def summarize(scores):
     seeds = porto_protocol()["seeds"]["final_test"]
     def stats(values):
@@ -41,12 +64,36 @@ def summarize_sequence(scores, suite):
                 paired_test_gain=stats(gains), memory="initial")
 
 
+def curve_summary(cases, suite):
+    """Integrate each seed's test curve on the original metric scale."""
+    turns = suite.budget.stage_turns
+    by_seed = {}
+    for case in cases:
+        points = case["search_curve"]
+        values = [point["test"] for point in points]
+        if len(values) != turns or values[-1] != case["test_metrics"][suite.metric_name]:
+            raise ValueError("Search curve does not match the final metric")
+        row = {f"Best@{k}": value for k, value in enumerate(values, 1)}
+        if turns > 1:
+            row["AUC"] = sum((a + b) / 2 for a, b in zip(values, values[1:]))
+            row["normalized_AUC"] = row["AUC"] / (turns - 1)
+        by_seed[case["seed"]] = row
+    stats = {}
+    for key in next(iter(by_seed.values())):
+        samples = [row[key] for row in by_seed.values()]
+        stats[key] = dict(mean=mean(samples), std=stdev(samples))
+    return dict(metric=suite.metric_name, higher_is_better=suite.higher_is_better,
+                by_seed=by_seed, stats=stats)
+
+
 def ablation_summary(scores, suite):
     """Compute paired gains with positive values always denoting improvement."""
     direction = 1 if suite.higher_is_better else -1
     metric = suite.metric_name
     comparisons = {}
-    for left, right in (("A", "B"), ("A", "C"), ("A", "D"), ("B", "D"), ("C", "D")):
+    pairs = (("A", "B"), ("A", "C"), ("B", "C")) if set(scores) == {"A", "B", "C"} else (
+        ("A", "B"), ("A", "C"), ("A", "D"), ("B", "D"), ("C", "D"))
+    for left, right in pairs:
         gains = {seed: direction * (scores[right][seed][metric] - row[metric])
                  for seed, row in scores[left].items()}
         comparisons[f"{right}_vs_{left}"] = dict(by_seed=gains, mean=mean(gains.values()),
@@ -75,6 +122,9 @@ def evaluate(args):
         return obj
 
     protocol = snapshot("protocol")
+    v30 = protocol.get("memory_version") in (30, "30.1", "30.2", "30.3", "30.4", "30.5")
+    if v30 and result.get("pilot"):
+        raise ValueError("Pilot runs cannot open the sealed test.")
     suite = Suite.model_validate(snapshot("final_suite"))
     travel = suite.model == "MulT-TTE"
     if travel:
@@ -120,7 +170,7 @@ def evaluate(args):
         raise ValueError("Policy version mismatch.")
     memories = {key: snapshot(key + "_memory") for key in policies}
     v1 = protocol.get("trajectory_policy") in ("v1", "v29")
-    ablation = v1 or getattr(args, "ablation", False)
+    ablation = v30 or v1 or getattr(args, "ablation", False)
     arms = {"initial": ("initial", "initial"), "frozen": ("frozen", "initial")}
     if ablation:
         arms = {"A": ("initial", "initial"), "B": ("frozen", "initial"),
@@ -130,7 +180,7 @@ def evaluate(args):
     if v1:
         same_memory = not (memories["frozen"] or {}).get("entries")
     automatic = getattr(args, "automatic", False)
-    if not automatic and not v1 and same_policy and (same_memory or not ablation):
+    if not v30 and not automatic and not v1 and same_policy and (same_memory or not ablation):
         print("Final evaluation skipped: the policy did not change"
               + (" and neither did the memory." if ablation else ". Use --ablation to test the memory."))
         return {"skipped": "unchanged_policy"}
@@ -138,6 +188,14 @@ def evaluate(args):
     reused = {"B": "A", "D": "C"} if ablation and same_policy else {}
     if automatic and ablation and not v1 and memories["initial"] == memories["frozen"]:
         reused.update(C="A", D="A" if same_policy else "B")
+    if v30:
+        if not same_policy or memories["initial"] is not None:
+            raise ValueError("V30 requires a fixed optimizer and a clean baseline.")
+        memories["distilled"] = snapshot("distilled_memory")
+        arms = {arm: ("initial", name) for arm, name in
+                (("A", "initial"), ("B", "distilled"), ("C", "frozen"))}
+        reused = {}
+        same_memory = memories["distilled"]["entries"] == memories["frozen"]["entries"]
     output = folder / "final"
     def held_out_hash():
         if len(test_files) == 1:
@@ -156,6 +214,9 @@ def evaluate(args):
     output.mkdir(exist_ok=False)
     scores = {}
     plan = {arm: dict(policy=p, memory=m) for arm, (p, m) in arms.items()}
+    if v30:
+        for arm in plan:
+            plan[arm]["experience_retrieval"] = arm != "A"
     if v1:
         for arm, item in plan.items():
             item.update(memory="disabled" if arm in ("A", "B") else "frozen",
@@ -174,6 +235,7 @@ def evaluate(args):
             llm_model=suite.llm_model, llm_base_url=args.llm_base_url,
             trajectory_policy=v1, experience_retrieval=plan[arm].get("experience_retrieval", True),
             distilled_experiences=None if v1 and arm in ("A", "B") else memory,
+            search_curve=protocol.get("memory_version") == "30.5",
             compare_to=None, output_dir=output / arm, save_weights=True, sealed_final=True)
         report, directory = evaluate_suite(options, policy)
         cases = report["cases"]
@@ -183,23 +245,31 @@ def evaluate(args):
                 or {c["seed"] for c in cases} != seeds
                 or held_out_hash() != test_hash):
             raise ValueError(f"Invalid final evaluation: {directory}")
-        if v1:
+        if v1 or v30:
             if snapshot(memory_key + "_memory") != memories[memory_key]:
                 raise ValueError("Memory changed during final evaluation.")
+            if protocol.get("memory_version") in ("30.4", "30.5"):
+                plan[arm]["memory_rates"] = memory_rates(cases)
+            if options.search_curve:
+                plan[arm]["search_curve"] = curve_summary(cases, suite)
             plan[arm]["distilled_injections"] = {
                 str(c["seed"]): sum(len(ctx.get("selected_ids", [])) for ctx in c.get("policy_contexts", []))
                 for c in cases}
         scores[arm] = {c["seed"]: c["test_metrics"] for c in cases}
     for arm, original in reused.items():
         scores[arm] = scores[original]
+        if "memory_rates" in plan[original]:
+            plan[arm]["memory_rates"] = plan[original]["memory_rates"]
         if v1:
             plan[arm]["distilled_injections"] = plan[original]["distilled_injections"]
     if ablation:
+        if v30:
+            write_json(output / "plan.json", plan)
         summary = ablation_summary(scores, suite)
         summary["arms"] = plan
-        if v1:
+        if v1 or v30:
             summary["paired_memory_seeds"] = sorted(seed for seed in seeds if all(
-                plan[arm]["distilled_injections"][str(seed)] for arm in ("C", "D")))
+                plan[arm]["distilled_injections"][str(seed)] for arm in (("B", "C") if v30 else ("C", "D"))))
         summary.update(same_policy=same_policy, same_memory_entries=same_memory, reused_arms=reused)
     else:
         summary = summarize(scores) if travel else summarize_sequence(scores, suite)
@@ -214,7 +284,7 @@ def main():
     load_dotenv_file()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ablation", action="store_true",
-                        help="Run all four policy/memory combinations in one sealed evaluation.")
+                        help="Legacy four-arm evaluation. V30 always runs three independent arms.")
     parser.add_argument("--workflow", required=True, type=Path)
     parser.add_argument("--data-root", required=True, type=Path)
     parser.add_argument("--llm-base-url", default=os.environ.get("TRAJAGENT_LLM_BASE_URL"))

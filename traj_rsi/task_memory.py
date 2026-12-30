@@ -16,6 +16,7 @@ def compatibility(identity):
     return [suite_key(s) for s in identity["suites"]] + (
         [suite_key(identity["diagnosis"])] if "diagnosis" in identity else []) + (
         [{"trajectory_policy": identity["trajectory_policy"],
+          **({"strategy_version": "29.5"} if identity.get("strategy_version") == "29.5" else {}),
           **({"policy_config_evidence": True} if identity.get("policy_config_evidence") else {})}]
         if "trajectory_policy" in identity else [])
 

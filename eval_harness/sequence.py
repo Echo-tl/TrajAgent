@@ -157,7 +157,7 @@ def suites(args, task):
     return evolve, evolve, final
 
 
-def score(harness, suite, case, source, *, skip_baseline=False):
+def score(harness, suite, case, source, *, skip_baseline=False, winners=None):
     """Read the outer fold only after inner search has committed to its winner."""
     from harness.state import write_json
     state = harness.state
@@ -166,6 +166,8 @@ def score(harness, suite, case, source, *, skip_baseline=False):
     final = suite.purpose == "final_test"
     experiments = [summary["best_exp_id"]] if final else [
         record.exp_id for record in state.records if record.status == "success"]
+    if final and winners:
+        experiments = list(dict.fromkeys(winners))
     if skip_baseline and suite.purpose in ("diagnosis", "policy_selection"):
         experiments.remove(summary["baseline_exp_id"])
         experiments = [eid for eid in experiments if eid not in getattr(state, "cached_outer", {})]

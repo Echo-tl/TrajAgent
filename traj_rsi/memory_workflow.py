@@ -1,0 +1,212 @@
+"""V30.5: one fixed PO agent, multi-start search and two frozen memory catalogs."""
+from argparse import Namespace
+from uuid import uuid4
+
+from eval_harness import sequence, porto
+from eval_harness.runner import evaluate_suite
+from eval_harness.suite import digest_json, harness_source
+from harness.llm_provider import OpenAICompatibleProvider, append_llm_call
+from harness.policy_registry import INITIAL_POLICY, read_json
+from harness.profile import load_catalog
+from harness.selection import RunnableSelection, catalog_selection, select_from_query
+from harness.state import write_json
+from harness.shared_baseline import BaselinePool
+from .initial_exploration import first_edit, alternative_start
+from .distill import distill
+from .lessons import directional_rules, general_rules
+from .memory_probe import Probe
+from .memory_proposer import diagnose, propose, MAX_REQUESTS
+from .memory_selector import prescreen, verify, decide, MAX_PROBES
+from .trajectory_memory import TrajectoryMemory
+from . import workflow as suite_builder
+from .writeback import gate, validation_noise, write_gated
+
+
+def update(archive, previous, folder, index, probe, reserved, provider, recent_seeds):
+    rows = list(archive.experience_rows())
+    exact = distill(rows, keep_ties=True)
+    base = [*exact, *directional_rules(exact), *general_rules(exact)]
+    noise = validation_noise(rows)
+    model = archive.suite.llm_model
+    # Both arms see identical observations. B has no feedback, certification or trial labels.
+    baseline, rejected = gate(base, llm_model=model, noise=noise)
+    for item in baseline:
+        item.evidence_grade = "B"
+    sources = [f"diagnosis through round {index}"]
+    write_gated(folder / "distilled.json", baseline, rejected, dict(noise=noise), sources)
+    evolving = [item.model_copy(deep=True) for item in base]
+    usage = archive.experience_usage(update_reliability=True, catalog=evolving)
+    for item in evolving:
+        item.usage = usage.get(item.experience_id, {})
+    _, rejected = gate(evolving, llm_model=model, noise=noise)
+    cards = diagnose(evolving, rows, previous, probe.legal, recent_seeds) if index else []
+    scope = dict(task=archive.task, noise=noise, seeds=sorted(recent_seeds))
+    requests, reflection = propose(provider, cards, folder, index, scope) if cards else (
+        [], dict(status="no_candidates" if index else "initial", cards=[], attempts=[]))
+    plans, screening = prescreen(requests, reflection["cards"], evolving, probe.legal)
+    seeds = [3000 + 3 * (index - 1) + i for i in range(3)] if plans else []
+    write_json(folder / "proposals.json", dict(plans=plans, seeds=seeds, scope=scope,
+        reflection=reflection, proposals=requests, prescreen=screening))
+    print(f"Memory proposer: {reflection['status']}, submitted={len(requests)}, selected={len(plans)}", flush=True)
+    results, calls = verify(plans, seeds, probe, archive.suite.higher_is_better,
+                            reserved | {r["seed"] for r in rows}) if plans else ({}, 0)
+    reserved.update(seeds)
+    live, state, decisions = decide(evolving, previous, plans, results, noise, index)
+    # Separate ungated archive: the inner agent cannot import this file.
+    pending = [e.model_dump(mode="json") for e in evolving if e.evidence_grade == "C"]
+    pending_ids = {e["experience_id"] for e in pending}
+    write_json(folder / "pending.json", dict(status="pending_review", entries=pending,
+               gate_rejections=[r for r in rejected if r["experience_id"] in pending_ids], round=index))
+    write_gated(folder / "evolved.json", live, [d for d in decisions if d["grade"] == "C"],
+                dict(noise=noise, version=index), sources)
+    write_json(folder / "selection.json", dict(pairs=results, decisions=decisions, state=state,
+                                              usage=usage, same_config_noise=noise,
+                                              verification_train_calls=calls))
+    return state, calls, len(plans)
+
+
+def run_study(args, suite, final, output, rounds, provider):
+    history, archive, previous_path = {}, None, None
+    reserved = {c.seed for c in suite.cases + final.cases}
+    records = []
+    prior_edits = []
+    for index in range(rounds + 1):
+        folder = output / f"round-{index:02d}"
+        folder.mkdir()
+        cases = [c.model_copy(update={"seed": 1000 + (index - 1)*len(suite.cases) + i})
+                 for i, c in enumerate(suite.cases)] if index else suite.cases
+        if index and reserved.intersection(c.seed for c in cases):
+            raise ValueError("Overlapping search and verification seeds")
+        reserved.update(c.seed for c in cases)
+        current = suite.model_copy(update={"cases": cases})
+        path = folder / "suite.json"
+        write_json(path, current.model_dump(mode="json"))
+        options = Namespace(suite=path, backend="real", data_root=args.data_root,
+            gpu_id=args.gpu_id, version=INITIAL_POLICY.policy_version, mock_fault=None,
+            llm_model=args.llm_model, llm_base_url=args.llm_base_url, trajectory_policy=False,
+            experience_retrieval=bool(index), distilled_experiences=previous_path,
+            compare_to=None, output_dir=folder / "search", save_weights=True, baseline_pool=BaselinePool(),
+            parallel=args.parallel or (3 if args.gpu_id is not None else 1))
+        report, directory = evaluate_suite(options, INITIAL_POLICY)
+        if len(report["cases"]) != len(cases) or any(r["status"] != "done" for r in report["cases"]):
+            raise ValueError(f"Incomplete search: {directory}")
+        if not index:
+            archive = TrajectoryMemory(output / "trajectories.sqlite3", suite, report)
+        archive.record(directory / "report.json", output.name, index,
+                       "normal" if index else "initial", suite=current)
+        probe = Probe(args, suite, folder / "probes")
+        tried = list(report["cases"])
+        def stats(batch):
+            return dict(train_calls=sum(r["physical_train_calls"] for r in batch),
+                        reused_baselines=sum(bool(r["baseline_reused"]) for r in batch),
+                        reused_trials=sum(r.get("po_cache_hits", 0) for r in batch),
+                        first_edits=[first_edit(r) for r in batch])
+
+        branches = {"search": stats(tried)}
+        for branch in (("explore_a", "explore_b") if not index else ("explore_a",)):
+            plan = alternative_start(provider, current, INITIAL_POLICY, tried, folder / "llm_calls.jsonl",
+                                     branch, prior_edits, probe.legal)
+            if not plan:
+                branches[branch] = dict(train_calls=0, status="no_distinct_start")
+                continue
+            extra = Namespace(**vars(options))
+            extra.output_dir = folder / branch
+            extra.initial_branch = branch
+            extra.initial_overrides, extra.initial_reason = plan["overrides"], plan["reason"]
+            branch_report, branch_dir = evaluate_suite(extra, INITIAL_POLICY)
+            batch = branch_report["cases"]
+            branches[branch] = dict(**stats(batch), plan=plan)
+            if len(batch) != len(cases) or any(
+                    c["status"] != "done" or not c["baseline_reused"] or first_edit(c) != plan["overrides"]
+                    for c in batch):
+                branches[branch]["status"] = "incomplete"
+                write_json(folder / "branches.json", branches)
+                raise ValueError(f"Incomplete or mismatched exploration branch: {branch_dir}")
+            archive.record(branch_dir / "report.json", output.name, index, branch, suite=current)
+            tried.extend(batch)
+        for case in tried:
+            edit = first_edit(case)
+            if edit and edit not in prior_edits:
+                prior_edits.append(edit)
+        write_json(folder / "branches.json", branches)
+        history, calls, count = update(archive, history, folder, index, probe, reserved,
+                                       provider, {c.seed for c in cases})
+        previous_path = folder / "evolved.json"
+        search = sum(b["train_calls"] for b in branches.values())
+        record = dict(round=index, search_train_calls=search, probes=count,
+                      branch_train_calls={k:b["train_calls"] for k,b in branches.items()},
+                      verification_train_calls=calls, total_train_calls=search + calls)
+        records.append(record)
+        write_json(folder / "budget.json", record)
+        print(record, flush=True)
+    return records, folder
+
+
+def run_workflow(args):
+    if not args.llm_model or not args.data_root or not isinstance(args.llm_extra_body, dict):
+        raise ValueError("Supply --llm-model, --data-root and a valid LLM configuration.")
+    # Freeze the same inference settings for the agent, the proposer and all final arms.
+    budgets = dict(args.llm_extra_body.get("token_budget", {}))
+    budgets.setdefault("inner_max_tokens", args.llm_extra_body.get("max_tokens", 4096))
+    budgets.setdefault("proposer_max_tokens", 8192)
+    budgets.setdefault("proposer_input_target", 48000)
+    args.llm_extra_body = dict(args.llm_extra_body, token_budget=budgets, _rsi_thinking=True)
+    provider = OpenAICompatibleProvider(args.llm_model, args.llm_tool_mode, args.llm_base_url, args.llm_extra_body)
+    catalog = load_catalog()
+    calls = []
+    if args.query:
+        if args.model or args.dataset:
+            raise ValueError("Choose a query or structured selection.")
+        result = select_from_query(args.query, provider, catalog, log=calls,
+                                   eligible=set(sequence.NESTED_MODELS) | {"MulT-TTE"})
+    else:
+        if not args.model or not args.dataset:
+            raise ValueError("Provide --model and --dataset.")
+        result = catalog_selection(catalog, model=args.model, dataset=args.dataset, mode="po",
+                                   task=args.task, city=args.city, metric=args.metric)
+    if not isinstance(result, RunnableSelection):
+        raise ValueError(result.model_dump_json())
+    suite, _, final = suite_builder.prepare_suites(args, result.selection)
+    if (suite.mode != "po" or not (sequence.nested_validation(suite) or suite.model == "MulT-TTE")
+            or suite.purpose != "diagnosis" or final.purpose != "final_test"
+            or {c.seed for c in suite.cases} & {c.seed for c in final.cases}):
+        raise ValueError("V30.5 requires nested PO with a separate sealed test suite.")
+    if not args.pilot and (len(suite.cases) != 3 or {c.seed for c in suite.cases} != {10, 11, 12}):
+        raise ValueError("Formal V30.5 runs require exactly the three initial seeds 10, 11 and 12.")
+    if not provider.base_url:
+        raise ValueError("Supply --llm-base-url or TRAJAGENT_LLM_BASE_URL.")
+    args.llm_base_url = provider.base_url
+    rounds = args.rounds or 3
+    output = args.output_dir.resolve() / "memory-v30.5" / uuid4().hex
+    output.mkdir(parents=True)
+    print(f"Workflow: {output}", flush=True)
+    for call in calls:
+        append_llm_call(output / "llm_calls.jsonl", call)
+    write_json(output / "selection.json", result.model_dump(mode="json"))
+    identity = dict(memory_version="30.5", source=harness_source(), device=args.gpu_id,
+        endpoint_hash=digest_json(provider.base_url), max_probes=MAX_PROBES, rounds=rounds,
+        proposer_input_target=budgets["proposer_input_target"], max_proposals=MAX_REQUESTS,
+        thinking=True, initial_branches=3, round_branches=2,
+        suites=[s.model_dump(mode="json") for s in (suite, final)])
+    if suite.model == "MulT-TTE":
+        identity["porto_protocol"] = porto.protocol()
+    write_json(output / "protocol.json", identity)
+    write_json(output / "evolve_suite.json", identity["suites"][0])
+    write_json(output / "final_suite.json", identity["suites"][1])
+    records, folder = run_study(args, suite, final, output, rounds, provider)
+    snapshots = dict(initial_policy=INITIAL_POLICY.model_dump(mode="json"),
+        frozen_policy=INITIAL_POLICY.model_dump(mode="json"), initial_memory=None,
+        distilled_memory=read_json(folder / "distilled.json"), frozen_memory=read_json(folder / "evolved.json"))
+    for name, obj in snapshots.items():
+        write_json(output / f"{name}.json", obj)
+    freeze = {name: digest_json(read_json(output / f"{name}.json"))
+              for name in (*snapshots, "protocol", "final_suite", "evolve_suite")}
+    workflow = output / "workflow.json"
+    write_json(workflow, dict(completed=True, final_test_run=False, freeze=freeze, rounds=rounds,
+        initial_policy=INITIAL_POLICY.policy_version, active_policy=INITIAL_POLICY.policy_version,
+        budgets=records, pilot=args.pilot, comparison="memory-v30.5"))
+    if not args.pilot and not args.no_final_test:
+        from .final import evaluate
+        evaluate(Namespace(workflow=workflow, data_root=args.data_root, llm_base_url=provider.base_url))
+    print(f"Workflow result: {workflow}", flush=True)
+    return 0

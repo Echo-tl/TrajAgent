@@ -75,6 +75,7 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
     start = monotonic()
     error = None
     scoring = False
+    winners = []
     try:
         harness.run()
         if args.backend == "real" and (suite.model == "MulT-TTE" or sequence.nested_validation(suite)):
@@ -87,13 +88,32 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
             scoring = True
             scorer = porto.score if suite.model == "MulT-TTE" else sequence.score
             pool = getattr(harness.state, "baseline_pool", None)
-            if pool is None:
+            if suite.purpose == "final_test" and getattr(args, "search_curve", False):
+                state = harness.state
+                if not state.po_winners:
+                    raise ValueError("Missing per-turn validation selections")
+                # Early termination spends no further training budget.
+                best = state.po_winners[1]
+                for k in range(1, suite.budget.stage_turns + 1):
+                    best = state.po_winners.get(k, best)
+                    winners.append(best)
+                if winners[-1] != state.ranked()[0].exp_id:
+                    raise ValueError("Last prefix winner differs from final selection")
+                write_json(state.root / "validation_winners.json", winners)
+                scorer(harness, suite, case, source, winners=winners)
+            elif pool is None:
                 scorer(harness, suite, case, source)
             else:
                 pool.score(harness, suite, case, source, scorer)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"[:1200]
     row = collect_case(harness.state.root, case, suite, monotonic() - start, error)
+    if winners and row["status"] == "done":
+        outer = json.loads((harness.state.root / "outer_metrics.json").read_bytes())
+        row["search_curve"] = [
+            dict(turn=k, exp_id=eid, test=outer[eid][suite.metric_name],
+                 carried_forward=k not in harness.state.po_winners)
+            for k, eid in enumerate(winners, 1)]
     if scoring and suite.purpose == "final_test":
         row["sealed_scoring_started"] = True
     return row

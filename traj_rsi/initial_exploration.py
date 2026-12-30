@@ -30,7 +30,7 @@ def first_results(cases, higher_is_better):
     return results
 
 
-def propose_start(provider, suite, policy, cases, log, branch):
+def propose_start(provider, suite, policy, cases, log, branch, *, prior_edits=(), legal=None):
     entry = load_catalog()["models"][suite.model]
     schema = parameter_schema(entry)
     tool = dict(name="try_parameters", description="Propose the first hyperparameter edit.",
@@ -40,7 +40,7 @@ def propose_start(provider, suite, policy, cases, log, branch):
     cases = [case for case in cases if first_edit(case)]
     if not cases:
         raise ValueError("No successful initial edit to use for exploration.")
-    excluded = [first_edit(case) for case in cases]
+    excluded = [first_edit(case) for case in cases] + list(prior_edits)
     baseline = cases[0]["po_trials"][0]["parent_config"]
     limit = resolve(policy, "initial", False, 0)["limit"]
     context = dict(task=suite.task, model=suite.model, dataset=suite.dataset, city=suite.city,
@@ -68,8 +68,45 @@ def propose_start(provider, suite, policy, cases, log, branch):
             edit = {k: v for k, v in values.items() if baseline.get(k) != v}
             if not edit or edit in excluded or (limit and len(edit) > limit):
                 raise ValueError("Choose a distinct nonempty edit within max_changes.")
+            if legal and not legal({**baseline, **edit}):
+                raise ValueError("Choose an edit compatible with the model constraints.")
         except ValueError as error:
             context["retry"] = dict(attempt=attempt, previous=call.arguments, reason=str(error)[:400])
             continue
         return dict(overrides=edit, reason=pop_edit_reason(call.name, dict(call.arguments)))
     raise ValueError(f"No valid distinct LLM first move for {branch} after four attempts.")
+
+
+def alternative_start(provider, suite, policy, cases, log, branch, prior_edits, legal):
+    """Keep exploring if the model keeps repeating an already observed opening."""
+    try:
+        return dict(propose_start(provider, suite, policy, cases, log, branch,
+                                  prior_edits=prior_edits, legal=legal), source="llm")
+    except (ValueError, RuntimeError, TimeoutError) as error:
+        failure = type(error).__name__
+    entry = load_catalog()["models"][suite.model]
+    base = next((c["po_trials"][0]["parent_config"] for c in cases if first_edit(c)), None)
+    if not base:
+        return None
+    excluded = [first_edit(c) for c in cases if first_edit(c)] + list(prior_edits)
+    used = {key for edit in excluded for key in edit}
+    for key in sorted(entry["parameters"], key=lambda k: k in used):
+        spec = entry["parameters"][key]
+        if not spec.get("tunable", True) or spec.get("derived_from") or key not in base:
+            continue
+        value = base[key]
+        values = spec.get("choices", [])
+        if not values and type(value) in (int, float):
+            values = [value * 2, value // 2 if type(value) is int else value / 2,
+                      value + (1 if type(value) is int else .01)]
+        for v in values:
+            edit = {key:v}
+            if v == value or edit in excluded or not legal({**base, **edit}):
+                continue
+            try:
+                validate_parameters(entry, edit)
+            except ValueError:
+                continue
+            return dict(overrides=edit, source="fallback", failure=failure,
+                        reason="Try an untested first edit on the same seeds.")
+    return None

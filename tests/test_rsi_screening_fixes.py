@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import cli
+import legacy_cli as cli
 from eval_harness.runner import DEFAULT_SUITE, evaluate_suite
 from eval_harness.suite import Suite
 from harness.diagnostic_context import DiagnosticReport

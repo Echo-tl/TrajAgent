@@ -68,6 +68,8 @@ class UnifiedAgentLoop:
             finally:
                 self.state.step_id = None
                 self.state.snapshot_id = None
+            if self.state.stage == Stage.OPTIMIZE_PO and self.state.config.evaluation_purpose == "final_test":
+                self.state.po_winners[turn] = self.state.ranked()[0].exp_id
             if result.ok and result.data.get("finish"):
                 break
             observations.append(observation)
@@ -169,6 +171,11 @@ class UnifiedAgentLoop:
                 meta_state = dict(turn=turn, remaining=self.state.config.stage_turns - turn + 1,
                                   stagnation=before.consecutive_non_improvements,
                                   verified=self.verify_steps, options=memory_options(items))
+                if hasattr(policy.meta_policy, "continuation"):
+                    from .meta_policy import action_state
+                    meta_state["action_state"] = action_state(
+                        rule_state, parent_id, before.best_exp_id, fixed_id, items,
+                        self.experiences.action_warnings if active else [], before, decision["limit"])
                 decision.update(route(policy.meta_policy, meta_state))
                 self.verify_steps += int(decision["search_mode"] == "verify")
                 context["meta_state"] = meta_state
@@ -272,7 +279,13 @@ class UnifiedAgentLoop:
             if call.exchange is not None:
                 self.state.log_llm_call(kind="inner_decision", turn=turn, decision_snapshot_id=before.snapshot_id,
                                         **call.exchange)
-            if call.name:
+            mismatch = None
+            if context.get("meta_state", {}).get("action_state") and call.name == "try_parameters":
+                from .meta_policy import direction_error
+                mismatch = direction_error(reason, (arguments or {}).get("overrides"), parent_config or {})
+            if mismatch:
+                result = ToolResult(ok=False, error_type="po_rule_violation", summary=mismatch)
+            elif call.name:
                 result = self.registry.invoke(allowed, call.name, arguments)
             else:
                 result = ToolResult(ok=False, error_type="no_tool_call",

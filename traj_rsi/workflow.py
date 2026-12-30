@@ -1,4 +1,4 @@
-"""Run a bounded strategy study and evaluate the frozen result on sealed data."""
+"""Shared experiment preparation and the V30 memory workflow entry point."""
 import argparse
 import json
 from pathlib import Path
@@ -161,6 +161,10 @@ def comparison_mode(args, suites):
                  and not getattr(args, "shared_evolve", False)
                  and (suites[1].model == "MulT-TTE" or nested_validation(suites[1])))
     chosen = getattr(args, "comparison", None)
+    if chosen == "legacy-crr":
+        if getattr(args, "v29", False) or getattr(args, "trajectory_policy", False):
+            raise ValueError("legacy-crr is incompatible with trajectory policy versions.")
+        chosen = "crr"
     if chosen is None:
         return "crr" if supported and not getattr(args, "fork_audit", False) else "full"
     if chosen == "crr" and (not supported or getattr(args, "fork_audit", False)):
@@ -199,6 +203,12 @@ DEFAULT_MEMORY_ROOT = PROJECT_ROOT / "runtime" / "long_term_memory"
 
 
 def run_workflow(args):
+    from .memory_workflow import run_workflow as run_memory
+    return run_memory(args)
+
+
+def _legacy_policy_workflow(args):
+    """Only for replaying historical regression fixtures."""
     if not args.llm_model or not args.data_root or not isinstance(args.llm_extra_body, dict):
         raise ValueError("Supply --llm-model, --data-root and a valid LLM configuration.")
     provider = OpenAICompatibleProvider(args.llm_model, args.llm_tool_mode, args.llm_base_url, args.llm_extra_body)
@@ -218,7 +228,10 @@ def run_workflow(args):
     suites = prepare_suites(args, result.selection)
     from eval_harness import sequence
     comparison = comparison_mode(args, suites)
-    v29 = getattr(args, "v29", False)
+    v295 = (comparison == "crr" and getattr(args, "comparison", None) != "legacy-crr"
+            and not getattr(args, "controls", None) and not getattr(args, "v29", False)
+            and not getattr(args, "trajectory_policy", False))
+    v29 = v295 or getattr(args, "v29", False)
     v1 = v29 or getattr(args, "trajectory_policy", False)
     if v1 and (comparison != "crr" or getattr(args, "controls", None)):
         raise ValueError("--trajectory-policy requires nested PO with CRR and no control policies.")
@@ -248,7 +261,7 @@ def run_workflow(args):
         identity.update(memory_execution="frozen" if v29 else "paired", policy_config_evidence=True)
     if v29:
         from .frozen_evidence import DEFAULT_MEMORY_TOKENS
-        identity["strategy_version"] = "29.4"
+        identity["strategy_version"] = "29.5" if v295 else "29.4"
         identity["memory_token_budget"] = getattr(args, "memory_token_budget", None) or DEFAULT_MEMORY_TOKENS
     if comparison == "crr":
         identity["comparison"] = {"kind": "crr", **competition_settings(
@@ -292,6 +305,8 @@ def run_workflow(args):
         if v1:
             # Do not inherit free-form policies or mix checkpoints across protocols.
             root = root / ("trajectory-policy-v29" if v29 else "trajectory-policy-v1-config")
+            if v295:
+                root = root / "29.5"
         legacy = getattr(args, "import_memory", None)
         shared = TaskMemory(root.resolve(), identity, legacy)
         if not isolated and not nested and not shared.source and not getattr(args, "memory_root", None):
@@ -309,8 +324,9 @@ def run_workflow(args):
     if v29 and parent.meta_policy is None:
         if (registry / "registry.json").exists():
             raise ValueError("V29 checkpoint has no meta-policy.")
-        from harness.schemas import MetaPolicy, OptimizerPolicy
-        parent = OptimizerPolicy(policy_version="po-v29-initial", meta_policy=MetaPolicy())
+        from harness.schemas import MetaPolicy, MetaPolicy295, OptimizerPolicy
+        parent = OptimizerPolicy(policy_version="po-v295-initial" if v295 else "po-v29-initial",
+                                 meta_policy=MetaPolicy295() if v295 else MetaPolicy())
         write_json(registry / "registry.json", {"current": parent.model_dump(mode="json"), "decisions": []})
     inherited = dict(enabled=bool(shared), source=str(shared.source) if shared and shared.source else None,
                      root=str(shared.root) if shared else None, policy=parent.policy_version, experiences=count,
@@ -377,6 +393,7 @@ def run_workflow(args):
     config.targeted = targeted
     config.trajectory_policy = v1
     config.v29 = v29
+    config.v295 = v295
     config.memory_token_budget = identity.get("memory_token_budget")
     config.comparison, config.controls, config.parallel = comparison, controls, parallel
     if comparison == "crr":

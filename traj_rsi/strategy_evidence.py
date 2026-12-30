@@ -25,9 +25,10 @@ def stage_view(payload, stage):
         ids = {i for d in payload["strategy_diagnosis"]["diagnosis"] for i in d["evidence_ids"]}
         steps = payload["search_trajectories"]
         ids.update(s["id"] for s in steps[:4])
-        view["search_trajectories"] = [
-            select(s, ("id", "mode", "gain", "target", "conflict", "stagnation", "changed_vs_reference", "paired_search_gain"))
-            for s in steps if s["id"] in ids]
+        fields = ("id", "mode", "gain", "target", "conflict", "stagnation", "changed_vs_reference", "paired_search_gain")
+        if "continuation" in payload.get("current_policy", {}):
+            fields += ("edits",)
+        view["search_trajectories"] = [select(s, fields) for s in steps if s["id"] in ids]
         if stage == "critic":
             keys = ["lesson_id", "outcome", "observation", "competition_gain"]
     view["strategy_memory"] = [select(x, keys) for x in lessons]

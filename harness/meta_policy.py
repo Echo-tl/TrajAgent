@@ -1,6 +1,7 @@
 """V29: route each PO turn using only evidence visible to this search."""
 from collections import defaultdict
 import json
+import re
 
 
 def prioritize_evidence(entries):
@@ -56,7 +57,7 @@ def memory_options(items):
     return options
 
 
-def route(policy, state):
+def _route(policy, state):
     available = state["options"]
     reliable, uncertain, conflicts = [], [], []
     for option in available:
@@ -102,3 +103,105 @@ def route(policy, state):
             if pool:
                 return choose("verify", rule, pool)
     return choose("explore", "no_applicable_rule")
+
+
+def action_state(data, parent_id, best_id, fixed_id, items, warnings, memory, limit):
+    """Compute feasible edits once. Replay uses only facts visible before this turn."""
+    from .search_space import feasible_domain, legal_config
+
+    parent = data["configs"].get(parent_id, {})
+    domains = {k: {"choices": [v for v in spec["choices"] if v != parent[k]]} if "choices" in spec else {}
+               for k, spec in data["space"].items() if k in parent and spec["type"] in ("int", "float", "number")}
+    possible = feasible_domain(data, parent, domains, 1, {})
+    groups = {k: data["categories"].get(k) for k in sorted(possible)}
+    transfers = {}
+    for item in items:
+        if not item["experience_id"].startswith("transfer-") or item.get("direction") != "positive":
+            continue
+        edits = item["action"]["tested_changes"][0]
+        update = {e["parameter"]: e["after"] for e in edits}
+        cfg = {**parent, **update}
+        if (update.keys() <= data["space"].keys() and (not limit or len(update) <= limit)
+                and cfg not in data["configs"].values() and legal_config(data, cfg)):
+            transfers[item["experience_id"]] = update
+    cautions = []
+    for row in warnings:
+        c = row["conditions"]
+        if (any(getattr(memory, k, None) != v for k, v in row["scope"].items())
+                or any(c.get(k) != getattr(memory, k, None) for k in ("protocol_sha256", "epochs", "parent_augmentation"))
+                or any(parent.get(e["parameter"]) != e["before"] for e in row["changes"])):
+            continue
+        cautions.append({k: row[k] for k in ("kind", "changes", "seeds", "zero_rate", "mean_abs_gain")})
+    return dict(groups=groups, touched=data["touched"], transfers=transfers, warnings=cautions[:8],
+                improved=parent_id == data["previous"] and (data["facts"].get("gain_from_best") or 0) > 0,
+                last=sorted(data["last"]), same_parent=best_id == fixed_id)
+
+
+def route(policy, state):
+    result = _route(policy, state)
+    action = state.get("action_state")
+    if not action or not hasattr(policy, "continuation"):
+        return result
+    groups = action["groups"]
+    available = set(groups)
+    low = [w for w in action["warnings"] if w["kind"] == "low_gain"]
+    conflicts = [w for w in action["warnings"] if w["kind"] == "conflict"]
+    if policy.low_gain_action != "allow":
+        conflicts += low
+    if conflicts:
+        result["action_warnings"] = conflicts
+    if policy.low_gain_action == "avoid" and low:
+        # Never ban individual members of an unproductive joint intervention.
+        avoided = {w["changes"][0]["parameter"] for w in low if len(w["changes"]) == 1}
+        if available - avoided and avoided & available:
+            result["avoid_parameters"] = sorted(available & avoided)
+            available -= avoided
+    novel = available.difference(action["touched"])
+    reserve = state["remaining"] <= policy.exploration_quota and bool(novel)
+    diversify = action["improved"] and policy.continuation == "diversify" and novel
+    if reserve or diversify:
+        result.update(search_mode="explore", target_memory_id=None,
+                      mode_reason="reserved_exploration" if reserve else "diversify",
+                      require_any=sorted(novel))
+        return result
+    if action["improved"] and policy.continuation == "deepen" and state["verified"] < policy.max_verify_steps:
+        for key, update in action["transfers"].items():
+            if set(update).intersection(action["last"]) and not set(update).intersection(result.get("avoid_parameters", [])):
+                result.update(search_mode="verify", mode_reason="continue_joint_edit", target_memory_id=key)
+                break
+    target = result["target_memory_id"]
+    if target in action["transfers"] and set(action["transfers"][target]).intersection(result.get("avoid_parameters", [])):
+        result.update(search_mode="explore", target_memory_id=None, mode_reason="avoid_low_gain")
+    if result["target_memory_id"] in action["transfers"]:
+        result["verify_edit"] = action["transfers"][target]
+    elif result["search_mode"] == "explore":
+        preferred = sorted(k for k in available if groups[k] == policy.parameter_priority)
+        if preferred:
+            result["require_any"] = preferred
+    return result
+
+
+def action_error(decision, edits):
+    actual = {e["parameter"]: e["after"] for e in edits}
+    if decision.get("verify_edit") and actual != decision["verify_edit"]:
+        return f"Verify exactly this joint edit: {decision['verify_edit']}"
+    if decision.get("require_any") and not set(actual).intersection(decision["require_any"]):
+        return f"Change at least one of {decision['require_any']}"
+    if set(actual).intersection(decision.get("avoid_parameters", [])):
+        return f"Avoid low-return parameters {decision['avoid_parameters']}"
+    return None
+
+
+def direction_error(reason, overrides, parent):
+    """Only reject explicit direction claims immediately naming a numeric parameter."""
+    if not isinstance(reason, str) or not isinstance(overrides, dict):
+        return None
+    for name, value in overrides.items():
+        old = parent.get(name)
+        if type(old) not in (int, float) or type(value) not in (int, float) or old == value:
+            continue
+        wrong = "raise|increase|提高|增大" if value < old else "lower|decrease|reduce|降低|减小"
+        if re.search(rf"(?:^|[.,;:，。；]\s*|^\s*)(?:{wrong})\s*{re.escape(name)}\b", reason, re.I):
+            direction = "decreases" if value < old else "increases"
+            return f"{name} {direction} from {old} to {value}. Correct the reason or edit."
+    return None

@@ -3,20 +3,23 @@ from typing import Literal
 
 from pydantic import Field
 from harness.policy_registry import read_json
-from harness.schemas import CheckedModel, MetaPolicy
+from harness.schemas import CheckedModel, MetaPolicy, MetaPolicy295
 from harness.state import write_json
 from . import proposer
-from .frozen_evidence import prepare_messages, validate_memory
+from .frozen_evidence import clipped, prepare_messages, validate_memory
 from .strategy_evidence import contrasts, compact_reflection, interactions
 
 
 class Review(CheckedModel):
-    memory_ids: list[str] = Field(default_factory=list, max_length=2)
+    # Required in the schema sent to the LLM, because validate_memory rejects a missing citation.
+    memory_ids: list[str] = Field(max_length=2)
     slot: int
     assessment: Literal["keep", "revise"]
     evidence_ids: list[str] = Field(min_length=1)
-    issue: str = Field(min_length=1, max_length=600)
-    suggestion: str = Field(max_length=600)
+    issue: clipped(600) = Field(min_length=1)
+    suggestion: clipped(600)
+    revise_fields: list[str] = Field(default_factory=list, max_length=3)
+    system_suggestion: clipped(400) = ""
 
 
 class Critique(CheckedModel):
@@ -26,22 +29,23 @@ class Critique(CheckedModel):
 class Attribution(CheckedModel):
     contrast_id: str
     scope: Literal["component", "combination"]
-    interpretation: str = Field(min_length=1, max_length=300)
+    interpretation: clipped(300) = Field(min_length=1)
 
 
 class Lesson(CheckedModel):
     slot: int
     evidence_ids: list[str] = Field(min_length=1)
     hypothesis_status: Literal["supported", "partially_supported", "unsupported", "inconclusive"]
-    observation: str = Field(min_length=1, max_length=600)
-    inherit: list[str] = Field(max_length=8)
-    revise: list[str] = Field(min_length=1, max_length=8)
-    optional_adjustments: list[str] = Field(default_factory=list, max_length=8)
+    observation: clipped(600) = Field(min_length=1)
+    system_suggestion: clipped(400) = ""
+    inherit: list[str] = Field(max_length=12)
+    revise: list[str] = Field(min_length=1, max_length=12)
+    optional_adjustments: list[str] = Field(default_factory=list, max_length=12)
     analysis: list[Attribution] = Field(default_factory=list, max_length=3)
-    alternative_explanation: str = Field(default="", max_length=300)
-    memory_interaction: str = Field(default="", max_length=300)
-    expected_behavior_change: str = Field(default="", max_length=300)
-    next_hypothesis: str = Field(min_length=1, max_length=600)
+    alternative_explanation: clipped(300) = ""
+    memory_interaction: clipped(300) = ""
+    expected_behavior_change: clipped(300) = ""
+    next_hypothesis: clipped(600) = Field(min_length=1)
 
 
 class Reflection(CheckedModel):
@@ -51,6 +55,13 @@ class Reflection(CheckedModel):
 def _advice(kind, instruction, schema, payload, valid_ids, model, endpoint, options, log, index):
     """Validate all three responses together. Advisor failures cannot veto a measured policy."""
     body = dict(payload, output_schema=schema.model_json_schema())
+    current = payload.get("current_policy") or payload.get("parent") or {}
+    extended = "continuation" in current
+    fields = MetaPolicy295.model_fields if extended else MetaPolicy.model_fields
+    if extended:
+        body["controller_fields"] = list(fields)
+        instruction += (" Only recommend executable controller_fields. Put infrastructure changes in "
+                        "system_suggestion. A revise assessment must name 1-3 revise_fields.")
     errors = []
     raw = None
     for attempt in range(1, 3):
@@ -70,11 +81,14 @@ def _advice(kind, instruction, schema, payload, valid_ids, model, endpoint, opti
                     raise ValueError(f"Invalid evidence for slot {row.slot}.")
                 if isinstance(row, Review):
                     validate_memory(row.memory_ids, visible)
+                    if extended and (not set(row.revise_fields) <= set(fields)
+                                     or (row.assessment == "revise" and not row.revise_fields)):
+                        raise ValueError("Use revise_fields from controller_fields for a revision.")
                     if row.assessment == "revise" and not row.suggestion.strip():
                         raise ValueError("A revision needs an actionable suggestion.")
                 else:
                     names = row.inherit + row.revise + row.optional_adjustments
-                    if len(set(names)) != len(names) or not set(names) <= set(MetaPolicy.model_fields):
+                    if len(set(names)) != len(names) or not set(names) <= set(fields):
                         raise ValueError("Use disjoint sets of actual controller field names.")
                     available = payload.get("contrasts", {})
                     if any(row.slot in c["slots"] for c in available.values()) and not row.analysis:

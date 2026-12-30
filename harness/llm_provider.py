@@ -76,10 +76,19 @@ def fallback_routes(environ=None):
 
 
 def inference_request(request, endpoint, *, thinking):
-    """Apply per-role settings only to the official DeepSeek endpoint."""
-    if urlsplit(endpoint or "").hostname != "api.deepseek.com":
-        return request
+    """Select the endpoint-specific thinking control, including fallback routes."""
     options = dict(request.get("extra_body") or {})
+    mode = options.pop("_rsi_thinking", False)
+    if urlsplit(endpoint or "").hostname != "api.deepseek.com":
+        if not mode:
+            return request
+        if "thinking" in options:
+            options["thinking"] = {"type": "enabled"}
+        elif "reasoning_effort" not in options:
+            options["chat_template_kwargs"] = dict(options.get("chat_template_kwargs") or {},
+                                                   enable_thinking=True)
+        return dict(request, extra_body=options)
+    thinking = thinking or mode
     options.pop("temperature", None)
     options["thinking"] = {"type": "enabled" if thinking else "disabled"}
     configured = dict(request, extra_body=options)
@@ -316,6 +325,7 @@ class OpenAICompatibleProvider:
         self.tool_mode = tool_mode
         self.base_url = base_url or os.environ.get("TRAJAGENT_LLM_BASE_URL")
         self.extra_body = dict(extra_body or {})
+        self.thinking = bool(self.extra_body.get("_rsi_thinking"))
         self.limits = TokenBudget.from_options(self.extra_body)
         self.max_tokens = self.limits.inner_max_tokens
         self.extra_body.pop("token_budget", None)
@@ -335,10 +345,13 @@ class OpenAICompatibleProvider:
             # "required" is ignored by several hosted open models, so it is not relied on.
             request["tools"] = [{"type": "function", "function": tool} for tool in tools]
             request["tool_choice"] = "auto"
-        budget = request_budget(request["messages"], self.limits, "inner", request.get("tools"))
+        role = "proposer" if len(tools) == 1 and tools[0]["name"] == "submit_memory_edits" else "inner"
+        budget = request_budget(request["messages"], self.limits, role, request.get("tools"))
+        if role == "proposer" and not self.thinking:
+            budget["requested_output_tokens"] = min(4096, budget["requested_output_tokens"])
         request["max_tokens"] = budget["requested_output_tokens"]
         try:
-            reply, latency, route = create_with_fallback(request, self.base_url, timeout, self.clients)
+            reply, latency, route = create_with_fallback(request, self.base_url, timeout, self.clients, thinking=self.thinking)
         except OpenAIError as error:
             # API exceptions can contain service URLs, headers or request bodies.
             raise RuntimeError(f"Model provider failed ({type(error).__name__}).") from None

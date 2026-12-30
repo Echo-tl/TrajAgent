@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import cli
+import legacy_cli as cli
 from eval_harness import sequence
 from harness.llm_provider import ToolCall, parse_text_call
 from harness.profile import load_catalog
@@ -187,6 +187,9 @@ def study(tmp_path, monkeypatch):
 
     def run(next_reply, *extra, auto_final=False):
         replies["next"] = next_reply
+        if next_reply is not None:
+            # The scripted legacy proposer returns full policy patches.
+            extra = ("--comparison", "legacy-crr", *extra)
         code = cli.main(["evolve", "--query", "TrajBERT Porto", "--llm-model", "offline", "--llm-base-url", "http://x",
                          "--data-root", str(tmp_path), "--output-dir", str(tmp_path / "out"),
                          "--memory-root", str(tmp_path / "memory"), *([] if auto_final else ["--no-final-test"]), *extra])
@@ -1336,6 +1339,52 @@ def test_v29_rank_prioritizes_performance_then_efficiency_then_memory():
     assert rank(exact, list(exact)) == "b"
 
 
+def test_v29_rank_uses_seed_aligned_differences_for_both_objectives():
+    from statistics import mean
+    from traj_rsi.v29_evaluation import rank
+
+    def result(perf, eff, memory):
+        return dict(mean_gain=mean(perf), efficiency_gain=mean(eff), memory_delta=dict(gain=memory),
+                    standard_error=.02, efficiency_standard_error=.02,
+                    pairs=[dict(seed=i, gain=p, efficiency_gain=e) for i, (p, e) in enumerate(zip(perf, eff))])
+
+    high, low = [.01, .04, .07], [.009, .039, .069]
+    a = result(high, high, 0)
+    b = result(low, [.2]*3, 1)
+    b["pairs"].reverse()
+    assert rank(dict(a=a, b=b), ["a", "b"]) == "a"
+    assert rank(dict(a=a, b=result(high, low, 1)), ["a", "b"]) == "a"
+    assert rank(dict(a=a, b=result(low[::-1], [.2]*3, 1)), ["a", "b"]) == "b"
+
+
+def test_v29_same_objective_and_efficiency_performance_guard():
+    from traj_rsi.v29_evaluation import decide, screen
+
+    def stage(perf, eff):
+        return dict(pairs=[dict(gain=p, efficiency_gain=e, reference_training_failures=0,
+                                candidate_training_failures=0) for p, e in zip(perf, eff)],
+                    errors=[], complete=True, behavior_changed=True, memory_delta={})
+
+    flat, strong, noisy = [0]*3, [.01]*3, [.01, .01, -.009]
+    first = stage(flat, strong)
+    check = decide(first, stage([-.08, -.02, .101], strong))
+    assert check["outcome"] == "Rejected" and check["recheck_nonlosses"] == 1
+    check = decide(first, stage([-.01, 0, .01], strong))
+    assert check["outcome"] == "Accepted-E" and check["recheck_nonlosses"] == 2
+    assert "pooled_efficiency" in check["constant_positive_gains"]
+    assert "pooled_performance" not in check["constant_positive_gains"]
+
+    assert screen(stage(noisy, strong))[0] == "Efficiency"
+    assert decide(stage(noisy, strong), stage(strong, flat))["outcome"] == "Pending"
+    assert decide(stage(strong, noisy), stage(flat, strong))["outcome"] == "Pending"
+    # Both objectives qualified initially, even though screen reports performance first.
+    assert decide(stage(strong, strong), stage(flat, strong))["outcome"] == "Accepted-E"
+    tiny = stage([1e-6]*3, flat)
+    check = decide(tiny, tiny)
+    assert check["outcome"] == "Accepted-P" and check["pooled"]["t_stat"] is None
+    assert "pooled_performance" in check["constant_positive_gains"]
+
+
 def test_v29_scale_free_gate_is_invariant_across_metric_scales():
     from statistics import mean, stdev
     from traj_rsi.v29_evaluation import decide, screen
@@ -1397,3 +1446,61 @@ def test_v291_advisor_rejects_cross_candidate_evidence_and_handles_outage(monkey
     monkeypatch.setattr(learning.proposer, "call_proposer_llm", outage)
     result = learning.critique(dict(search_trajectories=[]), [], "offline", None, {}, None, 1)
     assert result == dict(status="unavailable", errors=["offline", "offline"])
+
+
+def test_v295_workflow_with_incremental_proposals(study, monkeypatch):
+    from harness.policy_registry import read_json
+    original = cli.OpenAICompatibleProvider.complete
+
+    def complete(self, messages, tools, turn, timeout):
+        if messages[-1]["content"].startswith("Rejected before training:"):
+            assert "Change at least one" in messages[-1]["content"]
+            return ToolCall("try_parameters", {"overrides": {"weight_decay": .001, "learning_rate": .0005},
+                                               "reason": "Try a fresh direction on retry."})
+        return original(self, messages, tools, turn, timeout)
+
+    monkeypatch.setattr(cli.OpenAICompatibleProvider, "complete", complete)
+
+    def reply(messages, *, context, **kwargs):
+        data = json.loads(messages[-1]["content"])
+        kind = context["kind"]
+        if kind == "strategy_reflector":
+            assert "continuation" in data["controller_fields"]
+            return "{}"
+        if kind == "trajectory_diagnosis":
+            assert "exploration_quota" in data["current_policy"]
+            finding = dict(problem="repeat", evidence_ids=[data["search_trajectories"][0]["id"]],
+                           possible_cause="priority", severity="medium")
+            return json.dumps(dict(primary_problem="repeat", diagnosis=[finding], optimization_directions=["explore"]))
+        if context.get("slot") == 0:
+            return json.dumps(dict(hypotheses=["end", "earlier", "novel"]))
+        evidence = [data["search_trajectories"][0]["id"]]
+        memory = [data["memory_profile"]["examples"][0]["experience_id"]]
+        if kind == "strategy_critic":
+            return json.dumps(dict(reviews=[
+                dict(slot=i, assessment="revise" if i == 1 else "keep", issue="repetition",
+                     evidence_ids=evidence, suggestion="change finish", memory_ids=memory,
+                     revise_fields=["finish"] if i == 1 else []) for i in range(1, 4)]))
+        assert "edits" in data["output_schema"]["required"]
+        edits = {1: dict(finish="explore"), 2: dict(exploration_quota=1), 3: dict(exploration_quota=2)}
+        return json.dumps(dict(hypothesis="explore", target_problem="repeat", evidence_ids=evidence,
+                               counterexample_ids=[], edits=edits[context["slot"]], expected_effect="improve",
+                               memory_interaction="diversify", risk="noise", memory_ids=memory, lesson_id=None))
+
+    monkeypatch.setattr("traj_rsi.proposer.call_proposer_llm", reply)
+    code, path, summary = study(None, "--rounds", "1")
+    assert code == 0 and summary["strategy_version"] == "29.5"
+    assert summary["competition_completion"]["rate"] == 1
+    metrics = summary["rounds"][0]["behavior_metrics"]["candidate_actions"]
+    assert metrics["comparable_configs"] == 9
+    assert metrics["decision_steps"] == 36
+    assert metrics["control_counts"]["require_any"] > 0
+    assert summary["rounds"][0]["acceptance_status"] == "accepted"
+    assert summary["rounds"][0]["behavior_metrics"]["recheck_candidate_actions"]["decision_steps"] == 12
+    audit = read_json(path.parent / "round-01-candidates.json")
+    assert audit["valid_candidates"] == 3, audit["candidates"]
+    assert audit["candidates"][0]["revision"] == "kept_draft"
+    assert len(audit["competition"]["competition"]) == 3
+    reports = [read_json(f) for f in (path.parent / "searches").rglob("report.json")]
+    assert any(ctx["resolved"].get("require_any") for report in reports for row in report["cases"]
+               for ctx in row["policy_contexts"])

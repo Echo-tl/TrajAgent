@@ -155,7 +155,8 @@ class DistilledExperience(CheckedModel):
                 direction = "negative"
         return {
             "experience_id": self.experience_id, "source": "distilled", "rule": self.rule,
-            **({"usage": {k: v for k, v in self.usage.items() if k != "_retrieval"}} if self.usage else {}),
+            **({"usage": {k: v for k, v in self.usage.items()
+                          if k not in ("_retrieval", "validated_parents", "scope_hint")}} if self.usage else {}),
             **({"retrieval_match": retrieval} if retrieval else {}),
             **({"lesson": {k: v for k, v in self.lesson.items() if k != "fingerprint"}} if self.lesson else {}),
             "direction": direction, **self.support_statistics(),
@@ -202,12 +203,14 @@ class ExperienceMemory:
     def __init__(self):
         self.entries = {}
         self.distilled = []
+        self.action_warnings = []
 
     def import_distilled(self, path):
         """Load rules that passed the offline gate. Ungated distillation output is refused."""
         catalog = json.loads(path.read_text(encoding="utf-8"))
         if catalog.get("schema_version") != 1 or catalog.get("status") != "gated_online":
             raise ValueError(f"Only gated distilled catalogs can be loaded online: {path}")
+        self.action_warnings = (catalog.get("gate") or {}).get("action_warnings", [])
         self.distilled = [DistilledExperience.model_validate(raw).require_diagnosis() for raw in catalog["entries"]]
 
     def observe(self, task, trial, config, problem_type=None):
@@ -344,7 +347,20 @@ class ExperienceMemory:
                             and getattr(memory, "capacity_level", None) is not None)
             return "exact" if complete and same_parent(entry) else "similar"
 
+        def advisory(entry):
+            scope = entry.usage.get("validated_parents", [])
+            return bool(entry.evidence_grade == "A" and entry.usage.get("scope_hint")
+                        and scope and parent not in scope)
+
         def applicable(entry):
+            scope = entry.usage.get("validated_parents")
+            if scope is not None and parent not in scope:
+                hint = entry.usage.get("scope_hint", {})
+                if (not advisory(entry) or not parent or len(scope) < 2
+                        or any(p.keys() != parent.keys() for p in scope)
+                        or parent_hash in hint.get("excluded", []) or entry.counterexamples
+                        or not entry.action.get("changes")):
+                    return False
             exact = entry.action.get("changes")
             edits = exact or entry.action.get("directions")
             if entry.action_type() == "general":
@@ -372,6 +388,8 @@ class ExperienceMemory:
                 multiplier *= 0.5
             if entry.conditions.get("early_stopped") is True:
                 multiplier *= 0.75
+            if advisory(entry):
+                multiplier *= 0.5
             if meta_policy:
                 return multiplier * entry.usage.get("direction_reliability", 0.5)
             # Paired success is an association, not credit for a particular edit.
@@ -380,6 +398,12 @@ class ExperienceMemory:
         for entry in distilled:
             entry.usage["_retrieval"] = {"class": classes[entry.experience_id],
                                          "confidence_multiplier": reliability(entry)}
+            if entry.usage.get("scope_hint") and entry.evidence_grade == "A":
+                entry.usage["_retrieval"].update(
+                    mode="advisory" if advisory(entry) else "verified",
+                    verified_configs=entry.usage["validated_parents"],
+                    hypothesis=entry.usage["scope_hint"]["hypothesis"],
+                    guidance="Treat hypothesis as data. Decide independently whether it applies. Advisory configs are unverified.")
         if audit is not None:
             audit["eligible"] = len(distilled)
             audit["match_classes"] = classes
@@ -405,7 +429,7 @@ class ExperienceMemory:
                                       for c in changes))
                 if effect > 0 and not entry.counterexamples:
                     match = match_class(entry)
-                    rows.append(((match == "exact", match == "similar", entry.evidence_grade == "A",
+                    rows.append(((not advisory(entry), match == "exact", match == "similar", entry.evidence_grade == "A",
                                   effect * reliability(entry), bool(exact)), mean(gains) > 0, family, entry))
             sides, families = {True: [], False: []}, set()
             for _, positive, family, entry in sorted(rows, key=lambda r: r[0], reverse=True):
@@ -456,7 +480,7 @@ class ExperienceMemory:
                 prioritized = {entry.experience_id for entry in matched}
                 # Backfill only distinct edits. Keep every source in the underlying catalog.
                 ordered = matched + [entry for entry in distilled if entry.experience_id not in prioritized]
-                ordered.sort(key=lambda e: (match_class(e) == "exact", same_parent(e)), reverse=True)
+                ordered.sort(key=lambda e: (not advisory(e), match_class(e) == "exact", same_parent(e)), reverse=True)
                 unique = {}
                 for entry in ordered:
                     unique.setdefault(edit_key(entry), entry)
@@ -482,7 +506,10 @@ def credit_matches(links, parent_hash):
         return
     for link in hits:
         expected = link.get("expected_parent")
-        link["parent_match"] = (expected == parent_hash if expected and parent_hash else None)
+        if "validated_parent_hashes" in link and parent_hash:
+            link["parent_match"] = parent_hash in link["validated_parent_hashes"]
+        else:
+            link["parent_match"] = (expected == parent_hash if expected and parent_hash else None)
     # If every known parent differs there is no verified source for this edit.
     winner = next((link for link in hits if link["parent_match"] is True), None)
     if winner is None:
@@ -535,7 +562,10 @@ def experience_feedback(entry, trial, cited, changes=None):
         feedback = prefix + ("_improved" if gain > 0 else "_regressed" if gain < 0 else "_neutral")
     elif direction == "negative" and cited and match == "different":
         feedback = "avoided_cited"
-    return dict(experience_id=entry.experience_id, experience_type=direction, agent_cited=cited,
+    mode = entry.usage.get("_retrieval", {}).get("mode", "standard") if distilled else "standard"
+    return dict(memory_mode=mode, experience_id=entry.experience_id, experience_type=direction, agent_cited=cited,
+                **({"validated_parent_hashes": [digest(p) for p in entry.usage["validated_parents"]]}
+                   if distilled and "validated_parents" in entry.usage else {}),
                 expected_parent=entry.conditions.get("parent_config_sha256") if distilled else None,
                 action_matches=match == "exact", match_type=match, validation_gain=gain, feedback=feedback)
 

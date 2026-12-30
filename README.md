@@ -68,72 +68,24 @@ conditional diffusion sample per next event. MAE measures event gaps in source t
 See [the smoke runs](docs/sequence_smoke.json) for example outputs. The sample runs check
 execution only and do not estimate model quality.
 
-### Run an end-to-end TrajRSI study
+### TrajRSI-Memory V30.5
 
-Use a configured OpenAI-compatible endpoint, the formatted NYC data root and a CUDA environment.
-The workflow sends model instructions, Skill documents, route metadata and optimization feedback
-to the configured model. It reads the training CSV locally.
+See [V30.5 运行与验收说明](MEMORY_V30_5.md). The evolve command uses a fixed PO agent
+with recursive memory updates. Each study starts with an empty cross-run catalog.
+Set the OpenAI-compatible endpoint and credentials in your environment.
+The endpoint receives model instructions, route metadata, diagnostic evidence and optimization feedback.
 
 ```bash
-python cli.py evolve --llm-model self-hosted/deepseek-v4.1-flash-1017 \
-  --query "Joint DA and PO for next-location prediction with DeepMove on Foursquare NewYork" \
-  --data-root /path/to/trajagent-data --gpu-id 0 --rounds 2 --pilot
+python cli.py evolve --model MHSA --dataset geolife --mode po --data-root ../data --llm-model YOUR_MODEL --rounds 3
 ```
 
-Nested studies use 60% of validation for inner search and the full remaining 40%
-for diagnosis, screening and paired policy selection. See `evolve_suite.json` for
-the shared outer IDs. Joint76 retains its predefined cohorts.
-Formal nested studies and Porto MulT-TTE automatically run sealed evaluation after
-freezing the policy and memory. The four arms compare initial and frozen policies
-with initial and frozen memory. Trajectory-policy V1 disables retrieval for A and B.
-Identical arms can reuse scores. See `final/comparison.json` and `workflow.json`.
-Pilot and control runs skip this step. To defer testing, use `--no-final-test`
-and later run `python -m traj_rsi.final --workflow PATH --data-root ROOT --ablation`.
-Each incomplete training seed can retry once before sealed scoring. Completed
-searches retain their valid scores and failed trial records. Never rerun a seed
-based on its test score.
-Use `--separate-evolve` to split the outer cohort in half for a separate selection set.
-Only use `--shared-evolve` to replay legacy candidate-only screening and budgets.
-
-Each round requests up to three evidence-backed proposals. A PROPOSE response cites a
-diagnostic finding or failed step and identifies a target behavior. KEEP_POLICY and
-COLLECT_EVIDENCE close the pool. If empty, the former stops the study and the latter
-reruns the current policy on diagnosis data, consuming one round. Otherwise the current
-policy and all valid proposals run the same diagnosis pilot. Nested pilots use seeds
-20 and 21. Only a candidate with positive mean baseline-adjusted gain over the current
-policy advances to paired evaluation. Inspect `round-NN-candidates.json` for attempts,
-reference scores and `net_vs_reference`. Shared outer studies reuse accepted evaluation
-trajectories for diagnosis and experience updates. Separate selection studies rerun
-diagnosis after acceptance to keep the selection cohort out of memory.
-
-Formal sequence and MulT-TTE PO studies use up to six decisions per case and four
-per screening case. Set `--search-turns 8 --screen-turns 4` to change these limits.
-Both arms share the limits. Invalid calls and duplicate configurations consume turns
-without starting training. Pilot runs, standalone training and legacy replay
-keep their original budgets. Training epochs and patience are separate settings.
-
-The inner prompt includes `po_search` with tunable ranges, model constraints, remaining
-turns, signed validation gains against the actual parent and previous best, and available
-training history. Positive gain means improvement for either metric direction.
-The outer proposer can set `search_strategy.regressing`, `search_strategy.tool_error`,
-error-specific priorities and change caps, and phase-specific `parent_overrides`.
-An action requiring the best configuration takes precedence over the parent override.
-
-Default PO retrieval includes the initial turn. Offline evidence files retain conflicting
-and provisional observations across policy versions. Only gated rules enter prompts.
-A study can finish with no policy change and still update diagnosis memory.
-Use `--no-long-term-memory` for an independent run or `--memory-root` for a separate
-checkpoint lineage. Shared-data checkpoints are incompatible with separated cohorts.
-
-The protocol directory under `--output-dir` (default `eval_runs/workflows`) separates
-tasks, suites, model settings, endpoint, training source and device. Subsequent
-studies with the same protocol reuse its registry and gated experience catalog.
-Keep a single writer
-per protocol directory. Inspect `workflows/<id>/workflow.json` for the study path,
-completion status and per-case checkpoint paths for the retained arm. Use
-`--no-save-weights` when disk space is limited. Each checkpoint needs the matching
-case's model configuration and preprocessing artifacts. Pilot scores are development
-observations only. Freeze a policy before a separate final evaluation.
+The initial search uses three opening branches and later rounds use two, sharing
+the baseline within each seed. The proposer sees eligible evidence summaries up
+to the input token budget. Each round selects up to three exact edits for fresh paired trials on the diagnosis
+partition. The frozen A/B/C evaluation runs independent searches for the fixed
+agent, incremental distillation and recursive memory. Results are in
+`eval_runs/workflows/memory-v30.5/<id>/final/comparison.json`. Use `--pilot` for a
+short run without sealed evaluation. Use `--no-final-test` to defer formal evaluation.
 
 ### Fixed-task Harness evaluation
 

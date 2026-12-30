@@ -142,6 +142,8 @@ def experience_steps(events):
                 "enabled": event["enabled"], "trigger": event.get("trigger"),
                 "retrieved": [entry["experience_id"] for entry in event["items"]],
                 "injected": [entry["experience_id"] for entry in event["injected"]],
+                "memory_modes": [entry.get("retrieval_match", {}).get("mode", "standard")
+                                 for entry in event["injected"]],
             }
         elif event["event"] == "experience_feedback" and event.get("step_id") in steps:
             steps[event["step_id"]].update(exp_id=event.get("exp_id"), links=event.get("links", []))

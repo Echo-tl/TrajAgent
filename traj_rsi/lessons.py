@@ -51,6 +51,63 @@ def directional_rules(entries):
             yield rule.model_copy(update=dict(validation_status="corroborated", confidence="moderate"))
 
 
+def pooled_actions(entries, llm_model):
+    """Pool complete, numeric interventions within one diagnosis protocol and training budget."""
+    from harness.experience import unique_observations
+    from statistics import mean
+
+    families = defaultdict(list)
+    for entry in entries:
+        c = entry.conditions
+        changes = entry.action.get("changes")
+        if (entry.stage.value != "optimize_po" or not changes or not c.get("protocol_sha256")
+                or not c.get("parent_config_sha256") or c.get("llm_model") != llm_model
+                or not c.get("single_outer")):
+            continue
+        entry.require_diagnosis()
+        if any(type(edit.get(k)) not in (float, int) for edit in changes for k in ("before", "after")):
+            continue
+        shared = {k: c[k] for k in ("llm_model", "protocol_sha256", "epochs", "training_budget",
+                                    "parent_augmentation", "single_outer") if k in c}
+        joint = sorted(changes, key=lambda e: e["parameter"])
+        key = digest_json([entry.scope.model_dump(), shared, joint])
+        families[key].append((entry, shared, joint))
+
+    rules, warnings = [], []
+    for key, members in sorted(families.items()):
+        sample, conditions, edits = members[0]
+        by_seed = defaultdict(list)
+        for entry, _, _ in members:
+            for item in entry.supporting_evidence + entry.counterexamples:
+                if item.seed is not None and item.partition_sha256:
+                    by_seed[item.seed].append(item)
+        if len(by_seed) < 3:
+            continue
+        observations = [unique_observations(items) for items in by_seed.values()]
+        gains = [mean(x.validation_gain for x in group) for group in observations]
+        support = [item for group in observations for item in group]
+        signs = {item.validation_gain > 0 for item in support if item.validation_gain}
+        zero_rate = sum(all(x.validation_gain == 0 for x in group) for group in observations) / len(gains)
+        if zero_rate >= .8 or len(signs) > 1:
+            warnings.append(dict(kind="low_gain" if zero_rate >= .8 else "conflict",
+                                 scope=sample.scope.model_dump(mode="json"), conditions=conditions,
+                                 changes=edits, seeds=len(gains), zero_rate=zero_rate,
+                                 mean_abs_gain=mean(map(abs, gains))))
+            continue
+        if len(members) < 2 or sum(g != 0 for g in gains) < 3:
+            continue
+        directions = [dict(parameter=e["parameter"], before=e["before"],
+                           direction="increase" if e["after"] > e["before"] else "decrease") for e in edits]
+        rules.append(sample.model_copy(update=dict(
+            experience_id="transfer-" + key[:24], conditions=conditions,
+            action=dict(directions=directions, tested_changes=[edits]), supporting_evidence=support,
+            supporting_partitions=len({x.partition_sha256 for x in support}), counterexamples=[], contrasts=[],
+            quality="unverified", quality_evidence=[], lesson=None, usage={}, confidence="moderate",
+            validation_status="corroborated",
+            rule="Cross-state evidence for the complete joint edit. Verify before relying on it.")))
+    return rules, warnings
+
+
 def general_rules(entries):
     """Pool one exact single edit over different parent configurations.
 

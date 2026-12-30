@@ -119,7 +119,7 @@ def verify(root, suite):
             raise ValueError("Unauthorized Porto evaluation partition.")
 
 
-def score(harness, suite, case, source, *, skip_baseline=False):
+def score(harness, suite, case, source, *, skip_baseline=False, winners=None):
     """Only after inner PO has committed to its best experiment."""
     state = harness.state
     root = state.root
@@ -128,7 +128,7 @@ def score(harness, suite, case, source, *, skip_baseline=False):
     if suite.purpose in ("diagnosis", "policy_selection"):
         selected.update(r.exp_id for r in state.records if r.status == "success")
     if suite.purpose == "final_test":
-        selected = {summary["best_exp_id"]}
+        selected = set(winners or [summary["best_exp_id"]])
     device = "cpu" if state.config.gpu_id is None else f"cuda:{state.config.gpu_id}"
     if skip_baseline and suite.purpose in ("diagnosis", "policy_selection"):
         selected.discard(summary["baseline_exp_id"])

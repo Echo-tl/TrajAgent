@@ -102,3 +102,95 @@ def test_review_and_revision_pin_citations_and_fail_closed_when_too_large():
     outcome = critique(dict(memory_profile=p, search_trajectories=[]), drafts, "offline", None, {}, None, 1)
     assert outcome["status"] == "unavailable"
     assert "budget" in outcome["errors"][0]
+
+
+def test_memory_citation_is_required_in_llm_schemas():
+    from traj_rsi.co_evolution import Proposal
+    from traj_rsi.strategy_learning import Critique
+
+    # validate_memory rejects a missing citation, so the schema must not present it as optional.
+    assert "memory_ids" in Proposal.model_json_schema()["required"]
+    assert "memory_ids" in Critique.model_json_schema()["$defs"]["Review"]["required"]
+
+
+def test_overlong_explanations_are_cut_instead_of_rejected():
+    from traj_rsi.strategy_learning import Lesson, Review
+
+    review = Review(memory_ids=[], slot=1, assessment="keep", evidence_ids=["T1"], issue="x" * 900, suggestion="")
+    assert len(review.issue) == 600 and review.issue.endswith("...")
+    assert Lesson.model_json_schema()["properties"]["observation"]["maxLength"] == 600
+    with pytest.raises(ValueError):
+        Review(memory_ids=[], slot=1, assessment="keep", evidence_ids=["T1"], issue="", suggestion="")
+
+
+def _route_state(turn, **extra):
+    options = [dict(id="E1", grade="A", match_class="similar", utility=.2, uncertainty=.1, conflict=False),
+               dict(id="E2", grade="B", match_class="similar", utility=.1, uncertainty=.3, conflict=False)]
+    return dict(dict(turn=turn, remaining=5 - turn, verified=0, stagnation=0, options=options), **extra)
+
+
+def test_distinct_edits_change_replayed_behavior():
+    from harness.schemas import MetaPolicy
+    from traj_rsi.co_evolution import distinct_edits, signature
+
+    states = [_route_state(turn) for turn in range(1, 5)]
+    base = MetaPolicy()
+    blocked = signature(MetaPolicy(parent="baseline"), states)
+    edits = distinct_edits(base, states, {signature(base, states), blocked})
+    results = [signature(base.model_copy(update=edit), states) for edit in edits]
+    assert edits and len(set(results)) == len(results)
+    assert not {signature(base, states), blocked} & set(results)
+    assert set().union(*distinct_edits(base, states, set(), {"finish"})) == {"finish"}
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_failed_slot_gets_a_second_idea_and_keeps_valid_drafts(monkeypatch, recovers):
+    from types import SimpleNamespace as NS
+    from harness.schemas import MetaPolicy, OptimizerPolicy
+    from traj_rsi import co_evolution, proposer, strategy_learning
+
+    # The reflection was lost, so this lesson has nothing to inherit.
+    lesson = dict(lesson_id="s.1.2", outcome="runner_up", rules=MetaPolicy().model_dump(mode="json"), inherit=[], revise=[])
+    payload = dict(current_policy={}, routing_probes=0, evolution_history=[], strategy_memory=[lesson],
+                   strategy_diagnosis=dict(diagnosis=[dict(evidence_ids=["T1"])]), search_trajectories=[dict(id="T1")],
+                   memory_profile=dict(summary={}, sha256="x"))
+    monkeypatch.setattr(co_evolution, "stage_view", lambda data, stage: {
+        k: data[k] for k in ("strategy_memory", "search_trajectories")})
+    monkeypatch.setattr(strategy_learning, "critique", lambda *args: dict(reviews=[]))
+    rules = {1: MetaPolicy(parent="baseline"), 3: MetaPolicy(finish="explore")}
+    calls = []
+
+    def reply(messages, *, context, **kwargs):
+        body = json.loads(messages[1]["content"])
+        slot, attempt = context["slot"], context["attempt"]
+        if slot == 0:
+            return json.dumps(dict(hypotheses=["a", "b", "c"]))
+        calls.append((slot, attempt))
+        assert body["output_schema"]["properties"]["lesson_id"] == {"type": "null"}
+        settings, lesson_id = rules.get(slot, MetaPolicy()), None
+        if slot == 2:
+            lesson_id = "s.1.2" if attempt == 1 else None
+            if attempt == 2:
+                assert "null" in body["repair_feedback"]
+            if attempt >= 4:
+                assert body["failed_hypothesis"] == "b" and len(body["other_candidates"]) == 2
+                if recovers:
+                    settings = MetaPolicy(**body["distinct_edits"][0])
+        return json.dumps(dict(hypothesis="new idea", target_problem="p", evidence_ids=["T1"], counterexample_ids=[],
+                               policy_rules=settings.model_dump(), expected_effect="e", memory_interaction="m",
+                               risk="r", memory_ids=[], lesson_id=lesson_id))
+
+    monkeypatch.setattr(proposer, "call_proposer_llm", reply)
+    parent = OptimizerPolicy(policy_version="base", meta_policy=MetaPolicy())
+    suite = NS(model_dump=lambda mode: {})
+    audit = dict(candidates=[])
+    states = [_route_state(turn) for turn in range(1, 5)]
+    result = co_evolution.propose(payload, states, parent, suite, None, "m", None, {}, None, 2, audit, [lesson])
+    assert [c["slot"] for c in audit["candidates"]] == [1, 2, 3]
+    assert calls[:5] == [(1, 1), (2, 1), (2, 2), (2, 3), (3, 1)]
+    if recovers:
+        assert calls[5:] == [(2, 4)]
+        assert [p.changes.meta_policy.parent for p in result][0] == "baseline" and len(result) == 3
+        assert audit["candidates"][1]["hypothesis"] == "new idea" and audit["candidates"][1]["second_idea"]
+    else:
+        assert calls[5:] == [(2, 4), (2, 5), (2, 6)] and result == []

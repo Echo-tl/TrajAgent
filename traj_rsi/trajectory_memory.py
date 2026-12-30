@@ -4,7 +4,7 @@ import math
 import sqlite3
 from pathlib import Path
 from statistics import mean, stdev
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 
 from eval_harness.suite import digest_json
@@ -212,6 +212,9 @@ class TrajectoryMemory:
             for step in steps:
                 ctx = contexts.get(step["turn"])
                 if ctx and step["stage"] == "optimize_po":
+                    if "action_state" in ctx["meta_state"]:
+                        step["action_controls"] = [key for key in ("require_any", "verify_edit", "avoid_parameters",
+                                                                   "action_warnings") if ctx["resolved"].get(key)]
                     step.update(meta_state=ctx["meta_state"], search_mode=ctx["resolved"]["search_mode"],
                                 target_memory_id=ctx["resolved"]["target_memory_id"])
             if getattr(self, "config_evidence", False):
@@ -486,6 +489,20 @@ def behavior_metrics(groups):
     metrics = dict(same_action_pairs=same, comparable_pairs=len(pairs),
                    behavior_change_rate=1 - same / len(pairs) if pairs else None)
     rows = {r["id"]: r for g in groups for r in g.get("current", []) + g.get("history", [])}
+    for role in ("candidate", "recheck_candidate"):
+        matched = [(rows[p["reference"]], rows[p["candidate"]]) for g in groups for p in g.get("comparisons", [])
+                   if rows[p["candidate"]].get("role") == role]
+        # A rejected tool call and its repair share the same pre-decision context.
+        steps = {(candidate["id"], step["turn"]): step for _, candidate in matched
+                 for step in candidate["steps"] if "action_controls" in step}.values()
+        if steps:
+            repeats = [a["selected_config"] == b["selected_config"] for a, b in matched
+                       if a.get("selected_config") and b.get("selected_config")]
+            metrics[role + "_actions"] = dict(
+                comparable_configs=len(repeats), repeated_configs=sum(repeats),
+                config_repeat_rate=sum(repeats) / len(repeats) if repeats else None,
+                decision_steps=len(steps), control_counts=dict(Counter(
+                    name for step in steps for name in step["action_controls"])))
     for role in ("reference", "candidate"):
         arm = [rows[p[role]] for g in groups for p in g.get("comparisons", [])]
         configs = [r["selected_config"] for r in arm if r.get("selected_config")]

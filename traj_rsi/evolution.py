@@ -77,10 +77,16 @@ def policy_activation(parent, candidate, cases):
                 count = sum(c["stage_name"] == "optimize_da" and c["turn"] > 1 for c in contexts) if not candidate.skip_repeated_da else 0
             elif field == "meta_policy":
                 from harness.meta_policy import route
-                kind = "search_mode_or_parent_changed"
-                count = sum(parent.meta_policy.parent != candidate.meta_policy.parent or
-                            route(parent.meta_policy, c["meta_state"]) != route(candidate.meta_policy, c["meta_state"])
-                            for c in po if c.get("meta_state"))
+                if hasattr(candidate.meta_policy, "continuation"):
+                    from .co_evolution import signature
+                    kind = "executable_action_or_route_changed"
+                    count = sum(signature(parent.meta_policy, [c["meta_state"]]) !=
+                                signature(candidate.meta_policy, [c["meta_state"]]) for c in po if c.get("meta_state"))
+                else:
+                    kind = "search_mode_or_parent_changed"
+                    count = sum(parent.meta_policy.parent != candidate.meta_policy.parent or
+                                route(parent.meta_policy, c["meta_state"]) != route(candidate.meta_policy, c["meta_state"])
+                                for c in po if c.get("meta_state"))
             elif field == "rules":
                 kind = "rule_changed"
                 previous = candidate.model_copy(update={"rules": parent.rules})
@@ -445,7 +451,13 @@ def write_back(initial, rows, args, llm_model, output, index, trajectories=None,
     combined = merge(exact, distill(rows, keep_ties=trajectories is not None))
     if trajectories is not None:
         from .lessons import directional_rules, general_rules
-        combined.extend([*directional_rules(combined), *general_rules(combined)])
+        derived = [*directional_rules(combined), *general_rules(combined)]
+        if getattr(args, "v295", False):
+            from .lessons import pooled_actions
+            pooled, warnings = pooled_actions(combined, llm_model)
+            config["action_warnings"] = warnings
+            derived.extend(pooled)
+        combined.extend(derived)
         usage = trajectories.experience_usage(update_reliability=getattr(args, "trajectory_policy", False),
                                                catalog=combined)
         for entry in combined:
@@ -800,7 +812,7 @@ def cycle(args):
     if v29:
         from .frozen_evidence import grade_map, DEFAULT_MEMORY_TOKENS
         previous_grades = grade_map(initial_experiences) if initial_experiences else None
-        summary.update(strategy_version="29.4",
+        summary.update(strategy_version="29.5" if getattr(args, "v295", False) else "29.4",
                        memory_token_budget=getattr(args, "memory_token_budget", None) or DEFAULT_MEMORY_TOKENS,
                        strategy_memory=str(registry / "strategy_memory.json"))
     round_results = []
@@ -927,6 +939,10 @@ def cycle(args):
                     read_json(frozen)["gate"]["grade_counts"], round_results, parameter_space(selection.model),
                     previous_grades)
                 previous_grades = grade_map(catalog)
+                if getattr(args, "v295", False):
+                    payload["memory_profile"]["summary"]["action_warnings"] = [
+                        {k: row[k] for k in ("kind", "changes", "seeds", "zero_rate", "mean_abs_gain")}
+                        for row in read_json(frozen)["gate"].get("action_warnings", [])[:8]]
                 payload["memory_profile"]["token_budget"] = summary["memory_token_budget"]
                 payload["memory_profile"]["sha256"] = pair["memory_sha256"]
                 audit["memory_summary"] = payload["memory_profile"]["summary"]
@@ -1277,6 +1293,10 @@ def cycle(args):
             initial_experiences, latest_trace_rows, args, selection.llm_model, output, 0, trajectories, synthesis)
     current = active_policy(registry)
     summary["outer_token_usage"] = outer_usage(output / "llm_calls.jsonl")
+    if getattr(args, "v295", False):
+        attempted = len(summary["candidate_audits"])
+        summary["competition_completion"] = dict(attempted=attempted, completed=len(summary["rounds"]),
+            rate=len(summary["rounds"]) / attempted if attempted else None)
     summary["active_policy_version"] = current.policy_version
     write_json(output / "study.json", summary)
     write_json(output / "retained_policy.json", current.model_dump(mode="json"))
@@ -1351,4 +1371,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import sys
+    from cli import main as cli_main
+    raise SystemExit(cli_main(["evolve", *sys.argv[1:]]))

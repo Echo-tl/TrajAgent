@@ -175,6 +175,12 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
                            " or refine the best known edit. Verify: test target_memory_id in isolation on the"
                            " stated parent, controlling unrelated changes. Explore: prefer novel untried edits."
                            " Cite used memories in experience_ids. Explain deviations. Respect legality and budget.")
+            if policy and hasattr(policy.meta_policy, "continuation"):
+                system += (" Follow require_any (change at least one), avoid_parameters and verify_edit "
+                           "(apply exactly this joint edit) when present. Prioritize alternatives to low_gain "
+                           "and verify conflicting evidence. Compare with po_parent_configuration. "
+                           "Increasing dropout strengthens regularization. If validation is still improving, "
+                           "justify added regularization with evidence of overfitting.")
             system += GUIDANCE.get(decision["action"], "")
             if decision.get("memory_bundles"):
                 system += (" You may follow a complete memory_bundles edit "

@@ -224,8 +224,15 @@ class MetaPolicy(CheckedModel):
         return self
 
 
+class MetaPolicy295(MetaPolicy):
+    parameter_priority: Literal["adaptive", "capacity", "optimization", "regularization", "training", "architecture"] = "adaptive"
+    continuation: Literal["adaptive", "deepen", "diversify"] = "adaptive"
+    low_gain_action: Literal["allow", "downrank", "avoid"] = "downrank"
+    exploration_quota: StrictInt = Field(default=0, ge=0, le=2)
+
+
 class OptimizerPolicy(CheckedModel):
-    meta_policy: Optional[MetaPolicy] = None
+    meta_policy: Optional[Union[MetaPolicy, MetaPolicy295]] = None
     policy_version: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     parent_policy_version: Optional[str] = None
     patch_id: Optional[str] = None

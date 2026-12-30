@@ -158,6 +158,8 @@ def gate(entries, *, llm_model, allowed_quality=None, min_mean_abs_gain=None, ad
         # Recompute on each write, including inherited evidence and previously rejected edits.
         entry.applicability_type = entry.action_type()
         entry.evidence_grade = "C" if reasons else admitted_grade(entry)
+        if not reasons and entry.experience_id.startswith("transfer-"):
+            entry.evidence_grade = "B"
         if entry.evidence_grade == "A" and (entry.usage.get("positive_suspended") or feedback_limits_grade(entry.usage)):
             entry.evidence_grade = "B"
         if reasons:

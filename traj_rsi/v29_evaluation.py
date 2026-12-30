@@ -23,6 +23,7 @@ def _series_stats(values):
         mean=avg,
         standard_error=err,
         t_stat=t_stat,
+        constant_positive=err == 0 and avg > NUMERIC_EPS,
         wins=sum(v > NUMERIC_EPS for v in values),
         losses=sum(v < -NUMERIC_EPS for v in values),
         ties=sum(abs(v) <= NUMERIC_EPS for v in values),
@@ -33,6 +34,15 @@ def _exceeds_noise(stats, threshold):
     if stats is None or stats["standard_error"] is None:
         return False
     return stats["mean"] > NUMERIC_EPS and stats["mean"] > threshold * stats["standard_error"]
+
+
+def _stage_passes(stats):
+    return _exceeds_noise(stats, STAGE_T_MIN) and stats["wins"] >= STAGE_MIN_WINS
+
+
+def _confirmed(first, second, pooled):
+    return (_stage_passes(first) and _stage_passes(second)
+            and _exceeds_noise(pooled, POOLED_T_MIN) and pooled["wins"] > pooled["losses"])
 
 
 def search_curve(row, turns, sign):
@@ -96,10 +106,10 @@ def screen(result):
     if reasons:
         return "Rejected", reasons
     perf = _series_stats([p["gain"] for p in result["pairs"]])
-    if perf and perf["wins"] >= STAGE_MIN_WINS and _exceeds_noise(perf, STAGE_T_MIN):
+    if _stage_passes(perf):
         return "Performance", []
     eff = _series_stats([p.get("efficiency_gain") for p in result["pairs"]])
-    if eff and eff["wins"] >= STAGE_MIN_WINS and _exceeds_noise(eff, STAGE_T_MIN):
+    if _stage_passes(eff):
         return "Efficiency", []
     if result["memory_delta"].get("gain", 0) > 0:
         return "Pending-M", ["Memory improvement alone requires future validation."]
@@ -108,26 +118,32 @@ def screen(result):
     return "Rejected", ["No performance, efficiency or memory improvement."]
 
 
+def _within_one_se(leader, candidate, metric):
+    """Compare the two edits on the same seeds, cancelling their shared reference."""
+    field = "mean_gain" if metric == "gain" else metric
+    gap = leader[field] - candidate[field]
+    if isclose(leader[field], candidate[field], abs_tol=NUMERIC_EPS):
+        return True
+    if "pairs" not in leader or "pairs" not in candidate:
+        # Older summary-only reports lack the paired observations.
+        se = "standard_error" if metric == "gain" else "efficiency_standard_error"
+        return gap < max(leader.get(se) or 0, candidate.get(se) or 0)
+    left = {p["seed"]: p[metric] for p in leader["pairs"]}
+    right = {p["seed"]: p[metric] for p in candidate["pairs"]}
+    if left.keys() != right.keys() or len(left) < 2:
+        return False
+    return gap < stdev(left[seed] - right[seed] for seed in left) / sqrt(len(left))
+
+
 def rank(results, keys):
     best_key = max(keys, key=lambda key: (results[key]["mean_gain"], -(results[key].get("standard_error") or 0.0)))
     best = results[best_key]["mean_gain"]
-    best_se = results[best_key].get("standard_error") or 0.0
-    close = [
-        key for key in keys
-        if (best - results[key]["mean_gain"] < max(best_se, results[key].get("standard_error") or 0.0)
-            or isclose(best, results[key]["mean_gain"], abs_tol=NUMERIC_EPS))
-    ]
+    close = [key for key in keys if _within_one_se(results[best_key], results[key], "gain")]
     if not all(results[key].get("efficiency_gain") is not None for key in close):
         close = [key for key in close if isclose(best, results[key]["mean_gain"], abs_tol=NUMERIC_EPS)]
     else:
         fast_key = max(close, key=lambda key: (results[key]["efficiency_gain"], results[key]["mean_gain"]))
-        fastest = results[fast_key]["efficiency_gain"]
-        fast_se = results[fast_key].get("efficiency_standard_error") or 0.0
-        close = [
-            key for key in close
-            if (fastest - results[key]["efficiency_gain"] < max(fast_se, results[key].get("efficiency_standard_error") or 0.0)
-                or isclose(fastest, results[key]["efficiency_gain"], abs_tol=NUMERIC_EPS))
-        ]
+        close = [key for key in close if _within_one_se(results[fast_key], results[key], "efficiency_gain")]
     return max(close, key=lambda key: (results[key]["memory_delta"].get("gain", 0),
                                       results[key]["mean_gain"], -(results[key].get("standard_error") or 0.0)))
 
@@ -160,6 +176,13 @@ def decide(first, second):
     check = dict(
         second,
         pooled=pooled,
+        constant_positive_gains=[
+            label for label, stats in (
+                ("competition_performance", first_perf), ("competition_efficiency", first_eff),
+                ("recheck_performance", second_perf), ("recheck_efficiency", second_eff),
+                ("pooled_performance", pooled_perf), ("pooled_efficiency", pooled_eff),
+            ) if stats and stats["constant_positive"]
+        ],
         recheck_t_stat=second_perf["t_stat"] if second_perf else None,
         recheck_efficiency_t_stat=second_eff["t_stat"] if second_eff else None,
         stage_t_threshold=STAGE_T_MIN,
@@ -172,41 +195,29 @@ def decide(first, second):
     if check["reasons"]:
         return check
 
-    perf_ok = (
-        first_perf is not None and second_perf is not None and pooled_perf is not None
-        and first_perf["mean"] > NUMERIC_EPS
-        and second_perf["mean"] > NUMERIC_EPS
-        and second_perf["wins"] >= STAGE_MIN_WINS
-        and pooled_perf["wins"] > pooled_perf["losses"]
-        and _exceeds_noise(second_perf, STAGE_T_MIN)
-        and _exceeds_noise(pooled_perf, POOLED_T_MIN)
-    )
-    noninferior = (
+    # Each accepted objective must independently qualify in both stages.
+    perf_ok = _confirmed(first_perf, second_perf, pooled_perf)
+    means_protected = (
         second_perf is not None and pooled_perf is not None
         and second_perf["mean"] >= -NUMERIC_EPS
         and pooled_perf["mean"] >= -NUMERIC_EPS
     )
-    eff_ok = (
-        noninferior
-        and first_eff is not None and second_eff is not None and pooled_eff is not None
-        and first_eff["mean"] > NUMERIC_EPS
-        and second_eff["mean"] > NUMERIC_EPS
-        and second_eff["wins"] >= STAGE_MIN_WINS
-        and pooled_eff["wins"] > pooled_eff["losses"]
-        and _exceeds_noise(second_eff, STAGE_T_MIN)
-        and _exceeds_noise(pooled_eff, POOLED_T_MIN)
-    )
+    nonlosses = second_perf["wins"] + second_perf["ties"] if second_perf else 0
+    check["recheck_nonlosses"] = nonlosses
+    efficiency_confirmed = _confirmed(first_eff, second_eff, pooled_eff)
 
     if perf_ok:
         check.update(passed=True, outcome="Accepted-P")
-    elif eff_ok:
-        check.update(passed=True, outcome="Accepted-E")
-    elif not noninferior:
+    elif not means_protected:
         check["reasons"].append("Paired validation regressed on independent recheck or pooled evaluation.")
+    elif efficiency_confirmed and nonlosses < STAGE_MIN_WINS:
+        check["reasons"].append("Efficiency promotion requires at least two non-regressing recheck seeds.")
+    elif efficiency_confirmed:
+        check.update(passed=True, outcome="Accepted-E")
     elif any(stage["memory_delta"].get("gain", 0) > 0 for stage in stages):
         check.update(outcome="Pending-M", reasons=["Memory gain needs stronger performance or efficiency evidence."])
     elif (second_perf and second_perf["mean"] > NUMERIC_EPS) or (second_eff and second_eff["mean"] > NUMERIC_EPS):
-        check.update(outcome="Pending", reasons=["Insufficient independent wins or statistical evidence."])
+        check.update(outcome="Pending", reasons=["Insufficient wins or statistical evidence for the same objective across both stages."])
     else:
         check["reasons"].append("No gain on independent recheck.")
     return check

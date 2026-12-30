@@ -106,8 +106,12 @@ class HarnessOrchestrator:
         write_json(state.root / "summary.json", summary)
         state.trace("selection", exp_id=best.exp_id, metric=metric, validation=score)
 
-    def run(self):
+    def run(self, *, fixed_probe=None):
         state = self.state
+        if fixed_probe is not None:
+            if state.config.evaluation_purpose != "diagnosis" or self.effective_mode != "po":
+                raise ValueError("Fixed probes are restricted to PO diagnosis.")
+            state.fixed_probe = fixed_probe
 
         def plan():
             state.data["mode"] = state.task.mode
@@ -132,7 +136,7 @@ class HarnessOrchestrator:
             self._run_stage(Stage.BASELINE, lambda: self._invoke_required("train_baseline"))
             if self.effective_mode != state.task.mode:
                 state.trace("stage_skipped", skipped_stage="optimize_da", reason="da_enabled=false")
-            for stage in OPTIMIZATION_STAGES[self.effective_mode]:
+            for stage in (() if fixed_probe is not None else OPTIMIZATION_STAGES[self.effective_mode]):
                 tool, instruction = OPTIMIZATION_POLICIES[stage]
                 self._run_stage(stage, lambda: self.loop.run((tool, "finish_stage"), instruction))
             self._run_stage(Stage.CRITIC, self._report)

@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-import cli
+import legacy_cli as cli
 from eval_harness.mock_env import MockBackend
 from eval_harness.runner import evaluate_suite
 from harness.experience import ExperienceMemory

@@ -55,6 +55,8 @@ def settings(minimum_gain=None, *, mhsa=False, v29=False):
                     competition_memory="round_start_frozen_snapshot", recheck_memory="round_start_frozen_snapshot",
                     acceptance_gate="scale_free_paired_t_or_noninferior_efficiency",
                     stage_min_wins=STAGE_MIN_WINS, stage_t_threshold=STAGE_T_MIN, pooled_t_threshold=POOLED_T_MIN,
+                    same_objective_both_stages=True, ranking_tolerance="paired_difference_se",
+                    efficiency_min_recheck_nonlosses=STAGE_MIN_WINS,
                     efficiency_noninferiority="recheck_and_pooled_mean_nonnegative")
     return dict(protocol="full_search_rc_v4", competition_seed=ROLLOUT_SEED,
                 recheck_seed=RECHECK_SEED, seeds=SEEDS,

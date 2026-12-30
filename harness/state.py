@@ -34,6 +34,7 @@ class RunState:
         self.step_id = None
         self.snapshot_id = None
         self.records = []
+        self.po_winners = {}
         self.data = {}
         self.snapshot()
 

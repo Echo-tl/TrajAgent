@@ -111,6 +111,10 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
                               summary="The parent model configuration is required for PO.")
         config = backend.model_configuration(effective_overrides)
         changes = config_diff(before, config)
+        from .meta_policy import action_error
+        violation = action_error(decision, changes)
+        if violation:
+            return ToolResult(ok=False, error_type="po_rule_violation", summary=violation)
         bundle = cited_bundle(decision.get("memory_bundles", {}), getattr(state, "po_citations", ()), changes)
         error = None
         if not changes:
@@ -166,7 +170,7 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
         return run_experiment(action=action)
 
     registry.register(Tool("train_baseline", "Train and evaluate the default model on original trajectories.",
-                           EmptyArgs, lambda _: run_experiment()))
+                           EmptyArgs, lambda _: run_experiment(overrides=getattr(state, "fixed_probe", None))))
     if backend.augmentation is not None and (policy is None or policy.da_enabled):
         da_desc = f"Apply trajectory data augmentation ({backend.augmentation.name}) to training data, then train and evaluate."
         if allowed_da is not None:
