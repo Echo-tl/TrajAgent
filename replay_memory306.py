@@ -77,14 +77,22 @@ def replay(path):
                         from statistics import stdev
                         gains = [value for _,value in pairs]
                         if new:
-                            from traj_rsi.memory_selector import paired_threshold
-                            limit = paired_threshold(gains, noise, index-1, len(plans))
+                            from traj_rsi import memory_selector
+                            if hasattr(memory_selector, "round_tests"):
+                                matched.append(details)
+                                continue
+                            limit = memory_selector.paired_threshold(gains, noise, index-1, len(plans))
                         else:
                             limit = max(noise or 0, stdev(gains)) / 3**.5
                         details.update(threshold=limit, positive_pass=min(gains)>0 and mean(gains)>limit)
                     matched.append(details)
             if paired:
                 supported = [p for p in plans if p["id"] in paired]
+                if new and hasattr(memory_selector, "round_tests"):
+                    for item in matched:
+                        if item["index"] == index and item["id"] in paired:
+                            limit = memory_selector.round_tests(paired)[item["id"]]["threshold"]
+                            item.update(threshold=limit, positive_pass=mean(g for _,g in item["pairs"])>limit)
                 _, shadow_state, audit = decide(shadow_inputs, shadow_state, supported, paired, noise, index-1)
                 decisions.extend(dict(d, index=index-1, threshold=shadow_state[d["id"]]["threshold"])
                                  for d in audit if d["id"] in paired)

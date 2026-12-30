@@ -1,4 +1,4 @@
-"""V30.6: diagnose observed edits, then let the LLM propose scoped memory changes."""
+"""V30.7: diagnose observed edits, then let the LLM propose scoped memory changes."""
 import json
 from itertools import zip_longest
 from statistics import mean, stdev
@@ -185,7 +185,7 @@ def diagnose(entries, rows, previous, legal, recent_seeds=(), *, noise=None, pri
             count=len(gains), mean_gain=mean(gains), stamp=stamp,
             usage={k: usage.get(k, 0) for k in ("injections", "citations", "cited_matches",
                 "conflicting_seeds", "confirmed_seeds", "mean_cited_match_gain")},
-            previous={k: old[k] for k in ("grade", "last_trial", "probe_mean_gain", "probe_wins",
+            previous={k: old[k] for k in ("grade", "last_trial", "trial_result", "test_df", "probe_mean_gain", "probe_wins",
                                           "reason", "last_proposal", "last_condition", "hypothesis", "threshold") if k in old}))
     return sorted(cards, key=lambda c: (not c["conflict"], c["clear_source"],
                                        c["grade"] != "C", -abs(c["mean_gain"]), c["id"]))

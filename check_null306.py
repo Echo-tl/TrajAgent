@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 import numpy as np
-from traj_rsi.memory_selector import paired_threshold
+
 
 def simulate():
     n = 100000
@@ -13,7 +13,8 @@ def simulate():
         se = gains.std(axis=2, ddof=1)/np.sqrt(3)
         avg = gains.mean(axis=2)
         unanimous = gains.min(axis=2)>0
-        critical = paired_threshold([-1,0,1],0,index,3)*np.sqrt(3)
+        alpha = .05 / (index * (index + 1) * 3)
+        critical = np.sqrt(2) * (1-alpha) / np.sqrt(alpha*(2-alpha))
         old |= (unanimous & (avg>se)).any(axis=1)
         new |= (unanimous & (avg>critical*se)).any(axis=1)
     return dict(trials=n, seed=306, noise_floor=0, rounds=3, probes=3,

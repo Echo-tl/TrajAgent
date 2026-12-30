@@ -1,4 +1,4 @@
-"""V30.6: one fixed PO agent, multi-start search and two frozen memory catalogs."""
+"""V30.7: one fixed PO agent, multi-start search and two frozen memory catalogs."""
 from argparse import Namespace
 from uuid import uuid4
 from pathlib import Path
@@ -181,7 +181,7 @@ def run_workflow(args):
         raise ValueError("Supply --llm-model, --data-root and a valid LLM configuration.")
     # Freeze the same inference settings for the agent, the proposer and all final arms.
     budgets = dict(args.llm_extra_body.get("token_budget", {}))
-    budgets.setdefault("inner_max_tokens", args.llm_extra_body.get("max_tokens", 4096))
+    budgets.setdefault("inner_max_tokens", args.llm_extra_body.get("max_tokens", 32768))
     budgets.setdefault("proposer_max_tokens", 32768)
     budgets.setdefault("proposer_input_target", 48000)
     args.llm_extra_body = dict(args.llm_extra_body, token_budget=budgets, _rsi_thinking=True)
@@ -204,14 +204,14 @@ def run_workflow(args):
     if (suite.mode != "po" or not (sequence.nested_validation(suite) or suite.model == "MulT-TTE")
             or suite.purpose != "diagnosis" or final.purpose != "final_test"
             or {c.seed for c in suite.cases} & {c.seed for c in final.cases}):
-        raise ValueError("V30.6 requires nested PO with a separate sealed test suite.")
+        raise ValueError("V30.7 requires nested PO with a separate sealed test suite.")
     if not args.pilot and (len(suite.cases) != 3 or {c.seed for c in suite.cases} != {10, 11, 12}):
-        raise ValueError("Formal V30.6 runs require exactly the three initial seeds 10, 11 and 12.")
+        raise ValueError("Formal V30.7 runs require exactly the three initial seeds 10, 11 and 12.")
     if not provider.base_url:
         raise ValueError("Supply --llm-base-url or TRAJAGENT_LLM_BASE_URL.")
     args.llm_base_url = provider.base_url
     rounds = args.rounds or 3
-    output = args.output_dir.resolve() / "memory-v30.6" / uuid4().hex
+    output = args.output_dir.resolve() / "memory-v30.7" / uuid4().hex
     resume = getattr(args, "resume", None)
     if resume:
         output = resume.resolve()
@@ -226,7 +226,7 @@ def run_workflow(args):
     root = Path(__file__).resolve().parents[1]
     workflow_hash = digest_json({str(p.relative_to(root).as_posix()): digest_json(p.read_text("utf8"))
                                  for sub in ("traj_rsi", "eval_harness") for p in (root / sub).glob("*.py")})
-    identity = dict(memory_version="30.6", source=harness_source(), workflow_hash=workflow_hash,
+    identity = dict(memory_version="30.7", paired_alpha=0.05, source=harness_source(), workflow_hash=workflow_hash,
         device=args.gpu_id, pilot=args.pilot,
         endpoint_hash=digest_json(provider.base_url), max_probes=MAX_PROBES, rounds=rounds,
         proposer_input_target=budgets["proposer_input_target"], max_proposals=MAX_REQUESTS,
@@ -251,7 +251,7 @@ def run_workflow(args):
     workflow = output / "workflow.json"
     write_json(workflow, dict(completed=True, final_test_run=False, freeze=freeze, rounds=rounds,
         initial_policy=INITIAL_POLICY.policy_version, active_policy=INITIAL_POLICY.policy_version,
-        budgets=records, pilot=args.pilot, comparison="memory-v30.6"))
+        budgets=records, pilot=args.pilot, comparison="memory-v30.7"))
     if not args.pilot and not args.no_final_test:
         from .final import evaluate
         evaluate(Namespace(workflow=workflow, data_root=args.data_root, llm_base_url=provider.base_url))

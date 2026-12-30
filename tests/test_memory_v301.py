@@ -194,7 +194,7 @@ def test_new_search_evidence_not_attributed_to_failed_proposal():
     plans, _ = prescreen([proposal(cards[0])], cards, entries, legal)
     results, _ = verify(plans, [3000,3001,3002], lambda c,s:0., True, set())
     live, _, audit = decide(entries, previous, plans, results, 0., 1)
-    assert audit[0]["verdict"] == "rejected" and live[0].evidence_grade == "B"
+    assert audit[0]["verdict"] == "deferred" and live[0].evidence_grade == "B"
 
 def test_negative_warning_and_state_pooling():
     rows = [dict(r, gain=-.02, outcome="regressed", parent_training={"training_steps": n})
@@ -212,9 +212,16 @@ def test_negative_warning_and_state_pooling():
     assert decide(items, history, [], {}, 0, 2)[0][0].evidence_grade == "B"
 
 
-def test_multiple_comparisons_and_priority():
-    from traj_rsi.memory_selector import paired_threshold
-    assert paired_threshold([.01,.02,.03], 0, 1, 3) > .02
+def test_fixed_alpha_and_priority():
+    from traj_rsi.memory_selector import round_tests
+    pairs = [dict(seed=i, gain=g) for i,g in enumerate((.01,.02,.03))]
+    with pytest.raises(ValueError):
+        round_tests(dict.fromkeys("abcd",pairs))
+    with pytest.raises(ValueError):
+        round_tests({"a":pairs, "b":[dict(seed=i+3,gain=0) for i in range(3)]})
+    assert round_tests({"a":pairs})["a"]["threshold"] == pytest.approx(.0248413771)
+    assert round_tests(dict.fromkeys("abc",pairs))["a"]["threshold"] == pytest.approx(.014127257)
+    assert round_tests({"a":pairs, "b":[dict(seed=i,gain=0) for i in range(3)]})["a"]["isolated"]
     rows = observations()
     items = distill(rows)
     gate(items, llm_model="test")

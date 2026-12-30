@@ -69,6 +69,19 @@ def test_cross_parent_upgrade_and_revoke():
     assert hint["mode"] == "advisory" and other in hint["verified_configs"]
     assert hint["hypothesis"] == cross[0]["request"]["reason"]
     assert not lookup(.007, 64)
+    for i, gains in enumerate(([.001,.002,.02], [-.01,.01,0], [-.001,-.002,-.02]), 3):
+        pairs = {entry.experience_id: [dict(seed=i*100+j, gain=g) for j,g in enumerate(gains)]}
+        live, state, audit = decide(entries, state, cross, pairs, 0, i)
+        assert audit[0]["verdict"] == "deferred"
+        assert state[entry.experience_id]["reason"] == "insufficient_evidence"
+        assert live[0].evidence_grade == "A" and other in live[0].usage["validated_parents"]
+        assert lookup(.007)[0].prompt_item()["retrieval_match"]["hypothesis"] == hint["hypothesis"]
+        live, state, _ = decide(entries, state, [], {}, 0, i+1)
+        assert live[0].evidence_grade == "A"
+    loss = {entry.experience_id: [dict(seed=800+j, gain=-.01) for j in range(3)]}
+    _, reduced, _ = decide(entries, state, cross, loss, 0, 8)
+    assert reduced[entry.experience_id]["grade"] == "B"
+    assert other not in reduced[entry.experience_id]["parents"]
     entry.usage["conflicting_seeds"] = 1
     live, state, _ = decide(entries, state, [], {}, 0, 3)
     assert not lookup(.007)
@@ -164,7 +177,7 @@ def test_three_arms(tmp_path, monkeypatch, turns):
     branch_index = 0
     def complete(self, messages, tools, turn, timeout):
         nonlocal branch_index
-        assert self.thinking and self.limits.inner_max_tokens == 4096
+        assert self.thinking and self.limits.inner_max_tokens == 32768
         assert self.limits.proposer_max_tokens == 32768
         if tools[0]["name"] == "submit_memory_edits":
             cards = json.loads(messages[-1]["content"])["cards"]
@@ -199,14 +212,14 @@ def test_three_arms(tmp_path, monkeypatch, turns):
             return original(args, suite, case, *rest)
         monkeypatch.setattr(runner, "run_case", interrupted)
         assert cli.main(arguments) != 0
-        study, = (tmp_path / "out/memory-v30.6").iterdir()
+        study, = (tmp_path / "out/memory-v30.7").iterdir()
         arguments.extend(["--resume", str(study)])
     assert cli.main(arguments) == 0
     if turns == 4:
         assert seen.count(10) == 1
     workflow, = tmp_path.rglob("workflow.json")
     manifest = json.loads(workflow.read_bytes())
-    assert manifest["comparison"] == "memory-v30.6"
+    assert manifest["comparison"] == "memory-v30.7"
     protocol = json.loads((workflow.parent / "protocol.json").read_bytes())
     assert "max_cards" not in protocol
     assert (protocol["proposer_input_target"], protocol["max_proposals"], protocol["max_probes"]) == (48000, 6, 3)

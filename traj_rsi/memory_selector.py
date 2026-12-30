@@ -8,11 +8,37 @@ from .memory_proposer import FIELDS, PRIORITIES, edit_key, review_lane, evidence
 MAX_PROBES = 3
 
 
-def paired_threshold(gains, noise, index, count):
-    # Two-sided Student t critical value for df=2, with round-wise alpha spending.
-    alpha = 0.05 / (max(1, index) * (max(1, index) + 1) * max(1, count))
-    critical = sqrt(2) * (1 - alpha) / sqrt(alpha * (2 - alpha))
-    return max(noise or 0, critical * stdev(gains)) / sqrt(3)
+# Student t 97.5th percentiles for 1, 2 or 3 groups of three paired gains.
+CRITICAL = {2: 4.302652729749464, 4: 2.7764451051977987, 6: 2.4469118511449692}
+
+
+def round_tests(results):
+    """Pool residuals within each edit, preserving different mean effects."""
+    if not results:
+        return {}
+    seed_sets = {frozenset(r["seed"] for r in pairs) for pairs in results.values()}
+    if len(seed_sets) != 1 or len(next(iter(seed_sets))) != 3:
+        raise ValueError("Paired trials require the same seeds within a round")
+    if len(results) > MAX_PROBES:
+        raise ValueError("Too many paired trials")
+    variances = {}
+    for eid, pairs in results.items():
+        gains = [pair["gain"] for pair in pairs]
+        if len(gains) != 3 or not all(isfinite(g) for g in gains):
+            raise ValueError("Incomplete or reused verification")
+        variances[eid] = stdev(gains) ** 2
+    pooled = mean(variances.values())
+    tests = {}
+    for eid, variance in variances.items():
+        peers = [v for other, v in variances.items() if other != eid]
+        # Fall back to the local estimate when this SD exceeds twice the peer RMS.
+        isolate = bool(peers and variance > 4 * mean(peers))
+        df = 2 if isolate else 2 * len(results)
+        se = sqrt((variance if isolate else pooled) / 3)
+        tests[eid] = dict(test_alpha=0.05, test_df=df, pooled_variance=pooled,
+                          local_variance=variance, standard_error=se, isolated=isolate,
+                          threshold=CRITICAL[df] * se)
+    return tests
 
 
 def prescreen(requests, cards, entries, legal):
@@ -110,6 +136,9 @@ def verify(plans, seeds, score, higher, reserved):
 
 def decide(entries, previous, plans, results, noise, index):
     """No trial is treated as evidence of a causal benefit from retrieval."""
+    if len(plans) != len({p["id"] for p in plans}) or {p["id"] for p in plans} != set(results):
+        raise ValueError("Verification results must match the selected plans")
+    tests = round_tests(results)
     history = dict(previous)
     proposals = {p["id"]: p for p in plans}
     live, audit = [], []
@@ -160,6 +189,8 @@ def decide(entries, previous, plans, results, noise, index):
                     grade, parents, reason = "B", [original], "scope_restricted"
             else:
                 grade, reason = "B", "verified_local" if local else "history_only"
+            if grade == "A" and original in parents:
+                parents = [p for p in parents if digest_json(p) not in old.get("excluded_targets", [])]
             state = dict(old)
             if eid in proposals:
                 plan = proposals[eid]
@@ -178,10 +209,15 @@ def decide(entries, previous, plans, results, noise, index):
                         historical.intersection(r["seed"] for r in pairs) or
                         not all(isfinite(g) for g in gains)):
                     raise ValueError("Incomplete or reused verification")
-                threshold = paired_threshold(gains, noise, index, len(plans))
-                passed = min(gains) > 0 and mean(gains) > threshold
-                if target == original:
-                    failed = max(gains) < 0 and mean(gains) < -threshold
+                test = tests[eid]
+                threshold = test["threshold"]
+                passed = mean(gains) > threshold
+                failed = mean(gains) < -threshold
+                state.update(test)
+                state["trial_result"] = "positive" if passed else "negative" if failed else "insufficient_evidence"
+                if not passed and not failed:
+                    reason = "insufficient_evidence"
+                elif target == original:
                     if (entry.counterexamples or not positive) and (failed or (passed and positive)):
                         grade, parents, local, reversed_source = "B", [original], True, False
                         reason = "warning_confirmed" if failed else "local_confirmed"
@@ -208,19 +244,30 @@ def decide(entries, previous, plans, results, noise, index):
                 elif grade != "C":
                     transferable = (local or len(independent_gains(entry)) >= 2)
                     if passed and transferable and not risk and (key, digest_json(target)) not in opposite:
-                        grade, parents, reason = "A", [original, target], "cross_config_confirmed"
+                        if target not in parents:
+                            parents = [*parents, target]
+                        grade, reason = "A", "cross_config_confirmed"
+                        state["excluded_targets"] = [h for h in old.get("excluded_targets", [])
+                                                     if h != digest_json(target)]
+                    elif failed:
+                        parents = [p for p in parents if p != target]
+                        grade = "A" if len(parents) >= 2 else "B"
+                        state["excluded_targets"] = sorted(set(old.get("excluded_targets", [])) | {digest_json(target)})
+                        reason = "scope_restricted"
                     else:
-                        grade, parents, reason = "B", [original], "scope_restricted"
+                        reason = "transfer_pending"
                 tried = dict(old.get("tried", {})) if old.get("stamp") == plan["stamp"] else {}
                 tried[digest_json(target)] = index
+                if (passed and target == original and reason == "local_confirmed"
+                        and old.get("grade") == "A" and not risk and not blocked):
+                    grade, parents = "A", old["parents"]
                 if reason == "cross_config_confirmed":
                     state["scope_reason"] = plan.get("request", {}).get("reason", "")
                 state["last_condition"] = {k: v for k, v in target.items() if original[k] != v}
                 state["hypothesis"] = plan.get("request", {}).get("reason", "")
                 state.update(stamp=plan["stamp"], tried=tried, last_trial=index,
-                    test_alpha=0.05 / (max(1,index) * (max(1,index)+1) * len(plans)),
                     last_proposal=plan["operation"], probe_mean_gain=mean(gains),
-                    probe_wins=sum(g > 0 for g in gains), threshold=threshold,
+                    probe_wins=sum(g > 0 for g in gains),
                     trial_seeds=old.get("trial_seeds", []) + [p["seed"] for p in pairs])
             state.update(grade=grade, parents=parents, edit=key, reason=reason,
                          source_reversed=reversed_source, local_confirmed=local,
@@ -230,7 +277,7 @@ def decide(entries, previous, plans, results, noise, index):
                 entry.usage.pop(transient, None)
             if grade == "A" and len(parents) >= 2 and state.get("scope_reason"):
                 entry.usage["scope_hint"] = dict(hypothesis=state["scope_reason"],
-                    excluded=sorted(h for edit, h in opposite if edit == key))
+                    excluded=sorted({h for edit, h in opposite if edit == key} | set(state.get("excluded_targets", []))))
             else:
                 entry.usage.pop("scope_hint", None)
             if state.get("resolved_signature") == signature and grade == "B":
@@ -239,7 +286,7 @@ def decide(entries, previous, plans, results, noise, index):
                 entry.usage["historical_conflicts"] = len(entry.counterexamples)
                 entry.rule = ("Fresh local probes support this edit." if sign > 0 else
                               "Warning: fresh local probes show this edit reduces performance.")
-            if reason in ("scope_restricted", "local_only") or risk:
+            if (reason in ("scope_restricted", "local_only") and grade != "A") or risk:
                 state["local_only"] = True
             elif reason == "cross_config_confirmed":
                 state["local_only"] = False
@@ -263,11 +310,12 @@ def decide(entries, previous, plans, results, noise, index):
                 else:
                     agreed = accepted[operation] == reason or reason == "warning_confirmed"
                 verdict = "accepted" if agreed else "rejected"
-                if reason == "unresolved_source":
+                if reason in ("unresolved_source", "insufficient_evidence", "transfer_pending"):
                     verdict = "deferred"
                 history[eid]["verdict"] = verdict
             audit.append(dict(id=eid, previous=old.get("grade"), grade=grade, reason=reason,
-                              operation=operation, verdict=verdict))
+                              operation=operation, verdict=verdict, test=tests.get(eid),
+                              result=history[eid]["trial_result"] if operation else None))
     # A pooled rule must not silently restore a rejected exact action.
     constraints = {}
     for item in history.values():
@@ -292,6 +340,7 @@ def decide(entries, previous, plans, results, noise, index):
             key = edit_key(item)
             beneficial = any(e.validation_gain > 0 for e in item.supporting_evidence)
             excluded = {h for action, h in opposite if action == key} if beneficial else set()
+            excluded.update(history[item.experience_id].get("excluded_targets", []))
             for peer in entries:
                 if not peer.action.get("changes") or not peer.conditions.get("parent_config") or edit_key(peer) != key:
                     continue
