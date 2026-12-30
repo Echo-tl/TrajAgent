@@ -68,7 +68,9 @@ def test_pending_recovery_and_repeated_distillation(tmp_path):
     assert cross[item.experience_id]["trial_seeds"] == [3000,3001,3002,3006,3007,3008]
     rows.append(dict(observations()[1], gain=-.05, outcome="regressed"))
     step(4, cross)
-    assert not read_gated(tmp_path / "4/evolved.json")
+    repaired, = read_gated(tmp_path / "4/evolved.json")
+    assert repaired.evidence_grade == "B" and repaired.usage["verified_direction"] == "positive"
+    assert len(repaired.usage["validated_parents"]) == 1
 
 
 def test_malformed_abstention_and_paired_guard(tmp_path):
@@ -193,3 +195,27 @@ def test_new_search_evidence_not_attributed_to_failed_proposal():
     results, _ = verify(plans, [3000,3001,3002], lambda c,s:0., True, set())
     live, _, audit = decide(entries, previous, plans, results, 0., 1)
     assert audit[0]["verdict"] == "rejected" and live[0].evidence_grade == "B"
+
+def test_negative_warning_and_state_pooling():
+    rows = [dict(r, gain=-.02, outcome="regressed", parent_training={"training_steps": n})
+            for n, r in enumerate(observations())]
+    assert len(distill(rows, pool_states=True)) == 1
+    items = distill(rows[:1], pool_states=True)
+    gate(items, llm_model="test")
+    cards = diagnose(items, rows, {}, legal)
+    assert cards[0]["warning_only"]
+    plans, _ = prescreen([proposal(cards[0])], cards, items, legal)
+    results, _ = verify(plans,[3000,3001,3002],lambda c,s: -c["width"],True,set())
+    live, history, audit = decide(items, {}, plans, results, 0, 1)
+    assert audit[0]["reason"] == "warning_confirmed"
+    assert live[0].prompt_item()["direction"] == "negative"
+    assert decide(items, history, [], {}, 0, 2)[0][0].evidence_grade == "B"
+
+
+def test_multiple_comparisons_and_priority():
+    from traj_rsi.memory_selector import paired_threshold
+    assert paired_threshold([.01,.02,.03], 0, 1, 3) > .02
+    rows = observations()
+    items = distill(rows)
+    gate(items, llm_model="test")
+    assert not diagnose(items, rows, {}, legal, prioritize=True, noise=.001)

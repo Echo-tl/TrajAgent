@@ -165,7 +165,7 @@ def test_three_arms(tmp_path, monkeypatch, turns):
     def complete(self, messages, tools, turn, timeout):
         nonlocal branch_index
         assert self.thinking and self.limits.inner_max_tokens == 4096
-        assert self.limits.proposer_max_tokens == 8192
+        assert self.limits.proposer_max_tokens == 32768
         if tools[0]["name"] == "submit_memory_edits":
             cards = json.loads(messages[-1]["content"])["cards"]
             return ToolCall("submit_memory_edits", {"proposals":[proposal(cards[0])]})
@@ -184,12 +184,29 @@ def test_three_arms(tmp_path, monkeypatch, turns):
     monkeypatch.setattr(SequenceBackend, "train", train)
     monkeypatch.setattr(sequence, "score", score)
     monkeypatch.setattr(cli.OpenAICompatibleProvider, "complete", complete)
-    assert cli.main(["evolve","--model","TrajBERT","--dataset","porto","--llm-model","offline",
+    arguments = ["evolve","--model","TrajBERT","--dataset","porto","--llm-model","offline",
                      "--llm-base-url","http://localhost:9999/v1","--data-root",str(tmp_path),
-                     "--rounds","2","--search-turns",str(turns),"--output-dir",str(tmp_path / "out")]) == 0
+                     "--rounds","2","--search-turns",str(turns),"--output-dir",str(tmp_path / "out")]
+    if turns == 4:
+        import eval_harness.runner as runner
+        original = runner.run_case
+        seen = []
+        def interrupted(args, suite, case, *rest):
+            if getattr(args, "initial_branch", None) == "explore_a":
+                seen.append(case.seed)
+                if len(seen) == 2:
+                    raise RuntimeError("simulated interruption")
+            return original(args, suite, case, *rest)
+        monkeypatch.setattr(runner, "run_case", interrupted)
+        assert cli.main(arguments) != 0
+        study, = (tmp_path / "out/memory-v30.6").iterdir()
+        arguments.extend(["--resume", str(study)])
+    assert cli.main(arguments) == 0
+    if turns == 4:
+        assert seen.count(10) == 1
     workflow, = tmp_path.rglob("workflow.json")
     manifest = json.loads(workflow.read_bytes())
-    assert manifest["comparison"] == "memory-v30.5"
+    assert manifest["comparison"] == "memory-v30.6"
     protocol = json.loads((workflow.parent / "protocol.json").read_bytes())
     assert "max_cards" not in protocol
     assert (protocol["proposer_input_target"], protocol["max_proposals"], protocol["max_probes"]) == (48000, 6, 3)
@@ -201,8 +218,9 @@ def test_three_arms(tmp_path, monkeypatch, turns):
         assert all(b["reused_baselines"] == 3 for name,b in branches.items() if name != "search")
         assert all(b["plan"]["source"] == ("llm" if turns == 4 else "fallback")
                    for name,b in branches.items() if name != "search")
-    assert json.loads((workflow.parent / "round-01/proposals.json").read_bytes())["reflection"]["status"] == "proposed"
-    assert manifest["final_test_run"] and manifest["budgets"][1]["verification_train_calls"] == 6
+    status = json.loads((workflow.parent / "round-01/proposals.json").read_bytes())["reflection"]["status"]
+    assert status == ("no_candidates" if turns == 4 else "proposed")
+    assert manifest["final_test_run"] and manifest["budgets"][1]["verification_train_calls"] == (0 if turns == 4 else 6)
     summary = json.loads((workflow.parent / "final/comparison.json").read_bytes())
     assert set(summary["paired_gains"]) == {"B_vs_A","C_vs_A","C_vs_B"}
     assert set(summary["arms"]) == {"A","B","C"} and not summary["reused_arms"]

@@ -3,9 +3,16 @@ from math import isfinite, sqrt
 from statistics import mean, stdev
 from eval_harness.suite import digest_json
 from harness.experience import independent_gains
-from .memory_proposer import FIELDS, PRIORITIES, edit_key, review_lane
+from .memory_proposer import FIELDS, PRIORITIES, edit_key, review_lane, evidence_signature
 
 MAX_PROBES = 3
+
+
+def paired_threshold(gains, noise, index, count):
+    # Two-sided Student t critical value for df=2, with round-wise alpha spending.
+    alpha = 0.05 / (max(1, index) * (max(1, index) + 1) * max(1, count))
+    critical = sqrt(2) * (1 - alpha) / sqrt(alpha * (2 - alpha))
+    return max(noise or 0, critical * stdev(gains)) / sqrt(3)
 
 
 def prescreen(requests, cards, entries, legal):
@@ -35,20 +42,18 @@ def prescreen(requests, cards, entries, legal):
             check["reason"] = "unlinked_evidence"
             continue
         negative = {k for k, e in card["evidence"].items() if e["gain"] < 0}
-        if (negative and not negative.intersection(refs)) or not any(
-                card["evidence"][k]["gain"] > 0 for k in refs):
+        positive = {k for k, e in card["evidence"].items() if e["gain"] > 0}
+        if (negative and not negative.intersection(refs)) or (positive and not positive.intersection(refs)):
             check["reason"] = "missing_support_or_counterexample"
             continue
-        # A mixed source cannot be fixed by retesting an identical, unconditioned
-        # action. Keep it pending until a distinct context can separate the cases.
-        if entry.counterexamples:
+        if entry.counterexamples and op != "review_conflict":
             check["reason"] = "unresolved_same_context_conflict"
             continue
         changes = entry.action["changes"]
         origin, parent = entry.conditions["parent_config"], card["targets"][label]
         child = {**parent, **{c["parameter"]: c["after"] for c in changes}}
         external = op in ("extend_scope", "split_scope")
-        if (edit_key(entry), digest_json(parent)) in adverse:
+        if external and (edit_key(entry), digest_json(parent)) in adverse:
             check["reason"] = "related_counterexample"
             continue
         check["condition"] = {k: v for k, v in parent.items() if origin.get(k) != v}
@@ -62,6 +67,8 @@ def prescreen(requests, cards, entries, legal):
                     parent=parent, child=child, stamp=card["stamp"], request=req,
                     lane=review_lane(op))
         pool.append((check, plan))
+    pool.sort(key=lambda pair: (pair[1]["lane"] == "replicate",
+                                shown[pair[1]["id"]].get("clear_source", False)))
     selected = []
     # One per priority first. Fill vacancies by LLM rank, including local replication.
     for lane in (*PRIORITIES, None):
@@ -117,11 +124,13 @@ def decide(entries, previous, plans, results, noise, index):
         old = previous.get(eid, {})
         original = entry.conditions.get("parent_config")
         exact = bool(original and entry.action.get("changes"))
-        positive = any(e.validation_gain > 0 for e in entry.supporting_evidence)
+        positive = any(e.validation_gain > 0 for e in entry.supporting_evidence + entry.counterexamples)
         grade = "C" if entry.evidence_grade == "C" else "B"
         parents = [original] if exact else []
         reason = "history_only"
-        if exact and (positive or old or eid in proposals):
+        signature = evidence_signature(entry)
+        recovered = old.get("resolved_signature") == signature
+        if exact:
             key = edit_key(entry)
             # Local certificates survive fresh distillation, never new contrary evidence.
             local = old.get("local_confirmed", False)
@@ -131,7 +140,17 @@ def decide(entries, previous, plans, results, noise, index):
             risk = (entry.usage.get("generalization", {}).get("local_only") or
                     entry.usage.get("conflicting_seeds", 0) > old.get("conflicts", 0))
             reversed_source = old.get("source_reversed", False)
-            if blocked or suspended or reversed_source:
+            if old.get("warning_disputed") == signature:
+                grade, parents, local, reason = "C", [], False, "unresolved_source"
+            elif recovered and not suspended and entry.usage.get("conflicting_seeds",0) <= old.get("conflicts",0):
+                grade, parents, local, reason = "B", [original], True, "verified_local"
+            elif not positive and not entry.counterexamples and not suspended and not reversed_source:
+                local = False
+                if grade == "C":
+                    parents, reason = [], "pending_warning"
+                else:
+                    reason = "historical_warning"
+            elif blocked or suspended or reversed_source:
                 grade, parents, local, reason = "C", [], False, "source_conflict"
             elif grade == "C" and not local:
                 parents, reason = [], "pending_evidence"
@@ -159,16 +178,29 @@ def decide(entries, previous, plans, results, noise, index):
                         historical.intersection(r["seed"] for r in pairs) or
                         not all(isfinite(g) for g in gains)):
                     raise ValueError("Incomplete or reused verification")
-                threshold = max(noise or 0, stdev(gains)) / sqrt(3)
+                threshold = paired_threshold(gains, noise, index, len(plans))
                 passed = min(gains) > 0 and mean(gains) > threshold
                 if target == original:
-                    if max(gains) < 0 and mean(gains) < -threshold:
+                    failed = max(gains) < 0 and mean(gains) < -threshold
+                    if (entry.counterexamples or not positive) and (failed or (passed and positive)):
+                        grade, parents, local, reversed_source = "B", [original], True, False
+                        reason = "warning_confirmed" if failed else "local_confirmed"
+                        state.pop("warning_disputed", None)
+                        state.update(resolved_signature=signature, resolved_sign=-1 if failed else 1,
+                                     local_pairs=pairs)
+                        entry.usage.pop("positive_suspended", None)
+                    elif passed and not positive:
+                        grade, parents, local, reason = "C", [], False, "unresolved_source"
+                        state["warning_disputed"] = signature
+                    elif failed:
                         grade, parents, local, reversed_source, reason = "C", [], False, True, "source_reversed"
                     elif passed and not blocked:
                         # Only independent evidence on the original parent can rescue C.
                         grade, parents, local, reversed_source, reason = "B", [original], True, False, "local_confirmed"
                         entry.usage.pop("positive_suspended", None)
                         state["local_pairs"] = pairs
+                    elif not positive and not entry.counterexamples and grade == "B":
+                        reason = "historical_warning"
                     elif blocked or grade == "C":
                         grade, parents, reason = "C", [], "unresolved_source"
                     else:
@@ -186,6 +218,7 @@ def decide(entries, previous, plans, results, noise, index):
                 state["last_condition"] = {k: v for k, v in target.items() if original[k] != v}
                 state["hypothesis"] = plan.get("request", {}).get("reason", "")
                 state.update(stamp=plan["stamp"], tried=tried, last_trial=index,
+                    test_alpha=0.05 / (max(1,index) * (max(1,index)+1) * len(plans)),
                     last_proposal=plan["operation"], probe_mean_gain=mean(gains),
                     probe_wins=sum(g > 0 for g in gains), threshold=threshold,
                     trial_seeds=old.get("trial_seeds", []) + [p["seed"] for p in pairs])
@@ -193,11 +226,25 @@ def decide(entries, previous, plans, results, noise, index):
                          source_reversed=reversed_source, local_confirmed=local,
                          conflicts=entry.usage.get("conflicting_seeds", 0))
             history[eid] = state
+            for transient in ("reference_exclusions", "scope_restricted", "verified_direction", "historical_conflicts"):
+                entry.usage.pop(transient, None)
             if grade == "A" and len(parents) >= 2 and state.get("scope_reason"):
                 entry.usage["scope_hint"] = dict(hypothesis=state["scope_reason"],
                     excluded=sorted(h for edit, h in opposite if edit == key))
             else:
                 entry.usage.pop("scope_hint", None)
+            if state.get("resolved_signature") == signature and grade == "B":
+                sign = state["resolved_sign"]
+                entry.usage["verified_direction"] = "positive" if sign > 0 else "negative"
+                entry.usage["historical_conflicts"] = len(entry.counterexamples)
+                entry.rule = ("Fresh local probes support this edit." if sign > 0 else
+                              "Warning: fresh local probes show this edit reduces performance.")
+            if reason in ("scope_restricted", "local_only") or risk:
+                state["local_only"] = True
+            elif reason == "cross_config_confirmed":
+                state["local_only"] = False
+            if state.get("local_only"):
+                entry.usage["scope_restricted"] = True
             entry.usage.update(validated_parents=parents, local_confirmed=local)
             for field in ("probe_mean_gain", "probe_wins", "last_trial"):
                 if field in state:
@@ -212,9 +259,9 @@ def decide(entries, previous, plans, results, noise, index):
                 accepted = {"promote_local": "local_confirmed", "replicate": "local_confirmed",
                             "extend_scope": "cross_config_confirmed", "split_scope": "scope_restricted"}
                 if operation == "review_conflict":
-                    agreed = reason in ("local_confirmed", "source_reversed")
+                    agreed = reason in ("local_confirmed", "source_reversed", "warning_confirmed")
                 else:
-                    agreed = accepted[operation] == reason
+                    agreed = accepted[operation] == reason or reason == "warning_confirmed"
                 verdict = "accepted" if agreed else "rejected"
                 if reason == "unresolved_source":
                     verdict = "deferred"
@@ -233,6 +280,24 @@ def decide(entries, previous, plans, results, noise, index):
         keys = {digest_json(sorted((c["parameter"], c["before"], c["after"]) for c in variant))
                 for variant in variants}
         scopes = [constraints[k] for k in keys if k in constraints]
-        if scopes:
+        if scopes and any(h.get("source_reversed") or h.get("reason") == "source_conflict" or h.get("local_only") or h.get("resolved_signature")
+                          for h in history.values() if h["edit"] in keys):
             item.usage["validated_parents"] = [p for p in scopes[0] if all(p in s for s in scopes)]
+    for item in live:
+        if item.evidence_grade != "B" or "validated_parents" not in item.usage:
+            continue
+        changes = item.action.get("changes")
+        if (changes and not item.usage.get("verified_direction") and not item.usage.get("scope_restricted")
+                and not item.usage.get("generalization", {}).get("local_only")):
+            key = edit_key(item)
+            beneficial = any(e.validation_gain > 0 for e in item.supporting_evidence)
+            excluded = {h for action, h in opposite if action == key} if beneficial else set()
+            for peer in entries:
+                if not peer.action.get("changes") or not peer.conditions.get("parent_config") or edit_key(peer) != key:
+                    continue
+                contrary = not beneficial and any(e.validation_gain > 0 for e in
+                                                  peer.supporting_evidence + peer.counterexamples)
+                if contrary or history.get(peer.experience_id, {}).get("source_reversed"):
+                    excluded.add(digest_json(peer.conditions["parent_config"]))
+            item.usage["reference_exclusions"] = sorted(excluded)
     return live, history, audit

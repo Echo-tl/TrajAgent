@@ -223,15 +223,37 @@ def evaluate_suite(args, policy=None):
                 key: (reference.get("llm_identity") or {}).get(key) for key in identity
             }}
             check_pair_identity(preflight, report_metadata, args.comparison_kind)
-    evaluation_id = uuid4().hex
+    checkpoint = getattr(args, "diagnosis_checkpoint", False) and suite.purpose == "diagnosis"
+    marker = args.output_dir / "checkpoint.json"
+    if checkpoint and marker.exists():
+        saved = json.loads(marker.read_bytes())
+        if saved["metadata"] != digest_json(report_metadata):
+            raise ValueError("Incompatible diagnosis checkpoint")
+        evaluation_id = saved["evaluation"]
+    else:
+        evaluation_id = uuid4().hex
+        if checkpoint:
+            write_json(marker, dict(evaluation=evaluation_id, metadata=digest_json(report_metadata)))
     output = args.output_dir.resolve() / evaluation_id
-    output.mkdir(parents=True, exist_ok=False)
+    output.mkdir(parents=True, exist_ok=checkpoint)
     write_json(output / "protocol.json", protocol)
     with patch.dict(BACKENDS, eval_mock=lambda state, runner, profile, model_profile:
                     MockBackend(state, args.mock_fault, model_profile)):
         def run_one(case):
+            path = output / f"seed-{case.seed}.json"
+            partition = case.partition.sha256, case.seed
+            if checkpoint and path.exists():
+                saved = json.loads(path.read_bytes())
+                if saved["row"]["case_id"] != case.case_id or saved["row"]["seed"] != case.seed:
+                    raise ValueError("Invalid seed checkpoint")
+                args.baseline_pool.restore_baseline(partition, saved["baseline"], args.output_dir.parent)
+                return saved["row"]
             row = run_with_retry(args, case, output, lambda: run_case(
                 args, suite, case, source, output, evaluation_id, llm_model, policy))
+            if checkpoint and row["status"] == "done":
+                validate = getattr(args, "validate_exploration", None)
+                if not validate or validate(row):
+                    write_json(path, dict(row=row, baseline=args.baseline_pool.checkpoint(partition)))
             print(f"{case.case_id}: {row['status']}", flush=True)
             return row
         workers = (getattr(args, "parallel", None) or 1) if args.backend == "real" else 1

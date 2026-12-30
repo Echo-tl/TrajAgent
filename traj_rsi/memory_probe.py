@@ -34,6 +34,9 @@ class Probe:
         s = self.suite
         if not self.legal(config):
             raise ValueError("Invalid held configuration")
+        cache = self.folder / str(seed) / (digest_json(config) + ".json")
+        if cache.exists():
+            return read_json(cache)["score"]
         case = s.cases[0].model_copy(update={"seed": seed})
         task = TaskSpec(**s.model_dump(include={"model","task","dataset","city","metric_name",
                                                 "higher_is_better","mode"}))
@@ -49,4 +52,7 @@ class Probe:
         if read_model_config(directory, record) != config:
             raise ValueError(f"Realized configuration differs from proposal: {directory}")
         self.adapter.score(harness, s, case, self.root)
-        return read_json(directory / "outer_metrics.json")[record.exp_id][s.metric_name]
+        from harness.state import write_json
+        score = read_json(directory / "outer_metrics.json")[record.exp_id][s.metric_name]
+        write_json(cache, dict(score=score, directory=str(directory)))
+        return score

@@ -351,7 +351,9 @@ class OpenAICompatibleProvider:
             budget["requested_output_tokens"] = min(4096, budget["requested_output_tokens"])
         request["max_tokens"] = budget["requested_output_tokens"]
         try:
-            reply, latency, route = create_with_fallback(request, self.base_url, timeout, self.clients, thinking=self.thinking)
+            reply, latency, route = create_with_fallback(
+                request, self.base_url, timeout, self.clients,
+                waits=(300, 300, 300) if role == "proposer" else INNER_WAITS, thinking=self.thinking)
         except OpenAIError as error:
             # API exceptions can contain service URLs, headers or request bodies.
             raise RuntimeError(f"Model provider failed ({type(error).__name__}).") from None

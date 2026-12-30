@@ -65,7 +65,7 @@ def retrieval_quality(comparison):
     return quality
 
 
-def distill(rows, quality_by_experience=None, *, keep_ties=False):
+def distill(rows, quality_by_experience=None, *, keep_ties=False, pool_states=False):
     groups, siblings = defaultdict(list), defaultdict(list)
     for row in rows:
         if row.get("suite_purpose") != "diagnosis":
@@ -85,7 +85,11 @@ def distill(rows, quality_by_experience=None, *, keep_ties=False):
                 conditions[key] = state[key]
         if action.get("changes"):
             action = {**action, "changes": sorted(action["changes"], key=digest_json)}
-        identifier = digest_json([row["scope"], row["stage"], conditions, action])[:24]
+        identity = conditions
+        if pool_states and row["stage"] == "optimize_po":
+            identity = {k:v for k,v in conditions.items() if k not in (
+                "capacity_level", "training_progress", "training_steps", "training_steps_budgeted", "early_stopped")}
+        identifier = digest_json([row["scope"], row["stage"], identity, action])[:24]
         groups[identifier].append((row, conditions, action))
         siblings[(row["run_id"], row["stage"], row["parent_exp_id"])].append((row, identifier))
 
@@ -93,6 +97,10 @@ def distill(rows, quality_by_experience=None, *, keep_ties=False):
     quality_by_experience = quality_by_experience or {}
     for identifier, items in sorted(groups.items()):
         sample, conditions, action = items[0]
+        if pool_states:
+            for field in list(conditions):
+                if any(c.get(field) != conditions[field] for _, c, _ in items):
+                    conditions.pop(field)
         conditions["policy_versions"] = sorted({r.get("policy_version") or r.get("version")
                                                 for r, _, _ in items} - {None})
         conditions["single_outer"] = bool(sample.get("single_outer"))

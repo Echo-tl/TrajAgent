@@ -156,10 +156,10 @@ class DistilledExperience(CheckedModel):
         return {
             "experience_id": self.experience_id, "source": "distilled", "rule": self.rule,
             **({"usage": {k: v for k, v in self.usage.items()
-                          if k not in ("_retrieval", "validated_parents", "scope_hint")}} if self.usage else {}),
+                          if k not in ("_retrieval", "validated_parents", "scope_hint", "reference_exclusions")}} if self.usage else {}),
             **({"retrieval_match": retrieval} if retrieval else {}),
             **({"lesson": {k: v for k, v in self.lesson.items() if k != "fingerprint"}} if self.lesson else {}),
-            "direction": direction, **self.support_statistics(),
+            "direction": self.usage.get("verified_direction", direction), **self.support_statistics(),
             "evidence_grade": self.evidence_grade, "applicability_type": self.action_type(),
             "epochs": self.conditions.get("epochs"),
             "action": self.action, "validation_status": self.validation_status, "quality": self.quality,
@@ -354,7 +354,10 @@ class ExperienceMemory:
 
         def applicable(entry):
             scope = entry.usage.get("validated_parents")
-            if scope is not None and parent not in scope:
+            reference = entry.evidence_grade == "B" and "reference_exclusions" in entry.usage
+            if reference and parent_hash in entry.usage["reference_exclusions"]:
+                return False
+            if scope is not None and parent not in scope and not reference:
                 hint = entry.usage.get("scope_hint", {})
                 if (not advisory(entry) or not parent or len(scope) < 2
                         or any(p.keys() != parent.keys() for p in scope)
@@ -398,6 +401,9 @@ class ExperienceMemory:
         for entry in distilled:
             entry.usage["_retrieval"] = {"class": classes[entry.experience_id],
                                          "confidence_multiplier": reliability(entry)}
+            if ("reference_exclusions" in entry.usage and parent not in entry.usage["validated_parents"]):
+                entry.usage["_retrieval"].update(mode="reference",
+                    guidance="Local evidence from another configuration. Check applicability before using.")
             if entry.usage.get("scope_hint") and entry.evidence_grade == "A":
                 entry.usage["_retrieval"].update(
                     mode="advisory" if advisory(entry) else "verified",
@@ -427,7 +433,7 @@ class ExperienceMemory:
                                        ("increase" if c["after"] > c["before"] else "decrease")
                                        if type(c["before"]) in (int, float) else str(c.get("after")))
                                       for c in changes))
-                if effect > 0 and not entry.counterexamples:
+                if effect > 0 and (not entry.counterexamples or entry.usage.get("verified_direction")):
                     match = match_class(entry)
                     rows.append(((not advisory(entry), match == "exact", match == "similar", entry.evidence_grade == "A",
                                   effect * reliability(entry), bool(exact)), mean(gains) > 0, family, entry))
@@ -529,6 +535,8 @@ def experience_feedback(entry, trial, cited, changes=None):
         outcomes = {e.outcome for e in entry.evidence}
     direction = ("positive" if outcomes in ({"improved"}, {"improvement"}) else
                  "negative" if outcomes in ({"regressed"}, {"regression"}) else "unknown")
+    if distilled:
+        direction = entry.usage.get("verified_direction", direction)
     match = "unknown"
     gain = None
     if trial and trial.status == "success" and trial.stage == stage:

@@ -26,6 +26,22 @@ class BaselinePool:
         self.trials = {}
         self.trial_keys = {}
 
+    def checkpoint(self, partition):
+        signature, root, validation, files = self.entries[partition]
+        return dict(signature=signature, root=str(root), validation=validation, files=files,
+                    outer=self.outer_scores[partition])
+
+    def restore_baseline(self, partition, saved, study):
+        root = Path(saved["root"]).resolve()
+        if not root.is_relative_to(study.resolve()):
+            raise ValueError("Baseline outside this study")
+        for relative, checksum in saved["files"].values():
+            artifact = (root / relative).resolve()
+            if not artifact.is_relative_to(root) or digest(artifact) != checksum:
+                raise ValueError("Changed baseline artifact")
+        self.entries[partition] = tuple(saved["signature"]), root, saved["validation"], saved["files"]
+        self.outer_scores[partition] = saved["outer"]
+
     def train_po(self, state, backend, exp_id, sessions, overrides):
         cfg = state.config
         if cfg.evaluation_purpose not in ("diagnosis", "policy_selection") or not cfg.save_weights:

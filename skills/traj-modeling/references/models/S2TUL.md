@@ -35,7 +35,7 @@ S2TUL（Semi-Supervised Trajectory-User Linking）是面向匿名签到轨迹用
 | 早停 | 无。每轮验证，验证集 Acc@1 刷新最高时保存最佳模型 | [batched_main.py](https://github.com/LIWEIDENG0830/S2TUL/blob/HEAD/batched_main.py) |
 | batch size | 64（`batched_main`） | config.py |
 | 优化器 / 学习率 | Adam，lr 1e-3，weight_decay 1e-4。注释说明 `batched_main` 应使用更小的学习率 | config.py、batched_main.py |
-| 其他 | `hidden_size` 32、`dropout` 0.1、`alpha_t` 0.8、`tau` 1、`gamma` 0.9、`steps` 30、`m` 1（稀疏性实验比例） | config.py |
+| 其他 | `hidden_size` 16、`dropout` 0.15、`alpha_t` 0.8、`tau` 1、`gamma` 0.9、`steps` 30、`m` 1（稀疏性实验比例） | config.py |
 | 数据 | 仓库只带 Foursquare NYC（108 用户）。其他数据集因文件过大未上传 | [README](https://github.com/LIWEIDENG0830/S2TUL/blob/HEAD/README.md) |
 | 硬件、训练耗时 | 未给出。论文训练时长未核实 | — |
 
@@ -49,11 +49,11 @@ S2TUL（Semi-Supervised Trajectory-User Linking）是面向匿名签到轨迹用
 
 | 参数名 | 类型 | 默认值 | 作用、可能收益与风险 |
 |---|---|---|---|
-| `hidden_size` | `int` | `32` | 轨迹图与序列编码隐层维度。加宽可容纳更多特征，但增加计算量和过拟合风险。缩窄可节省资源，但可能限制复杂模式的表达。 |
+| `hidden_size` | `int` | `16` | 轨迹图与序列编码隐层维度。加宽可容纳更多特征，但增加计算量和过拟合风险。缩窄可节省资源，但可能限制复杂模式的表达。 |
 | `lr` | `float` | `0.001` | 学习率。步长较大时可能更快降低损失，也可能越过较优解而震荡。较小步长有利于细调，但有限轮数内可能收敛不足。 |
 | `batch_size` | `int` | `64` | 分类器分块大小，固定为 64。分块降低显存峰值，每轮累积完整训练图的梯度后更新一次。 |
 | `weight_decay` | `float` | `0.0001` | Adam 权重衰减。增大可抑制过拟合，但可能削弱低频用户的信号。 |
-| `dropout` | `float` | `0.1` | Dropout 比例。提高丢弃率可能缓解过拟合，也可能削弱有效信号。降低丢弃率保留更多特征，但可能增加对训练样本的依赖。 |
+| `dropout` | `float` | `0.15` | Dropout 比例。提高丢弃率可能缓解过拟合，也可能削弱有效信号。降低丢弃率保留更多特征，但可能增加对训练样本的依赖。 |
 
 ---
 

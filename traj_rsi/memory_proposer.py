@@ -1,4 +1,4 @@
-"""V30.3: diagnose observed edits, then let the LLM propose scoped memory changes."""
+"""V30.6: diagnose observed edits, then let the LLM propose scoped memory changes."""
 import json
 from itertools import zip_longest
 from statistics import mean, stdev
@@ -36,7 +36,9 @@ and predict the effect on validation. Gains are signed so positive means improve
 promote_local tests provisional C on its source for B. replicate tests B locally.
 extend_scope tests B on a different parent for A. review_conflict retests a disputed
 source. split_scope retests an extension and keeps only its supported region if it fails.
-Consider recent observations, usage, uncertainty and prior verification before ranking.
+Prioritize conflicting observations, negative actions worth warning against and uncertain
+transfer boundaries. Avoid replicating clear, stable gains. Negative-only promote_local
+means verify a warning. Cite each observed sign. Consider recent observations, usage, uncertainty and prior verification before ranking.
 Compare related records for the identical edit across parent configurations. Use delta
 to identify possible moderators, including negative contexts. Prefer controlled single
 differences. In reason state the hypothesized condition and cite related IDs when available.
@@ -74,7 +76,12 @@ def related_records(entries):
     return groups
 
 
-def diagnose(entries, rows, previous, legal, recent_seeds=()):
+def evidence_signature(entry):
+    return digest_json(sorted((e.run_id, e.step_id, e.validation_gain)
+                              for e in entry.supporting_evidence + entry.counterexamples))
+
+
+def diagnose(entries, rows, previous, legal, recent_seeds=(), *, noise=None, prioritize=False):
     parents = {}
     for row in rows:
         if row["suite_purpose"] != "diagnosis":
@@ -93,7 +100,7 @@ def diagnose(entries, rows, previous, legal, recent_seeds=()):
             continue
         gains = independent_gains(entry)
         observations = entry.supporting_evidence + entry.counterexamples
-        if not gains or not any(e.validation_gain > 0 for e in observations):
+        if not gains or not any(e.validation_gain != 0 for e in observations):
             continue
         before = {c["parameter"]: c["before"] for c in changes}
         after = {c["parameter"]: c["after"] for c in changes}
@@ -134,13 +141,20 @@ def diagnose(entries, rows, previous, legal, recent_seeds=()):
                                        sum(p[k] != origin[k] for k in p), digest_json(p)))
         targets = {"source": origin}
         options = {}
+        clear = (len(gains) >= 2 and min(abs(g) for g in gains) > 0
+                 and abs(mean(gains)) > 3 * max(stdev(gains), noise or 0))
         if conflict:
             options["review_conflict"] = ["source"]
         elif grade == "C":
             options["promote_local"] = ["source"]
-        elif not old.get("last_trial"):
+        elif not old.get("last_trial") and not (prioritize and clear):
             options["replicate"] = ["source"]
-        if grade != "C":
+        if grade != "C" and not entry.counterexamples and any(g > 0 for g in gains):
+            if prioritize and clear:
+                # Prefer boundaries over easy replications of a large local effect.
+                candidates = [p for p in candidates if not any(
+                    r["delta"] == {k:v for k,v in p.items() if origin[k] != v}
+                    and r["stability"]["wins"] >= 3 and r["stability"]["worst"] > 0 for r in related)]
             for i, parent in enumerate(candidates[:3]):
                 if conflict and parent not in old.get("parents", []):
                     continue
@@ -158,11 +172,12 @@ def diagnose(entries, rows, previous, legal, recent_seeds=()):
         observations.sort(key=lambda e: (e.validation_gain < 0, e.seed in recent_seeds,
                                          abs(e.validation_gain)), reverse=True)
         examples = observations[:6]
-        if not any(e.validation_gain > 0 for e in examples):
+        if any(e.validation_gain > 0 for e in observations) and not any(e.validation_gain > 0 for e in examples):
             examples[-1] = next(e for e in observations if e.validation_gain > 0)
         evidence = {f"{e.run_id}/{e.step_id}": dict(seed=e.seed, gain=e.validation_gain,
                     recent=e.seed in recent_seeds) for e in examples}
         cards.append(dict(id=entry.experience_id, grade=grade, conflict=conflict,
+            clear_source=clear, warning_only=not any(e.validation_gain > 0 for e in observations),
             options=options, targets=targets, changes=changes, evidence=evidence,
             stability=stability(signed_gains(entry)), related=related[:6], related_total=len(related),
             target_deltas={label: {k: v for k, v in p.items() if origin[k] != v}
@@ -172,7 +187,8 @@ def diagnose(entries, rows, previous, legal, recent_seeds=()):
                 "conflicting_seeds", "confirmed_seeds", "mean_cited_match_gain")},
             previous={k: old[k] for k in ("grade", "last_trial", "probe_mean_gain", "probe_wins",
                                           "reason", "last_proposal", "last_condition", "hypothesis", "threshold") if k in old}))
-    return sorted(cards, key=lambda c: (not c["conflict"], c["grade"] != "C", -c["mean_gain"], c["id"]))
+    return sorted(cards, key=lambda c: (not c["conflict"], c["clear_source"],
+                                       c["grade"] != "C", -abs(c["mean_gain"]), c["id"]))
 
 
 def propose(provider, cards, folder, index, scope):
@@ -222,7 +238,7 @@ def propose(provider, cards, folder, index, scope):
         return [], log
     for attempt in range(2):
         try:
-            call = provider.complete(messages, [TOOL], turn=1, timeout=120)
+            call = provider.complete(messages, [TOOL], turn=1, timeout=300)
             proposals = (call.arguments or {}).get("proposals") if isinstance(call.arguments, dict) else None
             log["attempts"].append(dict(tool=call.name, input_tokens=call.input_tokens,
                 output_tokens=call.output_tokens, model=call.response_model, finish=call.finish_reason))

@@ -19,7 +19,7 @@ def stage_knowledge(task, stage):
         return {}
     card = entry["card"]
     content = document(card).split("## 上游对照")[0]
-    if task.model == "MHSA":
+    if task.model in ("MHSA", "S2TUL", "STHR"):
         defaults = json.loads((SKILL.parents[1] / entry["parameter_source"]).read_text(encoding="utf-8"))
         for name, value in defaults.items():
             pattern = rf"(?m)^(\| `{re.escape(name)}` \| `[^`]+` \| `)[^`]+`"

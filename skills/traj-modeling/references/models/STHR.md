@@ -41,7 +41,7 @@ STHR（*Route Travel Time Estimation on a Road Network Revisited: Heterogeneity,
 | epochs | 官方与本地正式默认 20，校准 30，预筛 8 | [yuanhaitao/STHR_CODE](https://github.com/yuanhaitao/STHR_CODE)、[训练预算表](../../specs/training_budgets.json) |
 | 早停 | `patience=5`（按验证集 `MAE` 选最佳权重） | 官方 `early_stop_epoch=5`、`harness/sthr_train.py` |
 | batch size | 500（对齐官方 `pipeline.py`，可调范围 64–512） | `UniEnv/etc/model_config/STHR.json` |
-| 优化器 / 学习率 | Adam，`lr=0.001`，`ReduceLROnPlateau(factor=0.5, patience=2)` | `harness/sthr_train.py` |
+| 优化器 / 学习率 | Adam，`lr=0.0004`，`ReduceLROnPlateau(factor=0.5, patience=2)` | `harness/sthr_train.py` |
 | 预处理固定参数 | `slot_size=5` 分钟、`pre_slot_num=12` 槽、速度直方图 5 桶（不参与 PO） | `harness/sthr_data.py` |
 
 ---
@@ -60,9 +60,9 @@ STHR（*Route Travel Time Estimation on a Road Network Revisited: Heterogeneity,
 | `st_total_value_depth` | `int` | `24` | 时间动态注意力 Value 总投影维度（须为偶数）。增大可保留更多动态速度信息，过小会压缩时序特征。 |
 | `day_embedding_dim` | `int` | `4` | 星期几周期嵌入维度。适度加宽可区分工作日与周末高峰模式，过大易产生冗余参数。 |
 | `time_embedding_dim` | `int` | `2` | 5 分钟时段周期嵌入维度。加宽可区分更细粒度的早晚高峰规律，过大在稀疏时段易过拟合。 |
-| `lamb` | `float` | `0.5` | 第一阶段逐路段耗时汇总损失的辅助权重。提高 `lamb` 强化逐路段一致性，过高则可能挤压全局路径残差校正。 |
+| `lamb` | `float` | `0.8` | 第一阶段逐路段耗时汇总损失的辅助权重。提高 `lamb` 强化逐路段一致性，过高则可能挤压全局路径残差校正。 |
 | `train_batch_size` | `int` | `500` | 训练批大小。较大批次梯度更平滑、单轮更快，但更新步数较少；较小批次步数更多但耗时略增。 |
-| `lr` | `float` | `0.001` | 初始学习率。步长较大可加速前期 MAE 下降，但也可能震荡；较小步长利于后期精调。 |
+| `lr` | `float` | `0.0004` | 初始学习率。步长较大可加速前期 MAE 下降，但也可能震荡；较小步长利于后期精调。 |
 
 ---
 
