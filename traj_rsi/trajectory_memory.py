@@ -9,6 +9,7 @@ from contextlib import closing
 
 from eval_harness.suite import digest_json
 from harness.backend import read_model_config
+from harness.experience import direction_vote
 from harness.schemas import ExperimentRecord
 from harness.policy_registry import read_json
 from .diagnosis import extract_run
@@ -360,7 +361,9 @@ class TrajectoryMemory:
                 usage = stats.get(eid, {})
                 if entry.usage.get("positive_suspended") and eid not in last_use:
                     usage = {**entry.usage, **usage, "positive_suspended": True}
-                if not entry.supporting_evidence or any(e.validation_gain < 0 for e in entry.supporting_evidence):
+                if (not entry.supporting_evidence
+                        or not any(direction_vote(e) > 0 for e in entry.supporting_evidence)
+                        or any(direction_vote(e) < 0 for e in entry.supporting_evidence)):
                     continue
                 if not (usage.get("positive_suspended") or (usage.get("measured_seeds", 0) >= 3
                         and usage["conflicting_seeds"] > usage["confirmed_seeds"] and usage["mean_seed_gain"] < 0)):
@@ -372,7 +375,7 @@ class TrajectoryMemory:
                     if (role in ("reference", "recheck_reference", "normal", "explore_a", "explore_b")
                             and e.seed is not None and
                             position > last_use.get(eid, -1) and key not in matched[eid]):
-                        fresh[key].append(e.validation_gain)
+                        fresh[key].append(direction_vote(e))
                 votes = [mean(values) for values in fresh.values()]
                 usage.update(recovery_seeds=len(votes),
                              positive_suspended=not (len(votes) >= 2 and min(votes) > 0))

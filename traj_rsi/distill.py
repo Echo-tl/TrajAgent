@@ -2,6 +2,7 @@
 
 import argparse
 from collections import defaultdict
+from statistics import mean
 from pathlib import Path
 
 from eval_harness.suite import digest_json
@@ -65,7 +66,7 @@ def retrieval_quality(comparison):
     return quality
 
 
-def distill(rows, quality_by_experience=None, *, keep_ties=False, pool_states=False):
+def distill(rows, quality_by_experience=None, *, keep_ties=False, pool_states=False, noise=None):
     groups, siblings = defaultdict(list), defaultdict(list)
     for row in rows:
         if row.get("suite_purpose") != "diagnosis":
@@ -105,8 +106,18 @@ def distill(rows, quality_by_experience=None, *, keep_ties=False, pool_states=Fa
                                                 for r, _, _ in items} - {None})
         conditions["single_outer"] = bool(sample.get("single_outer"))
         outcomes = defaultdict(list)
+        # Pool repeated runs of the same edit before assigning one vote per seed.
+        grouped = defaultdict(list)
         for row, _, _ in items:
-            outcomes[row["outcome"]].append(row)
+            key = (row["partition_sha256"], row.get("seed"))
+            if noise and noise > 0 and row["stage"] == "optimize_po" and None not in key:
+                grouped[key].append(row)
+            else:
+                outcomes[row["outcome"]].append(row)
+        for group in grouped.values():
+            gain = mean(sorted({r["gain"] for r in group}))
+            label = "improved" if gain > noise else "regressed" if gain < -noise else "tied"
+            outcomes[label].extend(dict(r, outcome=label) for r in group)
         directions = [label for label in ("improved", "regressed") if outcomes[label]]
         if not directions:
             if not keep_ties:

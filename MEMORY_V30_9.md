@@ -1,6 +1,6 @@
 # TrajRSI-Memory V30.9 逐轮评测
 
-基线为 trajrsi-memory-v30.5 的 14870cb，保留 1231 实验包 local_changes.patch 的候选排序、普通验证选位与内层接口 100 秒超时设置。没有修改训练轮数、早停、外层验证名额或冲突定义。
+基线为 trajrsi-memory-v30.5 的 14870cb，保留 1231 实验包 local_changes.patch 的候选排序、普通验证选位与内层接口 100 秒超时设置。默认训练轮数、早停与外层验证名额未改；新进化新增噪声内持平投票与可配置的终测轮数。
 
 ## 直接评测已有的 R0 到 R3
 
@@ -18,12 +18,28 @@ python cli.py evolve --reuse-rounds ../rsi_records_pack/1231 --data-root ../data
 ## 从空记忆开始进化
 
 ```bash
-python cli.py evolve --model MHSA --dataset geolife --data-root ../data --llm-model deepseek-flash --rounds 3 --evolve-search-turns 4 --eval-search-turns 1 --gpu-id 0 --no-final-test
+python cli.py evolve --model MHSA --dataset geolife --data-root ../data --llm-model deepseek-flash --rounds 3 --evolve-search-turns 4 --eval-search-turns 1 --final-search-turns 4 --gpu-id 0
 ```
 
 - R0 负责初始采集，随后进化三轮。每轮的记忆写完后，先评测再进入下一轮。每个进化分支默认有四次调参机会，--search-turns 是 --evolve-search-turns 的别名。
-- 每轮评测与最后的封闭终测均默认只允许一次调参，基线另计。--no-final-test 只跳过最后的封闭终测。省略此参数时，全部进化完成后使用最后的记忆执行一次独立 A/B/C 终测。--pilot 仅作短流程诊断。
+- 逐轮冻结评测默认一次调参（--eval-search-turns 1），封闭终测默认四次（--final-search-turns 4），基线另计。终测按内层验证成绩选优，并在 final/comparison.json 中报告 Best@1 至 Best@4。--no-final-test 只跳过最后的封闭终测。省略此参数时，全部进化完成后使用最后的记忆执行一次独立 A/B/C 终测。--pilot 仅作短流程诊断。
 - 新进化中断后用相同参数加 --resume 指向 Workflow 打印的目录。逐轮评测独立计费，不计入进化训练调用数。已启动封闭终测的工作流沿用原有保护。
+
+## 评测数据与训练预算
+
+MHSA 使用 train.csv 训练，val.csv 的内层部分负责早停与选参。每轮冻结后用同一批外层验证样本观察变化，评测结果不进入经验库。进化结束后冻结最后一轮记忆，终测按内层验证成绩确定每一步的胜者，使用 test.csv 评分。终测种子为 100、101、102。1231 复用模式仅生成逐轮曲线。
+
+新进化先估计相同配置跨种子的验证噪声。对同一父配置和动作按分区、种子合并，再将绝对平均收益小于等于噪声的观测计为持平。原始收益保留在 validation_gain，均值和标准误使用原始值。缺少正噪声估计时使用原有方向。已冻结的快照沿用归档的证据。
+
+### MHSA 训练预算校准
+
+在仓库根目录运行以下命令。每次选择新的输出目录，可用 --check 先核验数据和配置。
+
+```bash
+python -m traj_rsi.mhsa_calibration --suite ../rsi_records_pack/1231/1231_MHSA_v308/MHSA/rounds/round-00/suite.json --data-root ../data --output-dir ../mhsa_budget_run --gpu-id 0
+```
+
+使用默认配置、1231 普通记忆与进化记忆各自在三个终测种子中最常推荐的首步配置，配对训练种子 10、11、12。B 加宽至 64、FFN 256、学习率 0.001、批量 16，C 调学习率至 0.002。每次最多 80 个 epoch，继承原早停耐心。在同一条内层验证曲线上截取 20、40、80 个 epoch 内的最佳 Acc@5，提前停止时延用已取得的最佳成绩。results.json 给出每个种子的轮次、更新次数和训练循环耗时。summary.json 汇总三种固定配置的均值与差值。校准使用历史推荐配置，比较的是配置的收敛速度。新进化用 --comparison-max-epochs 指定选定的上限。
 
 ## 如何读结果
 

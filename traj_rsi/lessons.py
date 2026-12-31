@@ -4,7 +4,7 @@ from collections import defaultdict
 from eval_harness.suite import digest_json
 from .proposer import call_proposer_llm, extract_json_object
 from .prompt_evidence import compact_json
-from harness.experience import independent_gains
+from harness.experience import direction_vote, independent_gains
 from .writeback import consistency_failure
 
 
@@ -85,16 +85,17 @@ def pooled_actions(entries, llm_model):
             continue
         observations = [unique_observations(items) for items in by_seed.values()]
         gains = [mean(x.validation_gain for x in group) for group in observations]
+        votes = [mean(direction_vote(x) for x in group) for group in observations]
         support = [item for group in observations for item in group]
-        signs = {item.validation_gain > 0 for item in support if item.validation_gain}
-        zero_rate = sum(all(x.validation_gain == 0 for x in group) for group in observations) / len(gains)
+        signs = {direction_vote(item) > 0 for item in support if direction_vote(item)}
+        zero_rate = sum(all(direction_vote(x) == 0 for x in group) for group in observations) / len(gains)
         if zero_rate >= .8 or len(signs) > 1:
             warnings.append(dict(kind="low_gain" if zero_rate >= .8 else "conflict",
                                  scope=sample.scope.model_dump(mode="json"), conditions=conditions,
                                  changes=edits, seeds=len(gains), zero_rate=zero_rate,
                                  mean_abs_gain=mean(map(abs, gains))))
             continue
-        if len(members) < 2 or sum(g != 0 for g in gains) < 3:
+        if len(members) < 2 or sum(v != 0 for v in votes) < 3:
             continue
         directions = [dict(parameter=e["parameter"], before=e["before"],
                            direction="increase" if e["after"] > e["before"] else "decrease") for e in edits]
@@ -130,7 +131,9 @@ def general_rules(entries):
     for key, members in families.items():
         support = [item for e in members for item in e.supporting_evidence + e.counterexamples]
         support.sort(key=lambda item: item.outcome == "tied")
-        if len(members) < 2 or len({item.outcome for item in support} - {"tied"}) != 1:
+        active = [e for e in members
+                  if any(direction_vote(x) != 0 for x in e.supporting_evidence + e.counterexamples)]
+        if len(active) < 2 or len({item.outcome for item in support} - {"tied"}) != 1:
             continue
         sample, change = members[0], members[0].action["changes"][0]
         conditions = {k: v for k, v in sample.conditions.items() if k not in ("parent_config_sha256", "parent_config", "policy_version")}
@@ -145,7 +148,7 @@ def general_rules(entries):
             supporting_partitions=len({item.partition_sha256 for item in support if item.partition_sha256}),
             quality="unverified", quality_evidence=[], lesson=None,
             rule=f"This edit {support[0].outcome} validation on average across {len(members)} tested parent configurations."))
-        if consistency_failure(rule) is None and len(independent_gains(rule)) >= 3:
+        if consistency_failure(rule) is None and sum(g != 0 for g in independent_gains(rule, votes=True)) >= 3:
             yield rule.model_copy(update=dict(validation_status="corroborated", confidence="moderate"))
 
 

@@ -85,7 +85,12 @@ def digest(value):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def independent_gains(entry):
+def direction_vote(item):
+    """A noise tie retains the measured gain for statistics."""
+    return 0 if getattr(item, "outcome", None) == "tied" else item.validation_gain
+
+
+def independent_gains(entry, *, votes=False):
     groups = defaultdict(list)
     for item in unique_observations(entry.supporting_evidence):
         if not item.partition_sha256:
@@ -96,7 +101,7 @@ def independent_gains(entry):
             key = (item.partition_sha256, item.seed)
         else:
             key = item.partition_sha256
-        groups[key].append(item.validation_gain)
+        groups[key].append(direction_vote(item) if votes else item.validation_gain)
     return [mean(group) for group in groups.values()]
 
 
@@ -145,7 +150,7 @@ class DistilledExperience(CheckedModel):
         }
 
     def prompt_item(self):
-        gains = [item.validation_gain for item in self.supporting_evidence]
+        gains = [direction_vote(item) for item in self.supporting_evidence]
         retrieval = self.usage.get("_retrieval", {})
         direction = "mixed"
         if gains and not self.counterexamples:
@@ -523,7 +528,7 @@ class ExperienceMemory:
                 matched = sum(c["parameter"] in (parent_config or {}) and
                               parent_config[c["parameter"]] == c.get("before") for c in changes)
                 similarity = matched / max(1, len(changes))
-                positive = any(e.validation_gain > 0 for e in entry.supporting_evidence)
+                positive = any(direction_vote(e) > 0 for e in entry.supporting_evidence)
                 related = bool(names & latest)
                 novel = bool(names - tried)
                 if trigger == "initial":

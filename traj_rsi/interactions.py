@@ -4,7 +4,7 @@ from math import sqrt
 from statistics import mean, stdev
 
 from eval_harness.suite import digest_json
-from harness.experience import DistilledExperience, RuleEvidence
+from harness.experience import DistilledExperience, RuleEvidence, direction_vote
 from .memory_selector import CRITICAL, round_tests
 
 # Reserve a stricter 2.5% nominal level for the additional local recovery path.
@@ -360,8 +360,9 @@ def active_rules(trials, exact, live, usage_by_id=None):
         ekey = _changes_key(changes)
         phash = digest_json(parent)
         for obs in item.supporting_evidence + item.counterexamples:
-            if obs.validation_gain:
-                positive = obs.validation_gain > 0
+            vote = direction_vote(obs)
+            if vote:
+                positive = vote > 0
                 obs_by_action.setdefault(akey, []).append((_obs_id(obs), positive))
                 parents_by_edit_sign.setdefault((ekey, positive), set()).add(phash)
 

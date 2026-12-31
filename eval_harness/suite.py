@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from harness.profile import CATALOG_PATH, SKILL
 from harness.schemas import CheckedModel, FixedPartition
@@ -19,15 +19,23 @@ class EvaluationCase(CheckedModel):
 
 
 class Budget(CheckedModel):
-    sample_users: Optional[int] = Field(default=None, ge=1, exclude_if=lambda v: v is None)
-    sample_sequences: Optional[int] = Field(default=None, ge=1, exclude_if=lambda v: v is None)
+    sample_users: Optional[int] = Field(default=None, ge=1)
+    sample_sequences: Optional[int] = Field(default=None, ge=1)
     epochs: int = Field(ge=1)
-    fixed_optimizer_updates: Optional[int] = Field(default=None, strict=True, ge=1, exclude_if=lambda v: v is None)
-    early_stopping_patience: Optional[int] = Field(default=None, ge=1, exclude_if=lambda v: v is None)
+    fixed_optimizer_updates: Optional[int] = Field(default=None, strict=True, ge=1)
+    early_stopping_patience: Optional[int] = Field(default=None, ge=1)
     stage_turns: int = Field(ge=1, le=20)
     timeout_seconds: Optional[int] = Field(ge=1)
     total_seconds: Optional[int] = Field(ge=1)
     threads: int = Field(ge=1)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        for field in ("sample_users", "sample_sequences", "fixed_optimizer_updates", "early_stopping_patience"):
+            if data.get(field) is None:
+                data.pop(field, None)
+        return data
 
 
 class Suite(CheckedModel):
@@ -45,8 +53,15 @@ class Suite(CheckedModel):
     llm_tool_mode: Literal["auto", "native", "text"]
     llm_extra_body: Dict[str, Any]
     budget: Budget
-    screen_turns: Optional[int] = Field(default=None, ge=1, le=20, exclude_if=lambda v: v is None)
+    screen_turns: Optional[int] = Field(default=None, ge=1, le=20)
     cases: List[EvaluationCase] = Field(min_length=1)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if data.get("screen_turns") is None:
+            data.pop("screen_turns", None)
+        return data
 
     @model_validator(mode="after")
     def check_cases(self):

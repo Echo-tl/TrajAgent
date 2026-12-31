@@ -1,5 +1,6 @@
 """Next-location prediction training with the lightweight MHSA (TRC 2023) architecture."""
 import sys
+from time import perf_counter
 from pathlib import Path
 
 import numpy as np
@@ -191,6 +192,8 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     # Cycling the loader reshuffles between complete passes, including when the budget exceeds epochs.
     best_step = 0
     validation_steps = []
+    started = perf_counter()
+    elapsed = []
     if target_updates is None:
         milestones = [i * len(train_loader) for i in range(1, epochs + 1)]
     else:
@@ -220,6 +223,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         scheduler.step(metrics["Acc@5"])
         history.append(metrics)
         validation_steps.append(optimizer_steps)
+        elapsed.append(perf_counter() - started)
         if metrics["Acc@5"] > best_score:
             best_score = metrics["Acc@5"]
             best_epoch = (optimizer_steps - 1) // len(train_loader)
@@ -264,6 +268,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             "epochs_run": (optimizer_steps + len(train_loader) - 1) // len(train_loader),
             "epochs_budgeted": epochs if target_updates is None else (target_updates + len(train_loader) - 1) // len(train_loader),
             "validation_steps": validation_steps,
+            "elapsed_seconds_by_check": elapsed,
             "best_optimizer_step": best_step,
             "steps_per_epoch": len(train_loader),
             "optimizer_steps": optimizer_steps,

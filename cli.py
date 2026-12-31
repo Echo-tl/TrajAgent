@@ -84,8 +84,10 @@ def main(argv=None):
                         help="MHSA control: exact optimizer updates per trial, including baseline and final arms.")
     evolve.add_argument("--reuse-rounds", type=Path, help="Evaluate frozen round-XX catalogs only (1231, MHSA or rounds directory).")
     evolve.add_argument("--check-rounds", action="store_true", help="Validate --reuse-rounds offline without training.")
+    evolve.add_argument("--final-search-turns", type=int, choices=range(1, 21), default=4,
+                        help="PO turns per sealed final case after evolution (default 4).")
     evolve.add_argument("--eval-search-turns", type=int, choices=range(1, 21), default=1,
-                        help="PO turns for frozen validation and sealed final (default 1).")
+                        help="PO turns for per-round frozen validation (default 1).")
     evolve.add_argument("--search-turns", "--evolve-search-turns", type=int, choices=range(1, 21),
                         help="Evolution PO turns per case for sequence models and MulT-TTE (default 4).")
     evolve.add_argument("--comparison-max-epochs", type=int,

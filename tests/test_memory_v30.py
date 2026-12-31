@@ -240,7 +240,7 @@ def test_three_arms(tmp_path, monkeypatch, turns):
     for arm in summary["arms"].values():
         curve = arm["search_curve"]
         assert len(curve["by_seed"]) == 3
-        assert set(curve["stats"]) == {"Best@1"}
+        assert {f"Best@{k}" for k in range(1, 5)} <= set(curve["stats"])
     frozen = json.loads((workflow.parent / "frozen_eval/curve.json").read_bytes())
     assert frozen["turns"] == 1 and len(frozen["rounds"]) == 3
     assert frozen["seeds"] == [20000, 20001, 20002]

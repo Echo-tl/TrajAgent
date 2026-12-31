@@ -5,7 +5,7 @@ from statistics import mean, stdev
 from collections import defaultdict
 
 from eval_harness.suite import digest_json
-from harness.experience import independent_gains
+from harness.experience import direction_vote, independent_gains
 from harness.llm_provider import append_llm_call, text_protocol
 from harness.token_budget import estimate
 
@@ -40,7 +40,8 @@ source. split_scope retests an extension and keeps only its supported region if 
 Prioritize genuine conflicts (both signs clearly above noise), negative actions worth warning against,
 repeatedly deferred promotions/extensions (check previous.deferred_count) and uncertain
 transfer boundaries. Avoid replicating clear, stable gains. Negative-only promote_local
-means verify a warning. Cite each observed sign. Consider recent observations, usage, uncertainty and prior verification before ranking.
+means verify a warning. Use vote for sign (zero means tied within noise), gain for magnitude.
+Cite each observed sign. Consider recent observations, usage, uncertainty and prior verification before ranking.
 Compare related records for the identical edit across parent configurations. Use delta
 to identify possible moderators, including negative contexts. Prefer controlled single
 differences. In reason state the hypothesized condition and cite related IDs when available.
@@ -102,7 +103,7 @@ def diagnose(entries, rows, previous, legal, recent_seeds=(), *, noise=None, pri
             continue
         gains = independent_gains(entry)
         observations = entry.supporting_evidence + entry.counterexamples
-        if not gains or not any(e.validation_gain != 0 for e in observations):
+        if not gains or not any(direction_vote(e) != 0 for e in observations):
             continue
         before = {c["parameter"]: c["before"] for c in changes}
         after = {c["parameter"]: c["after"] for c in changes}
@@ -144,15 +145,17 @@ def diagnose(entries, rows, previous, legal, recent_seeds=(), *, noise=None, pri
                       and all(p[k] == v for k, v in before.items()) and legal(p) and legal({**p, **after})]
         related = []
         adverse = set()
+        adverse_ids = set()
         for peer, config, stats in groups[edit_key(entry)]:
             if peer is entry or config.keys() != origin.keys():
                 continue
             delta = {k: v for k, v in config.items() if origin[k] != v}
-            if peer.counterexamples or stats["worst"] < 0:
+            if peer.counterexamples or any(direction_vote(e) < 0 for e in peer.supporting_evidence):
                 adverse.add(digest_json(config))
+                adverse_ids.add(peer.experience_id)
             related.append(dict(id=peer.experience_id, delta=delta, stability=stats,
                                 negatives=len(peer.counterexamples)))
-        related.sort(key=lambda r: (not (r["negatives"] or r["stability"]["worst"] < 0),
+        related.sort(key=lambda r: (r["id"] not in adverse_ids,
                                     len(r["delta"]), r["id"]))
         candidates = [p for p in candidates if digest_json(p) not in adverse]
         candidates.sort(key=lambda p: (p not in old.get("parents", []),
@@ -167,12 +170,12 @@ def diagnose(entries, rows, previous, legal, recent_seeds=(), *, noise=None, pri
             options["promote_local"] = ["source"]
         elif not old.get("last_trial") and not (prioritize and clear):
             options["replicate"] = ["source"]
-        if grade != "C" and not entry.counterexamples and any(g > 0 for g in gains):
+        if grade != "C" and not entry.counterexamples and any(direction_vote(e) > 0 for e in observations):
             if prioritize and clear:
                 # Prefer boundaries over easy replications of a large local effect.
                 candidates = [p for p in candidates if not any(
                     r["delta"] == {k:v for k,v in p.items() if origin[k] != v}
-                    and r["stability"]["wins"] >= 3 and r["stability"]["worst"] > 0 for r in related)]
+                    and r["stability"]["wins"] >= 3 and r["id"] not in adverse_ids for r in related)]
             for i, parent in enumerate(candidates[:3]):
                 if conflict and parent not in old.get("parents", []):
                     continue
@@ -187,15 +190,15 @@ def diagnose(entries, rows, previous, legal, recent_seeds=(), *, noise=None, pri
         options = {op: keys for op, keys in options.items() if keys}
         if not options:
             continue
-        observations.sort(key=lambda e: (e.validation_gain < 0, e.seed in recent_seeds,
+        observations.sort(key=lambda e: (direction_vote(e) < 0, e.seed in recent_seeds,
                                          abs(e.validation_gain)), reverse=True)
         examples = observations[:6]
-        if any(e.validation_gain > 0 for e in observations) and not any(e.validation_gain > 0 for e in examples):
-            examples[-1] = next(e for e in observations if e.validation_gain > 0)
-        evidence = {f"{e.run_id}/{e.step_id}": dict(seed=e.seed, gain=e.validation_gain,
+        if any(direction_vote(e) > 0 for e in observations) and not any(direction_vote(e) > 0 for e in examples):
+            examples[-1] = next(e for e in observations if direction_vote(e) > 0)
+        evidence = {f"{e.run_id}/{e.step_id}": dict(seed=e.seed, gain=e.validation_gain, vote=direction_vote(e),
                     recent=e.seed in recent_seeds) for e in examples}
         cards.append(dict(id=entry.experience_id, grade=grade, conflict=conflict,
-            clear_source=clear, warning_only=not any(e.validation_gain > 0 for e in observations),
+            clear_source=clear, warning_only=not any(direction_vote(e) > 0 for e in observations),
             options=options, targets=targets, changes=changes, evidence=evidence,
             stability=stability(signed_gains(entry)), related=related[:6], related_total=len(related),
             target_deltas={label: {k: v for k, v in p.items() if origin[k] != v}

@@ -11,6 +11,45 @@ from traj_rsi.distill import distill
 from test_memory_v30 import observations
 
 
+@pytest.mark.parametrize("last, conflict", [(-.004, False), (-.01, False), (-.04, True)])
+def test_noise_votes_keep_raw_gains(last, conflict):
+    from traj_rsi.writeback import gate
+    from traj_rsi.memory_proposer import diagnose
+    rows = observations()
+    rows[-1].update(gain=last, outcome="regressed")
+    entry, = distill(rows, keep_ties=True, noise=.01)
+    live, _ = gate([entry], llm_model="test", noise=.01)
+    assert bool(live) != conflict
+    assert bool(entry.counterexamples) == conflict
+    assert sorted(e.validation_gain for e in entry.supporting_evidence + entry.counterexamples) == [last, .05, .05]
+    assert entry.support_statistics()["mean_support_gain"] == pytest.approx(.05 if conflict else (.1+last)/3)
+    cards = diagnose([entry], rows, {}, lambda config: True, noise=.01, prioritize=True)
+    assert any(c["conflict"] for c in cards) == conflict
+    if live:
+        assert entry.prompt_item()["direction"] == "positive"
+        assert entry.evidence_grade == "B"
+
+
+def test_noise_does_not_create_support():
+    from traj_rsi.writeback import gate
+    rows = observations()
+    rows[1].update(gain=.004)
+    rows[2].update(gain=-.004, outcome="regressed")
+    rule, = distill(rows, keep_ties=True, noise=.01)
+    assert not gate([rule], llm_model="test", noise=.01)[0]
+    assert distill(rows, keep_ties=True, noise=None)[0].counterexamples
+
+
+def test_calibration_uses_prefix_best_and_early_stop():
+    from traj_rsi.mhsa_calibration import checkpoints
+    info = dict(history=[{"Acc@5": i/100} for i in range(24)],
+                validation_steps=list(range(1, 25)), elapsed_seconds_by_check=list(range(1, 25)),
+                early_stopped=True)
+    first, middle, last = checkpoints(info)
+    assert first["best_epoch"] == 20 and not first["early_stopped"]
+    assert middle["optimizer_steps"] == last["epochs_run"] == 24 and last["early_stopped"]
+
+
 def test_ranking_and_cross_state_prompt():
     rows = observations()
     entry, = distill(rows)
@@ -218,3 +257,127 @@ def test_material_conflict_filtering_and_interaction_ranking():
     ranked2 = interactions.candidates(exact, {"t1": {"pair": ["drop", "lr"]}}, lambda c: True,
                                       tunable, noise=.005, rows=all_rows)
     assert {ranked2[0]["A"], ranked2[0]["B"]} == {"width", "lr"}
+
+
+def test_noise_tied_observations_consistent_downstream(tmp_path):
+    from traj_rsi import interactions
+    from traj_rsi.lessons import general_rules
+    from traj_rsi.memory_proposer import diagnose
+    from traj_rsi.trajectory_memory import TrajectoryMemory
+    from traj_rsi.writeback import gate
+
+    # 1. Peer with [+0.05, +0.05, -0.004(tied)] must NOT block extend_scope as adverse,
+    #    and a negative warning [-0.05, -0.05, +0.004(tied)] must NOT get extend_scope or rank as positive.
+    other = {"width": 32, "lr": .005}
+    base_rows = observations()
+    peer_rows = [dict(r, run_id=f"p{i}", seed=20 + i, parent_config=other, parent_config_sha256=digest_json(other))
+                 for i, r in enumerate(observations())]
+    peer_rows[-1].update(gain=-.004, outcome="regressed")
+    warn_rows = [dict(r, run_id=f"w{i}", seed=30 + i, gain=-.05, outcome="regressed",
+                      effective_changes=[dict(parameter="width", before=32, after=16)])
+                 for i, r in enumerate(observations())]
+    warn_rows[-1].update(gain=.004, outcome="improved")
+    entries = distill(base_rows + peer_rows + warn_rows, keep_ties=True, noise=.01)
+    gate(entries, llm_model="test", noise=.01)
+    by_key = {(e.conditions["parent_config"]["lr"], e.action["changes"][0]["after"]): e for e in entries}
+    base_entry = by_key[(.001, 64)]
+    warn_entry = by_key[(.001, 16)]
+    cards = {c["id"]: c for c in diagnose(entries, base_rows + peer_rows + warn_rows, {}, lambda c: True, noise=.01)}
+    assert "extend_scope" in cards[base_entry.experience_id]["options"]
+    assert other in cards[base_entry.experience_id]["targets"].values()
+    assert "extend_scope" not in cards[warn_entry.experience_id]["options"]
+    assert cards[warn_entry.experience_id]["warning_only"] is True
+
+    # 2. Retrieval relevance must not classify a negative warning with a +0.004 noise tie as positive.
+    store = ExperienceMemory()
+    store.distilled = [warn_entry, base_entry]
+    memory = SimpleNamespace(**base_entry.scope.model_dump(), metric_name="score",
+        stage=Stage.OPTIMIZE_PO, problem_type="continue", parent_augmentation=None,
+        turn=1, consecutive_non_improvements=0, last_error_type=None,
+        repeated_action=False, attempts=[], last_action=None)
+    hits = store.retrieve(memory, triggers=[], parent_config=base_rows[0]["parent_config"])
+    assert hits[0].experience_id == base_entry.experience_id
+
+    # 3. Interaction active_rules must not be killed or excluded by a post-verification noise tie (-0.004).
+    inter_rule = interactions._make_rule(
+        "inter-1", base_rows[0]["parent_config"], {"width": 64, "lr": .001},
+        base_entry.action["changes"],
+        [dict(seed=s, parent=.4, child=.5, gain=.1) for s in (3000, 3001, 3002)],
+        base_entry, 1, "verified interaction", dict(interaction_id="i1", interaction_condition={"lr": .001}))
+    trials = {"i1": dict(known_obs=[], rules=[inter_rule])}
+    tie_obs_row = dict(base_rows[0], run_id="post-tie", seed=99, gain=-.004, outcome="regressed")
+    exact_with_tie = distill(base_rows + [tie_obs_row] + peer_rows, keep_ties=True, noise=.01)
+    active = interactions.active_rules(trials, exact_with_tie, [])
+    assert len(active) == 1 and active[0].experience_id == "inter-1"
+    assert digest_json(other) not in active[0].usage["interaction_exclusions"]
+    # Real contrary observation (-0.05) still withholds the interaction rule.
+    real_neg_row = dict(base_rows[0], run_id="post-neg", seed=100, gain=-.05, outcome="regressed")
+    exact_with_neg = distill(base_rows + [real_neg_row], keep_ties=True, noise=.01)
+    assert not interactions.active_rules(trials, exact_with_neg, [])
+
+    # 4. Positive rule with a -0.004 noise tie must still trigger positive_suspended on repeated online losses,
+    #    and a noise-tied +0.004 fresh observation must not clear suspension.
+    import json, sqlite3
+    peer_entry = by_key[(.005, 64)]
+    tm = TrajectoryMemory.__new__(TrajectoryMemory)
+    tm.path, tm.scope = tmp_path / "traj.sqlite3", "study"
+    with sqlite3.connect(tm.path) as db:
+        db.execute("CREATE TABLE trajectories(scope,run,steps,partition,seed,role,paired_gain)")
+        for seed in (40, 41, 42):
+            links = [dict(experience_id=peer_entry.experience_id, agent_cited=True, action_matches=True,
+                          experience_type="positive", feedback="adopted_regressed")]
+            steps = [dict(stage="optimize_po", turn=1, gain=-.05, experience_feedback=links)]
+            db.execute("INSERT INTO trajectories VALUES (?,?,?,?,?,?,?)",
+                       ("study", f"run-{seed}", json.dumps(steps), "one", seed, "normal", None))
+        for seed in (50, 51):
+            db.execute("INSERT INTO trajectories VALUES (?,?,?,?,?,?,?)",
+                       ("study", f"fresh-{seed}", json.dumps([]), "one", seed, "normal", None))
+        db.commit()
+    usage = tm.experience_usage(update_reliability=True, catalog=[peer_entry])
+    assert usage[peer_entry.experience_id]["positive_suspended"] is True
+    # Adding two fresh noise-tied (+0.004) observations must NOT rescue suspension.
+    fresh_ties = [peer_entry.supporting_evidence[-1].model_copy(
+        update=dict(run_id=f"fresh-{seed}", seed=seed, validation_gain=.004, outcome="tied"))
+        for seed in (50, 51)]
+    peer_with_ties = peer_entry.model_copy(
+        update=dict(supporting_evidence=peer_entry.supporting_evidence + fresh_ties))
+    assert tm.experience_usage(update_reliability=True, catalog=[peer_with_ties])[
+        peer_entry.experience_id]["positive_suspended"] is True
+
+    # 5. general_rules must not count a noise-tied parent as independent cross-parent support.
+    one_tie_peer = [dict(peer_rows[-1], run_id="only-tie", seed=55)]
+    partial = distill(base_rows[:2] + one_tie_peer, keep_ties=True, noise=.01)
+    assert not list(general_rules(partial))
+
+
+def test_pydantic_2x_serialization_matches_without_exclude_if(tmp_path):
+    import json
+    from harness.schemas import OptimizerPolicy, RunConfig
+
+    suite = Suite(suite_id="MHSA-diagnosis-v2", purpose="diagnosis", mode="po",
+        task="z", dataset="x", city="y", model="MHSA", metric_name="score",
+        higher_is_better=True, data_sha256="a"*64, llm_model="test", llm_tool_mode="auto",
+        llm_extra_body={},
+        budget=dict(epochs=20, early_stopping_patience=5, stage_turns=4,
+                    threads=4, timeout_seconds=None, total_seconds=None),
+        cases=[dict(case_id="c0", seed=10, partition=dict(user_ids=[1], sha256=digest_json([1])))])
+    dumped = suite.model_dump(mode="json")
+    assert "screen_turns" not in dumped
+    assert set(dumped["budget"]) == {"epochs", "early_stopping_patience", "stage_turns",
+                                     "timeout_seconds", "total_seconds", "threads"}
+    assert dumped["budget"]["timeout_seconds"] is None
+    assert suite.budget.model_dump(include={"epochs", "early_stopping_patience", "fixed_optimizer_updates",
+                                            "sample_users", "sample_sequences", "threads"}) == {
+        "epochs": 20, "early_stopping_patience": 5, "threads": 4}
+    assert suite.model_dump_json() == json.dumps(dumped, separators=(",", ":")) or json.loads(suite.model_dump_json()) == dumped
+    assert "recent_trials_window" not in OptimizerPolicy(policy_version="H0").model_dump(mode="json")
+    assert OptimizerPolicy(policy_version="H0", recent_trials_window=3).model_dump(mode="json")["recent_trials_window"] == 3
+    rc = RunConfig(python=tmp_path / "py", formatted_input=tmp_path / "a.csv", runs_dir=tmp_path / "runs")
+    rc_dumped = rc.model_dump(mode="json")
+    for key in ("calibration", "early_stopping_patience", "fixed_optimizer_updates", "sequence_outer_validation"):
+        assert key not in rc_dumped
+    rc_on = RunConfig(python=tmp_path / "py", formatted_input=tmp_path / "a.csv", runs_dir=tmp_path / "runs",
+                      calibration=True, early_stopping_patience=5, fixed_optimizer_updates=10, sequence_outer_validation=True)
+    rc_on_dumped = rc_on.model_dump(mode="json")
+    assert rc_on_dumped["calibration"] is True and rc_on_dumped["sequence_outer_validation"] is True
+    assert rc_on_dumped["early_stopping_patience"] == 5 and rc_on_dumped["fixed_optimizer_updates"] == 10

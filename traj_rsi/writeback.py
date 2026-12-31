@@ -11,7 +11,7 @@ from statistics import mean, median, stdev
 import json
 from pathlib import Path
 
-from harness.experience import DistilledExperience, independent_gains, unique_observations
+from harness.experience import DistilledExperience, direction_vote, independent_gains, unique_observations
 from harness.state import write_json
 
 GATED_STATUS = "gated_online"
@@ -21,20 +21,20 @@ QUALITY_LABELS = ("helpful", "neutral", "harmful", "unverified")
 def evidence_passes(entry, min_mean_abs_gain):
     """Evidence-based admission for rules whose retrieval quality has not been measured.
 
-    Requires no counterexamples, one consistent direction, and a mean absolute validation
+    Requires no counterexamples, one consistent direction outside noise, and a mean absolute validation
     change of at least ``min_mean_abs_gain`` across the supporting observations.
     """
     gains = [item.validation_gain for item in entry.supporting_evidence]
     if not gains or entry.counterexamples:
         return False
-    nonzero = [gain for gain in gains if gain != 0]
+    nonzero = [direction_vote(item) for item in entry.supporting_evidence if direction_vote(item)]
     if not nonzero or not (all(g > 0 for g in nonzero) or all(g < 0 for g in nonzero)):
         return False
     return abs(sum(gains) / len(gains)) >= min_mean_abs_gain
 
 
 def consistency_failure(entry):
-    gains = independent_gains(entry)
+    gains = independent_gains(entry, votes=True)
     if sum(gain != 0 for gain in gains) < 2:
         return "Fewer than two independent seeds or partitions."
     if entry.counterexamples or not evidence_passes(entry, 0):
@@ -45,7 +45,7 @@ def consistency_failure(entry):
 def admitted_grade(entry):
     """Only called after independent support and sign consistency have passed."""
     gains = independent_gains(entry)
-    votes = sum(g != 0 for g in gains)
+    votes = sum(g != 0 for g in independent_gains(entry, votes=True))
     stats = entry.support_statistics()
     if (votes >= 3 and votes / len(gains) >= 0.8
             and abs(stats["mean_support_gain"]) > stats["standard_error"]):

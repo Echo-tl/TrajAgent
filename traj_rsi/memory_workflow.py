@@ -27,9 +27,9 @@ from .writeback import gate, validation_noise, write_gated
 
 def update(archive, previous, folder, index, probe, reserved, provider, recent_seeds):
     rows = list(archive.experience_rows())
-    exact = distill(rows, keep_ties=True, pool_states=True)
-    base = [*exact, *directional_rules(exact), *general_rules(exact)]
     noise = validation_noise(rows)
+    exact = distill(rows, keep_ties=True, pool_states=True, noise=noise)
+    base = [*exact, *directional_rules(exact), *general_rules(exact)]
     model = archive.suite.llm_model
     # Both arms see identical observations. B has no feedback, certification or trial labels.
     baseline, rejected = gate(base, llm_model=model, noise=noise)
@@ -266,7 +266,7 @@ def run_workflow(args):
         raise ValueError(result.model_dump_json())
     suite, _, final = suite_builder.prepare_suites(args, result.selection)
     if not args.pilot:
-        final = frozen_rounds.with_turns(final, args.eval_search_turns)
+        final = frozen_rounds.with_turns(final, getattr(args, "final_search_turns", 4))
     if (suite.mode != "po" or not (sequence.nested_validation(suite) or suite.model == "MulT-TTE")
             or suite.purpose != "diagnosis" or final.purpose != "final_test"
             or {c.seed for c in suite.cases} & {c.seed for c in final.cases}):
@@ -292,7 +292,8 @@ def run_workflow(args):
     root = Path(__file__).resolve().parents[1]
     workflow_hash = digest_json({str(p.relative_to(root).as_posix()): digest_json(p.read_text("utf8"))
                                  for sub in ("traj_rsi", "eval_harness") for p in (root / sub).glob("*.py")})
-    identity = dict(memory_version="30.9", paired_alpha=0.05, source=harness_source(), workflow_hash=workflow_hash,
+    identity = dict(memory_version="30.9", eval_search_turns=args.eval_search_turns,
+        paired_alpha=0.05, source=harness_source(), workflow_hash=workflow_hash,
         device=args.gpu_id, pilot=args.pilot,
         endpoint_hash=digest_json(provider.base_url), max_probes=MAX_PROBES, rounds=rounds,
         proposer_input_target=budgets["proposer_input_target"], max_proposals=MAX_REQUESTS,

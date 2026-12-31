@@ -2,7 +2,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Annotated, Union, Any, Dict, Literal, Optional, Tuple
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, model_serializer, model_validator
 
 
 class CheckedModel(BaseModel):
@@ -290,9 +290,16 @@ class OptimizerPolicy(CheckedModel):
     include_parent_config: Literal[True] = Field(default=True, frozen=True)
     include_previous_overrides: bool = False
     # Read old policy snapshots without exposing a window in new policies.
-    recent_trials_window: Optional[int] = Field(default=None, ge=1, le=10, exclude_if=lambda v: v is None)
+    recent_trials_window: Optional[int] = Field(default=None, ge=1, le=10)
     # Orchestration & experience memory
     po_parent_mode: Literal["fixed_baseline", "best_overall"] = "best_overall"
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if data.get("recent_trials_window") is None:
+            data.pop("recent_trials_window", None)
+        return data
 
     @model_validator(mode="after")
     def check_da_operator_set(self):
@@ -307,9 +314,9 @@ class RunConfig(CheckedModel):
     formatted_input: Path
     runs_dir: Path
     epochs: int = Field(default=1, ge=1)
-    calibration: bool = Field(default=False, exclude_if=lambda v: not v)
-    early_stopping_patience: Optional[int] = Field(default=None, ge=1, exclude_if=lambda v: v is None)
-    fixed_optimizer_updates: Optional[int] = Field(default=None, strict=True, ge=1, exclude_if=lambda v: v is None)
+    calibration: bool = False
+    early_stopping_patience: Optional[int] = Field(default=None, ge=1)
+    fixed_optimizer_updates: Optional[int] = Field(default=None, strict=True, ge=1)
     seed: int = Field(default=0, ge=0, le=2**32 - 1)
     gpu_id: Optional[int] = Field(default=None, ge=0)
     timeout_seconds: Optional[int] = Field(default=1800, ge=1)
@@ -318,7 +325,7 @@ class RunConfig(CheckedModel):
     sample_sequences: Optional[int] = Field(default=None, ge=1)
     sample_users: Optional[int] = Field(default=None, ge=1)
     fixed_partition: Optional[FixedPartition] = None
-    sequence_outer_validation: bool = Field(default=False, exclude_if=lambda v: not v)
+    sequence_outer_validation: bool = False
     threads: int = Field(default=4, ge=1)
     experience_runs: Tuple[Path, ...] = ()
     experience_retrieval: bool = True
@@ -331,6 +338,17 @@ class RunConfig(CheckedModel):
     save_weights: bool = False
     evaluation_id: Optional[str] = None
     evaluation_purpose: Optional[Literal["diagnosis", "policy_selection", "post_release", "final_test"]] = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        for field in ("early_stopping_patience", "fixed_optimizer_updates"):
+            if data.get(field) is None:
+                data.pop(field, None)
+        for field in ("calibration", "sequence_outer_validation"):
+            if not data.get(field):
+                data.pop(field, None)
+        return data
 
 
 class CropArgs(CheckedModel):

@@ -2,7 +2,7 @@
 from math import isfinite, sqrt
 from statistics import mean, stdev
 from eval_harness.suite import digest_json
-from harness.experience import independent_gains
+from harness.experience import direction_vote, independent_gains
 from .memory_proposer import FIELDS, PRIORITIES, edit_key, review_lane, evidence_signature
 
 MAX_PROBES = 3
@@ -55,7 +55,7 @@ def prescreen(requests, cards, entries, legal, *, limit=MAX_PROBES, excluded_pai
     by_id = {e.experience_id: e.require_diagnosis() for e in entries}
     adverse = {(edit_key(e), digest_json(e.conditions["parent_config"])) for e in entries
                if e.conditions.get("parent_config") and e.action.get("changes") and
-               (e.counterexamples or any(x.validation_gain < 0 for x in e.supporting_evidence))}
+               (e.counterexamples or any(direction_vote(x) < 0 for x in e.supporting_evidence))}
     shown = {c["id"]: c for c in cards}
     audit, pool = [], []
     for rank, req in enumerate(requests):
@@ -79,8 +79,8 @@ def prescreen(requests, cards, entries, legal, *, limit=MAX_PROBES, excluded_pai
                 not all(isinstance(ref, str) and ref in card["evidence"] for ref in refs)):
             check["reason"] = "unlinked_evidence"
             continue
-        negative = {k for k, e in card["evidence"].items() if e["gain"] < 0}
-        positive = {k for k, e in card["evidence"].items() if e["gain"] > 0}
+        negative = {k for k, e in card["evidence"].items() if e.get("vote", e["gain"]) < 0}
+        positive = {k for k, e in card["evidence"].items() if e.get("vote", e["gain"]) > 0}
         if (negative and not negative.intersection(refs)) or (positive and not positive.intersection(refs)):
             check["reason"] = "missing_support_or_counterexample"
             continue
@@ -166,14 +166,14 @@ def decide(entries, previous, plans, results, noise, index, *, external_tests=No
     opposite = set()
     for item in entries:
         if item.action.get("changes") and item.conditions.get("parent_config") and (item.counterexamples or any(
-                e.validation_gain < 0 for e in item.supporting_evidence)):
+                direction_vote(e) < 0 for e in item.supporting_evidence)):
             opposite.add((edit_key(item), digest_json(item.conditions["parent_config"])))
     for entry in entries:
         eid = entry.experience_id
         old = previous.get(eid, {})
         original = entry.conditions.get("parent_config")
         exact = bool(original and entry.action.get("changes"))
-        positive = any(e.validation_gain > 0 for e in entry.supporting_evidence + entry.counterexamples)
+        positive = any(direction_vote(e) > 0 for e in entry.supporting_evidence + entry.counterexamples)
         grade = "C" if entry.evidence_grade == "C" else "B"
         parents = [original] if exact else []
         reason = "history_only"
@@ -365,13 +365,13 @@ def decide(entries, previous, plans, results, noise, index, *, external_tests=No
         if (changes and not item.usage.get("verified_direction") and not item.usage.get("scope_restricted")
                 and not item.usage.get("generalization", {}).get("local_only")):
             key = edit_key(item)
-            beneficial = any(e.validation_gain > 0 for e in item.supporting_evidence)
+            beneficial = any(direction_vote(e) > 0 for e in item.supporting_evidence)
             excluded = {h for action, h in opposite if action == key} if beneficial else set()
             excluded.update(history[item.experience_id].get("excluded_targets", []))
             for peer in entries:
                 if not peer.action.get("changes") or not peer.conditions.get("parent_config") or edit_key(peer) != key:
                     continue
-                contrary = not beneficial and any(e.validation_gain > 0 for e in
+                contrary = not beneficial and any(direction_vote(e) > 0 for e in
                                                   peer.supporting_evidence + peer.counterexamples)
                 if contrary or history.get(peer.experience_id, {}).get("source_reversed"):
                     excluded.add(digest_json(peer.conditions["parent_config"]))
