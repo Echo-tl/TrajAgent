@@ -68,25 +68,25 @@ conditional diffusion sample per next event. MAE measures event gaps in source t
 See [the smoke runs](docs/sequence_smoke.json) for example outputs. The sample runs check
 execution only and do not estimate model quality.
 
-### TrajRSI-Memory V30.9
+### TrajRSI-Memory V30.10
 
-See [V30.9 逐轮评测与快照复用](MEMORY_V30_9.md). The evolve command uses a fixed PO agent
-with recursive memory updates. Each study starts with an empty cross-run catalog.
-Set the OpenAI-compatible endpoint and credentials in your environment.
-The endpoint receives model instructions, route metadata, diagnostic evidence and optimization feedback.
+See [V30.10 experiment design and budget](MEMORY_V30_10.md) and
+[archived V30.9 snapshot replay](MEMORY_V30_9.md). Set the OpenAI-compatible
+endpoint and credentials in your environment. The endpoint receives instructions,
+task metadata, diagnostic evidence and optimization feedback.
 
 ```bash
 python cli.py evolve --model MHSA --dataset geolife --mode po --data-root ../data --llm-model YOUR_MODEL --rounds 3
 ```
 
-The initial search uses three opening branches and later rounds use two, sharing
-the baseline within each seed. The proposer sees eligible evidence summaries up
-to the input token budget. Each round selects up to three exact edits for fresh paired trials on the diagnosis
-partition. Every round freezes both catalogs for one-turn validation on fixed seeds.
-The frozen A/B/C evaluation runs independent searches for the fixed
-agent, incremental distillation and recursive memory. Results are in
-`eval_runs/workflows/memory-v30.9/<id>/final/comparison.json`. Use `--pilot` for a
-short run without sealed evaluation. Use `--no-final-test` to defer formal evaluation.
+A has no memory. B and C start from the same R0 records and use separate
+histories thereafter. B stores all measured edits. C uses a model-designed
+experiment panel and gated updates. The sealed evaluation also includes BG, which
+applies offline gating and rule induction to B's records without additional evolution.
+Per-round A/B/C diagnostics use one turn by default.
+The sealed four-turn comparison is in
+`eval_runs/workflows/memory-v30.10/<id>/final/comparison.json`.
+Use `--pilot` for a short run or `--no-final-test` to defer sealed evaluation.
 
 ### Fixed-task Harness evaluation
 

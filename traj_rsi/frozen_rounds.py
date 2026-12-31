@@ -33,8 +33,8 @@ def diagnostic_suite(source, turns):
 def catalogs(folder, suite):
     paths = {"B": folder / "distilled.json", "C": folder / "evolved.json"}
     protocol = suite.training_protocol()
-    for path in paths.values():
-        for entry in read_gated(path):
+    for arm, path in paths.items():
+        for entry in read_gated(path, allow_basic=arm == "B" or folder.name == "round-00"):
             scope = entry.scope
             if (entry.conditions.get("protocol_sha256") != protocol or
                     (scope.task, scope.dataset, scope.model, scope.city, scope.metric, scope.higher_is_better)
@@ -124,7 +124,7 @@ def evaluate_round(args, source, folder, output, index):
     row = dict(round=index, arms=result, paired_gains=gains, reused_A=index > 0)
     write_json(target / folder.name / "comparison.json", row)
     rows = [read_json(target / f"round-{i:02d}" / "comparison.json") for i in range(index + 1)]
-    write_json(target / "curve.json", dict(memory_version="30.9", metric=suite.metric_name,
+    write_json(target / "curve.json", dict(memory_version="30.10", metric=suite.metric_name,
         higher_is_better=suite.higher_is_better, split="shared_outer_validation", seeds=SEEDS,
         turns=suite.budget.stage_turns, rounds=rows))
     print("Frozen validation", index, {k: v["mean"] for k, v in result.items()}, flush=True)
@@ -162,12 +162,12 @@ def replay(args):
     if not args.data_root or not args.llm_base_url:
         raise ValueError("Provide --data-root and --llm-base-url or TRAJAGENT_LLM_BASE_URL")
     resume = getattr(args, "resume", None)
-    output = resume.resolve() if resume else args.output_dir.resolve() / "memory-v30.9" / uuid4().hex
+    output = resume.resolve() if resume else args.output_dir.resolve() / "memory-v30.10" / uuid4().hex
     if output.is_relative_to(folders[0].parent):
         raise ValueError("Output must be outside the source rounds")
     print(f"Replay: {output}", flush=True)
     manifest = dict(source=str(folders[0].parent), rounds=len(folders), catalogs=hashes,
-                    memory_version="30.9", final_test_run=False, code=harness_source(),
+                    memory_version="30.10", final_test_run=False, code=harness_source(),
                     suite=digest_json(suite.model_dump(mode="json")), endpoint=digest_json(args.llm_base_url),
                     device=args.gpu_id)
     if resume and read_json(output / "replay.json") != manifest:

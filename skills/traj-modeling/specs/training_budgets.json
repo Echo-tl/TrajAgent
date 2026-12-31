@@ -268,10 +268,10 @@
   },
   "MHSA": {
     "geolife": {
-      "status": "pending",
-      "calibration_epochs": 40,
+      "status": "calibrated",
+      "calibration_epochs": 80,
       "screen_epochs": 8,
-      "formal_epochs": 20,
+      "formal_epochs": 80,
       "patience": 5,
       "stage_turns": 4,
       "screen_turns": 2,

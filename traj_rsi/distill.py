@@ -123,9 +123,10 @@ def distill(rows, quality_by_experience=None, *, keep_ties=False, pool_states=Fa
             if not keep_ties:
                 continue
             directions = ["tied"]
-        direction = max(directions, key=lambda label: len({
-            row["partition_sha256"] for row in outcomes[label] if row["partition_sha256"]
-        }))
+        direction = max(directions, key=lambda label: (
+            len({row["partition_sha256"] for row in outcomes[label] if row["partition_sha256"]}),
+            len({(row["partition_sha256"], row.get("seed")) for row in outcomes[label]}),
+        ))
         support = outcomes[direction]
         counter = [row for label, matches in outcomes.items() if label not in (direction, "tied") for row in matches]
         partitions = {row["partition_sha256"] for row in support if row["partition_sha256"]}

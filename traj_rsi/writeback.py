@@ -218,9 +218,9 @@ def merge(*groups):
     }) for entry in merged.values()]
 
 
-def read_gated(path):
+def read_gated(path, *, allow_basic=False):
     catalog = json.loads(Path(path).read_text(encoding="utf-8"))
-    if catalog.get("schema_version") != 1 or catalog.get("status") != GATED_STATUS:
+    if catalog.get("schema_version") != 1 or catalog.get("status") not in ([GATED_STATUS, "basic_online"] if allow_basic else [GATED_STATUS]):
         raise ValueError(f"Not a gated online experience catalog: {path}")
     return [DistilledExperience.model_validate(raw).require_diagnosis() for raw in catalog["entries"]]
 

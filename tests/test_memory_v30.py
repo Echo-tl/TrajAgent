@@ -158,7 +158,9 @@ def test_three_arms(tmp_path, monkeypatch, turns):
     for split in ("train", "test"):
         np.savez(root / f"TrajBERT_porto_{split}.npz", traj=np.zeros((100, 2, 4)))
 
+    physical_calls = []
     def train(self, exp_id, sessions, overrides):
+        physical_calls.append(self.state.root)
         folder = self.state.root / "artifacts/experiments" / exp_id
         config = self.model_configuration(overrides)
         metric = {"MAE": 1. if config["learning_rate"] == .0007 else 2.}
@@ -179,18 +181,21 @@ def test_three_arms(tmp_path, monkeypatch, turns):
         nonlocal branch_index
         assert self.thinking and self.limits.inner_max_tokens == 32768
         assert self.limits.proposer_max_tokens == 32768
-        if tools[0]["name"] == "submit_memory_edits":
-            cards = json.loads(messages[-1]["content"])["cards"]
-            return ToolCall("submit_memory_edits", {"proposals":[proposal(cards[0])]})
+        if tools[0]["name"] == "plan_experiments":
+            context = json.loads(messages[-1]["content"])
+            assert context["count"] == turns + 1
+            configs = [{}] + [dict(learning_rate=.00011 + .0001*i) for i in range(turns)]
+            return ToolCall("plan_experiments", dict(reflection="test unused rates", experiments=[
+                dict(parent=0, overrides=edit, hypothesis="test learning rate") for edit in configs]))
         if turns == 4:
             context = json.loads(messages[-1]["content"])
             if "excluded_edits" in context:
                 branch_index += 1
-                rate = .0001 * branch_index
+                rate = .00002 * branch_index
             elif turn == 1:
                 rate = .0007
             else:
-                rate = .0008 + (.00001 * (branch_index * 4 + turn))
+                rate = .0008 + (.000001 * (branch_index * 4 + turn))
             return ToolCall("try_parameters", {"overrides":{"learning_rate":rate}, "reason":"test"})
         return ToolCall("try_parameters", {"overrides":{"learning_rate":.0007}, "reason":"test"})
 
@@ -212,31 +217,68 @@ def test_three_arms(tmp_path, monkeypatch, turns):
             return original(args, suite, case, *rest)
         monkeypatch.setattr(runner, "run_case", interrupted)
         assert cli.main(arguments) != 0
-        study, = (tmp_path / "out/memory-v30.9").iterdir()
+        study, = (tmp_path / "out/memory-v30.10").iterdir()
         arguments.extend(["--resume", str(study)])
     assert cli.main(arguments) == 0
     if turns == 4:
         assert seen.count(10) == 1
     workflow, = tmp_path.rglob("workflow.json")
     manifest = json.loads(workflow.read_bytes())
-    assert manifest["comparison"] == "memory-v30.9"
+    assert manifest["comparison"] == "memory-v30.10"
     protocol = json.loads((workflow.parent / "protocol.json").read_bytes())
     assert "max_cards" not in protocol
-    assert (protocol["proposer_input_target"], protocol["max_proposals"], protocol["max_probes"]) == (48000, 6, 3)
-    assert [r["search_train_calls"] for r in manifest["budgets"]] == [3+9*turns, 3+6*turns, 3+6*turns]
-    for idx, expected in enumerate([3, 2, 2]):
-        branches = json.loads((workflow.parent / f"round-{idx:02d}/branches.json").read_bytes())
-        assert len(branches) == expected
-        assert len({json.dumps(b["first_edits"][0]) for b in branches.values()}) == expected
-        assert all(b["reused_baselines"] == 3 for name,b in branches.items() if name != "search")
-        assert all(b["plan"]["source"] == ("llm" if turns == 4 else "fallback")
-                   for name,b in branches.items() if name != "search")
-    status = json.loads((workflow.parent / "round-01/proposals.json").read_bytes())["reflection"]["status"]
-    assert status == ("no_candidates" if turns == 4 else "proposed")
-    assert manifest["final_test_run"] and manifest["budgets"][1]["verification_train_calls"] == (0 if turns == 4 else 6)
+    assert protocol["planner"] == "autonomous"
+    root = workflow.parent
+    load = lambda path: json.loads((root / path).read_bytes())
+    assert load("round-00/distilled.json") == load("round-00/evolved.json")
+    assert len(load("round-00/branches.json")) == 3
+    assert manifest["budgets"][0]["shared_train_calls"] == 3+9*turns
+    for idx in (1, 2):
+        record = manifest["budgets"][idx]
+        assert record["B_train_calls"] == record["C_train_calls"] == 6+9*turns
+        assert record["C_planned_calls"] == 3*(turns+1)
+        paths = [p.relative_to(root / f"round-{idx:02d}") for p in physical_calls
+                 if p.is_relative_to(root / f"round-{idx:02d}")]
+        assert len(paths) == record["total_train_calls"]
+        assert sum(p.parts[0] == "B" for p in paths) == record["B_train_calls"]
+        assert sum(p.parts[0] in ("C", "probes") for p in paths) == record["C_train_calls"]
+        folder = f"round-{idx:02d}"
+        assert load(folder+"/distilled.json")["status"] == "basic_online"
+        assert load(folder+"/distilled_gated.json")["status"] == "gated_online"
+        assert load(folder+"/evolved.json")["status"] == "gated_online"
+        assert len(load(folder+"/experiments.json")["rows"]) == 3*turns
+        if idx == 2:
+            pairs = load(folder+"/selection.json")["pairs"]
+            assert len(pairs) == turns
+            for measured in pairs.values():
+                assert {p["seed"] for p in measured} == {3006, 3007, 3008}
+        assert len(load(folder+"/B/branches.json")) == 3
+        assert len(load(folder+"/C/branches.json")) == 2
+    import sqlite3
+    from contextlib import closing
+    def runs(arm, shared):
+        with closing(sqlite3.connect(root / (arm+".sqlite3"))) as db:
+            return {r for r,i in db.execute("SELECT run,round_index FROM trajectories") if (i==0)==shared}
+    assert runs("B", True) == runs("C", True)
+    assert runs("B", False).isdisjoint(runs("C", False))
+    # A previous checkpoint claiming a shortfall must not exempt a mismatched budget.
+    from traj_rsi import memory_workflow
+    from eval_harness.suite import Suite
+    read_original = memory_workflow.read_json
+    def mismatched(path):
+        data = read_original(path)
+        if path == root / "round-01/budget.json":
+            data.update(budget_shortfall=1, C_train_calls=data["B_train_calls"] - 1)
+        return data
+    with monkeypatch.context() as patch:
+        patch.setattr(memory_workflow, "read_json", mismatched)
+        with pytest.raises(ValueError, match="Unequal training calls"):
+            memory_workflow.run_study(SimpleNamespace(pilot=True), Suite.model_validate(load("evolve_suite.json")),
+                                      Suite.model_validate(load("final_suite.json")), root, 1, None)
+    assert manifest["final_test_run"]
     summary = json.loads((workflow.parent / "final/comparison.json").read_bytes())
-    assert set(summary["paired_gains"]) == {"B_vs_A","C_vs_A","C_vs_B"}
-    assert set(summary["arms"]) == {"A","B","C"} and not summary["reused_arms"]
+    assert set(summary["paired_gains"]) == {"B_vs_A", "BG_vs_A", "C_vs_A", "BG_vs_B", "C_vs_B", "C_vs_BG"}
+    assert set(summary["arms"]) == {"A", "B", "BG", "C"} and not summary["reused_arms"]
     for arm in summary["arms"].values():
         curve = arm["search_curve"]
         assert len(curve["by_seed"]) == 3
@@ -248,4 +290,253 @@ def test_three_arms(tmp_path, monkeypatch, turns):
     assert len(list((workflow.parent / "frozen_eval").rglob("report.json"))) == 7
     assert protocol["suites"][0]["budget"]["stage_turns"] == turns
     assert summary["paired_memory_seeds"] == [100, 101, 102]
-    assert len(list((workflow.parent / "final").glob("*/*/report.json"))) == 3
+    assert len(list((workflow.parent / "final").glob("*/*/report.json"))) == 4
+
+
+def test_basic_keeps_mixed_ties_and_single_observations(tmp_path):
+    from harness.experience import ExperienceMemory
+    from traj_rsi.autonomous import basic
+    from traj_rsi.writeback import read_gated
+
+    rows = observations()
+    rows[1].update(outcome="regressed", gain=-.004)
+    rows[2].update(outcome="tied", gain=0.)
+    other = observations()[0]
+    other["effective_changes"][0]["after"] = 128
+    path = tmp_path / "basic.json"
+    basic([*rows, other], path, 1)
+    with pytest.raises(ValueError):
+        read_gated(path)
+    memory = ExperienceMemory()
+    memory.import_distilled(path)
+    mixed, single = sorted(memory.distilled, key=lambda e: -len(e.counterexamples))
+    assert mixed.prompt_item()["direction"] == "mixed"
+    assert mixed.usage["observed_outcomes"] == dict(improved=1, tied=1, regressed=1)
+    assert len(single.supporting_evidence) == 1
+    assert single.evidence_grade is None
+    rows[0]["suite_purpose"] = "final_test"
+    with pytest.raises(ValueError):
+        basic(rows, path, 2)
+
+
+def test_outer_retry_and_checkpoint(tmp_path):
+    from traj_rsi.autonomous import plan, validate
+    from harness.profile import parameter_schema
+
+    model = {"parameters": {"width": dict(type="int", ge=1, le=128)}}
+    probe = SimpleNamespace(model=model, legal=lambda cfg: True)
+    history = [dict(id="old", edit=dict(changes=[dict(parameter="width", before=32, after=64)]))]
+    payload = dict(count=2, default={"width": 32}, history=history)
+    calls = []
+
+    def complete(messages, tools, turn, timeout):
+        calls.append(turn)
+        return ToolCall("plan_experiments", dict(reflection="check transfer", experiments=[
+            dict(parent=0, overrides={}, hypothesis="control"),
+            dict(parent=0, overrides=dict(width=32 if len(calls)==1 else 64),
+                 source_id="old", hypothesis="double width")]))
+    provider = SimpleNamespace(complete=complete, limits=SimpleNamespace(proposer_input_target=8000))
+    args, configs = plan(provider, probe, tmp_path, payload)
+    assert configs == [{"width": 32}, {"width": 64}]
+    assert plan(provider, probe, tmp_path, payload) == (args, configs)
+    assert len(calls) == 2
+    with pytest.raises(ValueError, match="evidence changed"):
+        plan(provider, probe, tmp_path, dict(payload, count=3))
+    for width in (0, 48, 129):
+        args["experiments"][1]["overrides"]["width"] = width
+        with pytest.raises(ValueError):
+            validate(args, parameter_schema(model), probe, payload["default"], 2, history)
+
+
+def _mock_archive(rows):
+    from eval_harness.suite import Suite
+    suite = Suite(suite_id="MHSA-diagnosis-v2", purpose="diagnosis", mode="po",
+        task="z", dataset="x", city="y", model="MHSA", metric_name="score",
+        higher_is_better=True, data_sha256="a"*64, llm_model="test", llm_tool_mode="auto",
+        llm_extra_body={},
+        budget=dict(epochs=80, early_stopping_patience=5, stage_turns=4,
+                    threads=4, timeout_seconds=None, total_seconds=None),
+        cases=[dict(case_id="c0", seed=10, partition=dict(user_ids=[1], sha256=digest_json([1])))])
+    return SimpleNamespace(
+        suite=suite, task=rows[0]["scope"], single_outer=True,
+        experience_rows=lambda: list(rows),
+        experience_usage=lambda **kw: {},
+    )
+
+
+def test_autonomous_gating_prevents_bypass_and_pools_variance(tmp_path):
+    from traj_rsi import autonomous
+
+    default = {"width": 32, "lr": .001}
+    p_sha = digest_json([1])
+    # Baseline rows create noise ~= 0.02 (default across 3 seeds: 0.48, 0.50, 0.52)
+    # and one provisional 1-seed rule (width=64) that starts at Grade C.
+    base_rows = []
+    for seed, val in ((10, .48), (11, .50), (12, .52)):
+        base_rows.append(dict(
+            suite_purpose="diagnosis", role="initial", scope=dict(model="MHSA", dataset="x", city="y",
+                task="z", metric="score", higher_is_better=True), stage="optimize_po", seed=seed,
+            partition_sha256=p_sha, step_id="optimize_po:1", run_id=f"r0-{seed}", exp_id="exp-002",
+            parent_exp_id="exp-001", llm_model="test", single_outer=True, parent_config=default,
+            parent_config_sha256=digest_json(default), trial_config=default, config_sha256=digest_json(default),
+            validation=val, outcome="tied", gain=0., effective_changes=[]))
+    # One-seed Grade C rule: width 32 -> 64 (+0.05)
+    base_rows.append(dict(base_rows[0], step_id="optimize_po:2", run_id="r0-single",
+                          trial_config={"width": 64, "lr": .001},
+                          config_sha256=digest_json({"width": 64, "lr": .001}),
+                          validation=.53, outcome="improved", gain=.05,
+                          effective_changes=[dict(parameter="width", before=32, after=64)]))
+    archive = _mock_archive(base_rows)
+    # Use the same identity fields as the production archive and fresh probes.
+    for row in base_rows:
+        row.update(protocol_sha256=archive.suite.training_protocol(), epochs=archive.suite.budget.epochs)
+    base_rows[-1]["effective_changes"][0].update(present_before=True, present_after=True)
+    model_spec = {"parameters": {
+        "width": dict(type="int", choices=[16, 32, 64, 96, 128]),
+        "lr": dict(type="float", ge=.0001, le=.01),
+    }}
+    # 5 configs on 3 fresh seeds (budget=15), with realistic per-config seed scatter (~0.02):
+    # 0: default (control): 0.48, 0.50, 0.52 (sd=0.02)
+    # 1: repeat width=64 (existing Grade C): gains +0.00, +0.015, +0.030 (mean +0.015, sd=0.015 -> < threshold -> MUST stay Grade C!)
+    # 2: brand-new width=96: gains -0.003, +0.012, +0.027 (mean +0.012, sd=0.015 -> < threshold -> MUST stay Grade C!)
+    # 3: brand-new width=128: gains +0.020, +0.050, +0.080 (mean +0.050, sd=0.030; FAILS isolated df=2: 4.303*0.0173=0.0745,
+    #    PASSES pooled df=8: var=0.0009 <= 4*peer_mean, threshold ~0.030 < 0.050!)
+    # 4: brand-new lr=0.002: gains +0.080, +0.100, +0.120 (mean +0.100, sd=0.020 -> strong discovery -> MUST enter Grade B!)
+    scores = {
+        (32, .001): {3003: .48, 3004: .50, 3005: .52},
+        (64, .001): {3003: .480, 3004: .515, 3005: .550},
+        (96, .001): {3003: .477, 3004: .512, 3005: .547},
+        (128, .001): {3003: .500, 3004: .550, 3005: .600},
+        (32, .002): {3003: .560, 3004: .600, 3005: .640},
+    }
+    class DummyProbe:
+        model = model_spec
+        space = {"space": model_spec["parameters"]}
+        def legal(self, cfg): return True
+        def __call__(self, cfg, seed): return scores[(cfg["width"], cfg["lr"])][seed]
+
+    seen_payload = {}
+    def complete(messages, tools, turn, timeout):
+        seen_payload.update(json.loads(messages[-1]["content"]))
+        return ToolCall("plan_experiments", dict(reflection="test pooling and gating", experiments=[
+            dict(parent=0, overrides={}, hypothesis="control"),
+            dict(parent=0, overrides=dict(width=64), hypothesis="repeat provisional 64"),
+            dict(parent=0, overrides=dict(width=96), hypothesis="try weak 96"),
+            dict(parent=0, overrides=dict(width=128), hypothesis="try strong 128"),
+            dict(parent=0, overrides=dict(lr=.002), hypothesis="try lr 0.002"),
+        ]))
+    provider = SimpleNamespace(complete=complete, limits=SimpleNamespace(proposer_input_target=32000))
+    r1 = tmp_path / "r1"
+    r1.mkdir()
+    used = autonomous.evolve(archive, [], {}, DummyProbe(), provider, r1, 1, [3003, 3004, 3005], 15)
+    assert used == 15
+    # Context in Round 1 must expose gate_grade and noise even when prior={}.
+    assert seen_payload["noise"] == pytest.approx(.02)
+    assert seen_payload["history"][0]["gate_grade"] == "C"
+    # Pooled variance across all 4 contrasts gives df=8 (not df=2).
+    sel1 = json.loads((r1 / "selection.json").read_bytes())
+    assert set(sel1["pairs"]) == {seen_payload["history"][0]["id"]}
+    assert any(d.get("test") and d["test"]["test_df"] == 8 for d in sel1["decisions"])
+
+    evolved = json.loads((r1 / "evolved.json").read_bytes())["entries"]
+    admitted_edits = {(e["action"]["changes"][0]["parameter"], e["action"]["changes"][0]["after"])
+                      for e in evolved if e["action"].get("changes")}
+    assert ("width", 64) not in admitted_edits   # repeat failed noise threshold -> not smuggled in!
+    assert ("width", 96) not in admitted_edits   # new discovery failed noise threshold -> not smuggled in!
+    assert ("width", 128) in admitted_edits      # passed thanks to pooled df=8 variance!
+    assert ("lr", .002) in admitted_edits        # strong new discovery admitted!
+
+    # Round 2 refresh_only (simulating budget shortfall < 2): unconfirmed width=96 must STILL stay blocked!
+    state1 = json.loads((r1 / "selection.json").read_bytes())["state"]
+    exp1_rows = json.loads((r1 / "experiments.json").read_bytes())["rows"]
+    r2 = tmp_path / "r2"
+    r2.mkdir()
+    assert autonomous.refresh_only(archive, exp1_rows, state1, r2, 2) == 0
+    evolved2 = json.loads((r2 / "evolved.json").read_bytes())["entries"]
+    admitted2 = {(e["action"]["changes"][0]["parameter"], e["action"]["changes"][0]["after"])
+                 for e in evolved2 if e["action"].get("changes")}
+    assert ("width", 64) not in admitted2
+    assert ("width", 96) not in admitted2
+    assert ("width", 128) in admitted2 and ("lr", .002) in admitted2
+
+
+def test_autonomous_factorial_quartet_detection(tmp_path):
+    from traj_rsi import autonomous
+
+    default = {"width": 32, "lr": .001}
+    p_sha = digest_json([1])
+    base_rows = [dict(
+        suite_purpose="diagnosis", role="initial", scope=dict(model="MHSA", dataset="x", city="y",
+            task="z", metric="score", higher_is_better=True), stage="optimize_po", seed=10,
+        partition_sha256=p_sha, step_id="optimize_po:1", run_id="r0-10", exp_id="exp-002",
+        parent_exp_id="exp-001", llm_model="test", single_outer=True, parent_config=default,
+        parent_config_sha256=digest_json(default), trial_config={"width": 16, "lr": .001},
+        config_sha256=digest_json({"width": 16, "lr": .001}), validation=.45, outcome="regressed",
+        gain=-.05, effective_changes=[dict(parameter="width", before=32, after=16)])]
+    archive = _mock_archive(base_rows)
+    model_spec = {"parameters": {
+        "width": dict(type="int", choices=[16, 32, 64]),
+        "lr": dict(type="float", ge=.0001, le=.01),
+    }}
+    # Positive synergy: base=0.50, A(width=64)=0.54, B(lr=0.002)=0.53, AB=0.66 -> interaction = +0.09!
+    scores = {
+        (32, .001): {3003: .50, 3004: .501, 3005: .499},
+        (64, .001): {3003: .54, 3004: .542, 3005: .538},
+        (32, .002): {3003: .53, 3004: .531, 3005: .529},
+        (64, .002): {3003: .66, 3004: .662, 3005: .658},
+    }
+    class DummyProbe:
+        model = model_spec
+        space = {"space": model_spec["parameters"]}
+        def legal(self, cfg): return True
+        def __call__(self, cfg, seed): return scores[(cfg["width"], cfg["lr"])][seed]
+
+    def complete(messages, tools, turn, timeout):
+        return ToolCall("plan_experiments", dict(reflection="2x2 factorial", experiments=[
+            dict(parent=0, overrides={}, hypothesis="base"),
+            dict(parent=0, overrides=dict(width=64), hypothesis="A"),
+            dict(parent=0, overrides=dict(lr=.002), hypothesis="B"),
+            dict(parent=0, overrides=dict(width=64, lr=.002), hypothesis="AB"),
+        ]))
+    provider = SimpleNamespace(complete=complete, limits=SimpleNamespace(proposer_input_target=32000))
+    folder = tmp_path / "fac"
+    folder.mkdir()
+    autonomous.evolve(archive, [], {}, DummyProbe(), provider, folder, 1, [3003, 3004, 3005], 12)
+    sel = json.loads((folder / "selection.json").read_bytes())
+    assert len(sel["interaction_ids"]) == 1
+    evolved = json.loads((folder / "evolved.json").read_bytes())["entries"]
+    joint_rules = [e for e in evolved if e.get("usage", {}).get("interaction_joint")]
+    assert len(joint_rules) == 1
+    assert {c["parameter"] for c in joint_rules[0]["action"]["changes"]} == {"width", "lr"}
+
+
+def test_basic_mixed_majority_direction_and_dedup_retrieval(tmp_path):
+    from harness.experience import ExperienceMemory, Stage
+    from traj_rsi.autonomous import basic
+
+    # 9 regressions (-0.05) and 1 improvement (+0.02) on single_outer=True:
+    # primary direction must be regressed (mean_support_gain=-0.05, mean_all_gain<0), NOT +0.02!
+    rows = []
+    for i in range(9):
+        rows.append(dict(observations()[0], run_id=f"neg-{i}", seed=10 + i, gain=-.05, outcome="regressed"))
+    rows.append(dict(observations()[0], run_id="pos-0", seed=99, gain=.02, outcome="improved"))
+    # Duplicate edit from a different parent with fewer observations, plus a higher-count edit from default.
+    other = {"width": 32, "lr": .005}
+    rows.append(dict(observations()[0], run_id="other-0", seed=50, parent_config=other,
+                     parent_config_sha256=digest_json(other), gain=.03, outcome="improved"))
+    path = tmp_path / "basic.json"
+    basic(rows, path, 1)
+    memory = ExperienceMemory()
+    memory.import_distilled(path)
+    default_entry = next(e for e in memory.distilled if e.conditions["parent_config"]["lr"] == .001)
+    item = default_entry.prompt_item()
+    assert item["direction"] == "mixed"
+    assert item["mean_support_gain"] == pytest.approx(-.05)
+    assert item["mean_all_gain"] == pytest.approx((-0.05 * 9 + 0.02) / 10)
+    # Basic retrieval deduplicates the identical edit across parents, keeping the exact-parent match.
+    wm = SimpleNamespace(**default_entry.scope.model_dump(), metric_name="score",
+        stage=Stage.OPTIMIZE_PO, problem_type="continue", parent_augmentation=None,
+        turn=1, consecutive_non_improvements=0, last_error_type=None,
+        repeated_action=False, attempts=[], last_action=None)
+    hits = memory.retrieve(wm, triggers=[], parent_config=rows[0]["parent_config"])
+    assert len(hits) == 1 and hits[0].experience_id == default_entry.experience_id

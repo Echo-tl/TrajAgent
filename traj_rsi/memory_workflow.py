@@ -1,4 +1,4 @@
-"""V30.9: one fixed PO agent, multi-start search and two frozen memory catalogs."""
+"""V30.10: one fixed PO agent, multi-start search and two frozen memory catalogs."""
 from argparse import Namespace
 from uuid import uuid4
 from pathlib import Path
@@ -26,6 +26,7 @@ from .writeback import gate, validation_noise, write_gated
 
 
 def update(archive, previous, folder, index, probe, reserved, provider, recent_seeds):
+    """Legacy V30.8/9 shared-history protocol for historical regression tests only."""
     rows = list(archive.experience_rows())
     noise = validation_noise(rows)
     exact = distill(rows, keep_ties=True, pool_states=True, noise=noise)
@@ -121,108 +122,161 @@ def update(archive, previous, folder, index, probe, reserved, provider, recent_s
     return state, calls, len(plans)
 
 
+def run_search(args, suite, current, output, folder, index, provider, archives,
+               previous_path, prior_edits, bonus=None):
+    path = folder / "suite.json"
+    write_json(path, current.model_dump(mode="json"))
+    options = Namespace(suite=path, backend="real", data_root=args.data_root,
+        gpu_id=args.gpu_id, version=INITIAL_POLICY.policy_version, mock_fault=None,
+        llm_model=args.llm_model, llm_base_url=args.llm_base_url, trajectory_policy=False,
+        experience_retrieval=bool(index), distilled_experiences=previous_path,
+        diagnosis_checkpoint=True, compare_to=None, output_dir=folder / "search", save_weights=True, baseline_pool=BaselinePool(share_po=False),
+        parallel=args.parallel or (3 if args.gpu_id is not None else 1))
+    report, directory = evaluate_suite(options, INITIAL_POLICY)
+    if len(report["cases"]) != len(current.cases) or any(r["status"] != "done" for r in report["cases"]):
+        raise ValueError(f"Incomplete search: {directory}. Resume with --resume {output}")
+    if not index:
+        for arm in ("B", "C"):
+            archives[arm] = TrajectoryMemory(output / f"{arm}.sqlite3", suite, report)
+    for archive in archives.values():
+        archive.record(directory / "report.json", output.name, index,
+                       "normal" if index else "initial", suite=current)
+    probe = Probe(args, suite, folder / "probes")
+    tried = list(report["cases"])
+    def stats(batch):
+        return dict(train_calls=sum(r["physical_train_calls"] for r in batch),
+                    reused_baselines=sum(bool(r["baseline_reused"]) for r in batch),
+                    reused_trials=sum(r.get("po_cache_hits", 0) for r in batch),
+                    first_edits=[first_edit(r) if r.get("po_trials") else None for r in batch])
+
+    branches = {"search": stats(tried)}
+    for branch in (("explore_a", "explore_b") if not index else ("explore_a",)):
+        plan_file = folder / f"{branch}_plan.json"
+        if plan_file.exists():
+            plan = read_json(plan_file)["plan"]
+        else:
+            plan = alternative_start(provider, current, INITIAL_POLICY, tried, folder / "llm_calls.jsonl",
+                                     branch, prior_edits, probe.legal)
+            write_json(plan_file, dict(plan=plan))
+        if not plan:
+            branches[branch] = dict(train_calls=0, status="no_distinct_start")
+            continue
+        extra = Namespace(**vars(options))
+        extra.output_dir = folder / branch
+        extra.initial_branch = branch
+        extra.initial_overrides, extra.initial_reason = plan["overrides"], plan["reason"]
+        def valid_opening(row):
+            return (row["status"] == "done" and row.get("baseline_reused")
+                    and first_edit(row) == plan["overrides"])
+        extra.validate_exploration = valid_opening
+        branch_report, branch_dir = evaluate_suite(extra, INITIAL_POLICY)
+        batch = branch_report["cases"]
+        branches[branch] = dict(**stats(batch), plan=plan)
+        if len(batch) != len(current.cases) or not all(map(valid_opening, batch)):
+            branches[branch]["status"] = "incomplete"
+            write_json(folder / "branches.json", branches)
+            raise ValueError(f"Incomplete exploration: {branch_dir}. Resume with --resume {output}")
+        for archive in archives.values():
+            archive.record(branch_dir / "report.json", output.name, index, branch, suite=current)
+        tried.extend(batch)
+    if bonus:
+        extra = Namespace(**vars(options))
+        extra.output_dir = folder / "ordinary_extra"
+        extra.suite = folder / "extra_suite.json"
+        extra.baseline_pool = BaselinePool(share_po=False)
+        write_json(extra.suite, bonus.model_dump(mode="json"))
+        other, directory = evaluate_suite(extra, INITIAL_POLICY)
+        if len(other["cases"]) != len(bonus.cases) or any(c["status"] != "done" for c in other["cases"]):
+            raise ValueError(f"Incomplete additional B search: {directory}")
+        archives["B"].record(directory / "report.json", output.name, index, "normal", suite=bonus)
+        branches["ordinary_extra"] = stats(other["cases"])
+    write_json(folder / "branches.json", branches)
+    return sum(b["train_calls"] for b in branches.values())
+
+
+def seeded(suite, seeds):
+    cases = [case.model_copy(update={"seed": seed}) for case, seed in zip(suite.cases, seeds, strict=True)]
+    return suite.model_copy(update={"cases": cases})
+
+
 def run_study(args, suite, final, output, rounds, provider):
-    history, archive, previous_path = {}, None, None
-    reserved = {c.seed for c in suite.cases + final.cases}
+    from . import autonomous
+    archives, prior, evidence = {}, {}, []
+    openings = {"B": [], "C": []}
     records = []
-    prior_edits = []
+    reserved = {c.seed for c in suite.cases + final.cases} | set(frozen_rounds.SEEDS)
     for index in range(rounds + 1):
         folder = output / f"round-{index:02d}"
         folder.mkdir(exist_ok=True)
-        cases = [c.model_copy(update={"seed": 1000 + (index - 1)*len(suite.cases) + i})
-                 for i, c in enumerate(suite.cases)] if index else suite.cases
-        if index and reserved.intersection(c.seed for c in cases):
-            raise ValueError("Overlapping search and verification seeds")
-        reserved.update(c.seed for c in cases)
-        if (folder / "budget.json").exists():
+        size = len(suite.cases)
+        search = list(range(1000 + index * size, 1000 + (index+1) * size))
+        extra = list(range(3000 + index * size, 3000 + (index+1) * size))
+        if reserved.intersection(search + extra):
+            raise ValueError("Overlapping evolution seeds")
+        reserved.update(search + extra)
+        current = seeded(suite, search) if index else suite
+        marker = folder / "budget.json"
+        if marker.exists():
             if not index:
-                checkpoint = read_json(folder / "search/checkpoint.json")
-                report = read_json(folder / "search" / checkpoint["evaluation"] / "report.json")
-                if not (output / "trajectories.sqlite3").exists():
-                    raise ValueError("Missing trajectory archive")
-                archive = TrajectoryMemory(output / "trajectories.sqlite3", suite, report)
-            history = read_json(folder / "selection.json")["state"]
-            reserved.update(read_json(folder / "proposals.json")["seeds"])
-            previous_path = folder / "evolved.json"
-            for branch in read_json(folder / "branches.json").values():
-                for opening in branch.get("first_edits", []):
-                    if opening and opening not in prior_edits:
-                        prior_edits.append(opening)
-            records.append(read_json(folder / "budget.json"))
-            if not args.pilot:
-                frozen_rounds.evaluate_round(args, suite, folder, output, index)
-            continue
-        current = suite.model_copy(update={"cases": cases})
-        path = folder / "suite.json"
-        write_json(path, current.model_dump(mode="json"))
-        options = Namespace(suite=path, backend="real", data_root=args.data_root,
-            gpu_id=args.gpu_id, version=INITIAL_POLICY.policy_version, mock_fault=None,
-            llm_model=args.llm_model, llm_base_url=args.llm_base_url, trajectory_policy=False,
-            experience_retrieval=bool(index), distilled_experiences=previous_path,
-            diagnosis_checkpoint=True, compare_to=None, output_dir=folder / "search", save_weights=True, baseline_pool=BaselinePool(),
-            parallel=args.parallel or (3 if args.gpu_id is not None else 1))
-        report, directory = evaluate_suite(options, INITIAL_POLICY)
-        if len(report["cases"]) != len(cases) or any(r["status"] != "done" for r in report["cases"]):
-            raise ValueError(f"Incomplete search: {directory}. Resume with --resume {output}")
-        if not index:
-            archive = TrajectoryMemory(output / "trajectories.sqlite3", suite, report)
-        archive.record(directory / "report.json", output.name, index,
-                       "normal" if index else "initial", suite=current)
-        probe = Probe(args, suite, folder / "probes")
-        tried = list(report["cases"])
-        def stats(batch):
-            return dict(train_calls=sum(r["physical_train_calls"] for r in batch),
-                        reused_baselines=sum(bool(r["baseline_reused"]) for r in batch),
-                        reused_trials=sum(r.get("po_cache_hits", 0) for r in batch),
-                        first_edits=[first_edit(r) if r.get("po_trials") else None for r in batch])
-
-        branches = {"search": stats(tried)}
-        for branch in (("explore_a", "explore_b") if not index else ("explore_a",)):
-            plan_file = folder / f"{branch}_plan.json"
-            if plan_file.exists():
-                plan = read_json(plan_file)["plan"]
+                ck = read_json(folder / "search/checkpoint.json")
+                initial = read_json(folder / "search" / ck["evaluation"] / "report.json")
+                for arm in openings:
+                    db = output / f"{arm}.sqlite3"
+                    if not db.is_file():
+                        raise ValueError(f"Missing {arm} trajectory archive")
+                    archives[arm] = TrajectoryMemory(db, suite, initial)
+            record = read_json(marker)
+        elif index == 0:
+            shared = run_search(args, suite, current, output, folder, index, provider, archives, None, [])
+            b_rows = list(archives["B"].experience_rows())
+            autonomous.basic(b_rows, folder / "distilled.json", index)
+            autonomous.gated_from_rows(b_rows, suite.llm_model, folder / "distilled_gated.json", index)
+            write_json(folder / "evolved.json", read_json(folder / "distilled.json"))
+            record = dict(round=0, shared_train_calls=shared, total_train_calls=shared,
+                          B_train_calls=shared, C_train_calls=shared)
+        else:
+            write_json(folder / "suite.json", current.model_dump(mode="json"))
+            previous = output / f"round-{index-1:02d}"
+            calls = {}
+            for arm, name in (("B", "distilled"), ("C", "evolved")):
+                directory = folder / arm
+                directory.mkdir(exist_ok=True)
+                calls[arm] = run_search(args, suite, current, output, directory, index, provider,
+                    {arm: archives[arm]}, previous / f"{name}.json", openings[arm],
+                    seeded(suite, extra) if arm == "B" else None)
+            b_rows = list(archives["B"].experience_rows())
+            autonomous.basic(b_rows, folder / "distilled.json", index)
+            autonomous.gated_from_rows(b_rows, suite.llm_model, folder / "distilled_gated.json", index)
+            remaining = calls["B"] - calls["C"]
+            if remaining >= 2:
+                used = autonomous.evolve(archives["C"], evidence, prior, Probe(args, suite, folder / "probes"),
+                                         provider, folder, index, extra, remaining)
+            elif remaining == 0:
+                used = autonomous.refresh_only(archives["C"], evidence, prior, folder, index)
             else:
-                plan = alternative_start(provider, current, INITIAL_POLICY, tried, folder / "llm_calls.jsonl",
-                                         branch, prior_edits, probe.legal)
-                write_json(plan_file, dict(plan=plan))
-            if not plan:
-                branches[branch] = dict(train_calls=0, status="no_distinct_start")
-                continue
-            extra = Namespace(**vars(options))
-            extra.output_dir = folder / branch
-            extra.initial_branch = branch
-            extra.initial_overrides, extra.initial_reason = plan["overrides"], plan["reason"]
-            def valid_opening(row):
-                return (row["status"] == "done" and row.get("baseline_reused")
-                        and first_edit(row) == plan["overrides"])
-            extra.validate_exploration = valid_opening
-            branch_report, branch_dir = evaluate_suite(extra, INITIAL_POLICY)
-            batch = branch_report["cases"]
-            branches[branch] = dict(**stats(batch), plan=plan)
-            if len(batch) != len(cases) or not all(map(valid_opening, batch)):
-                branches[branch]["status"] = "incomplete"
-                write_json(folder / "branches.json", branches)
-                raise ValueError(f"Incomplete exploration: {branch_dir}. Resume with --resume {output}")
-            archive.record(branch_dir / "report.json", output.name, index, branch, suite=current)
-            tried.extend(batch)
-        for case in tried:
-            edit = first_edit(case)
-            if edit and edit not in prior_edits:
-                prior_edits.append(edit)
-        write_json(folder / "branches.json", branches)
-        history, calls, count = update(archive, history, folder, index, probe, reserved,
-                                       provider, {c.seed for c in cases})
-        previous_path = folder / "evolved.json"
-        search = sum(b["train_calls"] for b in branches.values())
-        selected_interaction = read_json(folder / "selection.json").get("interaction_id")
-        record = dict(round=index, search_train_calls=search, probes=count,
-                      ordinary_reviews=count - (2 if selected_interaction else 0),
-                      interaction_reviews=int(bool(selected_interaction)),
-                      branch_train_calls={k:b["train_calls"] for k,b in branches.items()},
-                      verification_train_calls=calls, total_train_calls=search + calls)
-        records.append(record)
-        write_json(folder / "budget.json", record)
+                raise ValueError(f"Cannot match training budgets in {folder}: B={calls['B']}, "
+                                 f"C={calls['C']}. A paired experiment requires at least two calls.")
+            record = dict(round=index, B_train_calls=calls["B"], C_train_calls=calls["C"]+used,
+                          C_search_calls=calls["C"], C_planned_calls=used,
+                          total_train_calls=sum(calls.values())+used)
+        if record["B_train_calls"] != record["C_train_calls"]:
+            raise ValueError(f"Unequal training calls in {folder}")
+        if not (folder / "distilled_gated.json").exists():
+            autonomous.gated_from_rows(list(archives["B"].experience_rows()), suite.llm_model,
+                                       folder / "distilled_gated.json", index)
+        for arm in openings:
+            branch_file = (folder / arm if index else folder) / "branches.json"
+            for branch in read_json(branch_file).values():
+                for edit in branch.get("first_edits", []):
+                    if edit and edit not in openings[arm]:
+                        openings[arm].append(edit)
+        if index:
+            prior = read_json(folder / "selection.json")["state"]
+            evidence.extend(read_json(folder / "experiments.json")["rows"])
+        if not marker.exists():
+            write_json(marker, record)
         print(record, flush=True)
+        records.append(record)
         if not args.pilot:
             frozen_rounds.evaluate_round(args, suite, folder, output, index)
     return records, folder
@@ -270,14 +324,14 @@ def run_workflow(args):
     if (suite.mode != "po" or not (sequence.nested_validation(suite) or suite.model == "MulT-TTE")
             or suite.purpose != "diagnosis" or final.purpose != "final_test"
             or {c.seed for c in suite.cases} & {c.seed for c in final.cases}):
-        raise ValueError("V30.9 requires nested PO with a separate sealed test suite.")
+        raise ValueError("V30.10 requires nested PO with a separate sealed test suite.")
     if not args.pilot and (len(suite.cases) != 3 or {c.seed for c in suite.cases} != {10, 11, 12}):
-        raise ValueError("Formal V30.9 runs require exactly the three initial seeds 10, 11 and 12.")
+        raise ValueError("Formal V30.10 runs require exactly the three initial seeds 10, 11 and 12.")
     if not provider.base_url:
         raise ValueError("Supply --llm-base-url or TRAJAGENT_LLM_BASE_URL.")
     args.llm_base_url = provider.base_url
     rounds = args.rounds or 3
-    output = args.output_dir.resolve() / "memory-v30.9" / uuid4().hex
+    output = args.output_dir.resolve() / "memory-v30.10" / uuid4().hex
     resume = getattr(args, "resume", None)
     if resume:
         output = resume.resolve()
@@ -292,11 +346,11 @@ def run_workflow(args):
     root = Path(__file__).resolve().parents[1]
     workflow_hash = digest_json({str(p.relative_to(root).as_posix()): digest_json(p.read_text("utf8"))
                                  for sub in ("traj_rsi", "eval_harness") for p in (root / sub).glob("*.py")})
-    identity = dict(memory_version="30.9", eval_search_turns=args.eval_search_turns,
+    identity = dict(memory_version="30.10", eval_search_turns=args.eval_search_turns,
         paired_alpha=0.05, source=harness_source(), workflow_hash=workflow_hash,
         device=args.gpu_id, pilot=args.pilot,
-        endpoint_hash=digest_json(provider.base_url), max_probes=MAX_PROBES, rounds=rounds,
-        proposer_input_target=budgets["proposer_input_target"], max_proposals=MAX_REQUESTS,
+        endpoint_hash=digest_json(provider.base_url), rounds=rounds,
+        proposer_input_target=budgets["proposer_input_target"], planner="autonomous",
         thinking=True, initial_branches=3, round_branches=2,
         suites=[s.model_dump(mode="json") for s in (suite, final)])
     if suite.model == "MulT-TTE":
@@ -310,7 +364,9 @@ def run_workflow(args):
     records, folder = run_study(args, suite, final, output, rounds, provider)
     snapshots = dict(initial_policy=INITIAL_POLICY.model_dump(mode="json"),
         frozen_policy=INITIAL_POLICY.model_dump(mode="json"), initial_memory=None,
-        distilled_memory=read_json(folder / "distilled.json"), frozen_memory=read_json(folder / "evolved.json"))
+        distilled_memory=read_json(folder / "distilled.json"),
+        distilled_gated_memory=read_json(folder / "distilled_gated.json"),
+        frozen_memory=read_json(folder / "evolved.json"))
     for name, obj in snapshots.items():
         write_json(output / f"{name}.json", obj)
     freeze = {name: digest_json(read_json(output / f"{name}.json"))
@@ -318,7 +374,7 @@ def run_workflow(args):
     workflow = output / "workflow.json"
     write_json(workflow, dict(completed=True, final_test_run=False, freeze=freeze, rounds=rounds,
         initial_policy=INITIAL_POLICY.policy_version, active_policy=INITIAL_POLICY.policy_version,
-        budgets=records, pilot=args.pilot, comparison="memory-v30.9"))
+        budgets=records, pilot=args.pilot, comparison="memory-v30.10"))
     if not args.pilot and not args.no_final_test:
         from .final import evaluate
         evaluate(Namespace(workflow=workflow, data_root=args.data_root, llm_base_url=provider.base_url))

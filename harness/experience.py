@@ -152,12 +152,18 @@ class DistilledExperience(CheckedModel):
     def prompt_item(self):
         gains = [direction_vote(item) for item in self.supporting_evidence]
         retrieval = self.usage.get("_retrieval", {})
-        direction = "mixed"
+        direction = "mixed" if self.counterexamples or any(gains) else "neutral"
         if gains and not self.counterexamples:
             if min(gains) >= 0 and max(gains) > 0:
                 direction = "positive"
             elif max(gains) <= 0 and min(gains) < 0:
                 direction = "negative"
+        stats = self.support_statistics()
+        if self.counterexamples:
+            combined = self.model_copy(update={"supporting_evidence": self.supporting_evidence + self.counterexamples})
+            all_gains = independent_gains(combined)
+            if all_gains:
+                stats["mean_all_gain"] = mean(all_gains)
         return {
             "experience_id": self.experience_id, "source": "distilled", "rule": self.rule,
             **({"usage": {k: v for k, v in self.usage.items()
@@ -165,7 +171,7 @@ class DistilledExperience(CheckedModel):
                                        "reference_exclusions", "interaction_exclusions")}} if self.usage else {}),
             **({"retrieval_match": retrieval} if retrieval else {}),
             **({"lesson": {k: v for k, v in self.lesson.items() if k != "fingerprint"}} if self.lesson else {}),
-            "direction": self.usage.get("verified_direction", direction), **self.support_statistics(),
+            "direction": self.usage.get("verified_direction", direction), **stats,
             "evidence_grade": self.evidence_grade, "action_specificity": ("concrete" if self.action_type() == "exact" else self.action_type()),
             **({"applicability_type": self.action_type()} if self.action_type() != "exact" else {}),
             "epochs": self.conditions.get("epochs"),
@@ -213,10 +219,11 @@ class ExperienceMemory:
         self.action_warnings = []
 
     def import_distilled(self, path):
-        """Load rules that passed the offline gate. Ungated distillation output is refused."""
+        """Accept only published diagnosis catalogs, including the V30.10 basic arm."""
         catalog = json.loads(path.read_text(encoding="utf-8"))
-        if catalog.get("schema_version") != 1 or catalog.get("status") != "gated_online":
+        if catalog.get("schema_version") != 1 or catalog.get("status") not in ("gated_online", "basic_online"):
             raise ValueError(f"Only gated distilled catalogs can be loaded online: {path}")
+        self.basic = catalog["status"] == "basic_online"
         self.action_warnings = (catalog.get("gate") or {}).get("action_warnings", [])
         self.distilled = [DistilledExperience.model_validate(raw).require_diagnosis() for raw in catalog["entries"]]
 
@@ -546,6 +553,19 @@ class ExperienceMemory:
                         similarity, entry.evidence_grade == "A", reliability(entry),
                         len(independent_gains(entry)), entry.experience_id)
 
+            if getattr(self, "basic", False):
+                # Same task, compatible edits and parent similarity only. No gain or feedback ranking.
+                distilled.sort(key=lambda e: (
+                    same_parent(e),
+                    match_class(e) == "exact",
+                    sum(v == (parent or {}).get(k) for k, v in e.conditions.get("parent_config", {}).items()),
+                    len(unique_observations(e.supporting_evidence + e.counterexamples)),
+                    e.experience_id,
+                ), reverse=True)
+                unique = {}
+                for entry in distilled:
+                    unique.setdefault(edit_key(entry), entry)
+                return list(unique.values()) + sorted(matches, key=priority, reverse=True)[:2]
             distilled.sort(key=relevance, reverse=True)
             if distilled:
                 matched = next_edits()

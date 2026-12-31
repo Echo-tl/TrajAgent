@@ -5,15 +5,17 @@ from statistics import mean, stdev
 
 from eval_harness.suite import digest_json
 from harness.experience import DistilledExperience, RuleEvidence, direction_vote
-from .memory_selector import CRITICAL, round_tests
+from .memory_selector import CRITICAL, critical_value, round_tests
 
 # Reserve a stricter 2.5% nominal level for the additional local recovery path.
 # Two-sided t cutoffs at 1 - LOCAL_ALPHA / (2 * number of edges).
 # Keyed by family size and the existing round test's residual degrees of freedom.
 LOCAL_ALPHA = 0.025
 LOCAL_CRITICAL = {
-    2: {2: 8.8602000346543, 4: 4.314656048886739, 6: 3.521222710509265},
-    4: {2: 12.589740561191844, 4: 5.261057575065824, 6: 4.1151701175957145},
+    2: {2: 8.8602000346543, 4: 4.314656048886739, 6: 3.521222710509265,
+        8: 3.205955453323, 10: 3.038243334128, 12: 2.934458920948},
+    4: {2: 12.589740561191844, 4: 5.261057575065824, 6: 4.1151701175957145,
+        8: 3.676567780902, 10: 3.447721188955, 12: 3.307782652675},
 }
 
 
@@ -37,7 +39,7 @@ def _contrast_test(gains, pooled_var, pooled_df, *, var_scale=1.0, force_isolate
     se = sqrt((local_var if isolate else expected_var) / 3)
     return dict(test_alpha=0.05, test_df=df, pooled_variance=expected_var,
                 local_variance=local_var, standard_error=se, isolated=isolate,
-                threshold=CRITICAL[df] * se)
+                threshold=critical_value(df) * se)
 
 
 def candidates(entries, tried, legal, tunable, default_config=None, noise=None, rows=None):
@@ -334,7 +336,8 @@ def evaluate(card, results, source, index, *, shared_tests=None, existing_obs=()
             # Local recovery tests multiple edges. Use paired differences and
             # Bonferroni across the whole family, including correlated edges.
             alpha = LOCAL_ALPHA / len(edges)
-            critical = LOCAL_CRITICAL[len(edges)][test["test_df"]]
+            table = LOCAL_CRITICAL[len(edges)]
+            critical = table[min(test["test_df"], max(table))]
             test = dict(test, test_alpha=alpha, threshold=critical * test["standard_error"])
         emit_local(rule_id, parent, child, change, moderator, pairs, test)
     if interaction_sig:

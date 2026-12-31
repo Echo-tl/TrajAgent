@@ -345,7 +345,7 @@ class OpenAICompatibleProvider:
             # "required" is ignored by several hosted open models, so it is not relied on.
             request["tools"] = [{"type": "function", "function": tool} for tool in tools]
             request["tool_choice"] = "auto"
-        role = "proposer" if len(tools) == 1 and tools[0]["name"] == "submit_memory_edits" else "inner"
+        role = "proposer" if len(tools) == 1 and tools[0]["name"] in ("submit_memory_edits", "plan_experiments") else "inner"
         budget = request_budget(request["messages"], self.limits, role, request.get("tools"))
         if role == "proposer" and not self.thinking:
             budget["requested_output_tokens"] = min(4096, budget["requested_output_tokens"])

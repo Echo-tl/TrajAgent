@@ -8,18 +8,33 @@ from .memory_proposer import FIELDS, PRIORITIES, edit_key, review_lane, evidence
 MAX_PROBES = 3
 
 
-# Student t 97.5th percentiles for 1, 2 or 3 groups of three paired gains.
-CRITICAL = {2: 4.302652729749464, 4: 2.7764451051977987, 6: 2.4469118511449692}
+# Student t 97.5th percentiles for even degrees of freedom (3-seed groups).
+CRITICAL = {
+    2: 4.302652729749464,
+    4: 2.7764451051977987,
+    6: 2.4469118511449692,
+    8: 2.3060041350333704,
+    10: 2.2281388519649385,
+    12: 2.1788128296634177,
+    14: 2.1447866879169273,
+    16: 2.1199052992210112,
+    18: 2.10092204024096,
+    20: 2.0859634472658364,
+}
 
 
-def round_tests(results):
+def critical_value(df):
+    return CRITICAL[min(df, max(CRITICAL))]
+
+
+def round_tests(results, *, max_groups=MAX_PROBES):
     """Pool residuals within each edit, preserving different mean effects."""
     if not results:
         return {}
     seed_sets = {frozenset(r["seed"] for r in pairs) for pairs in results.values()}
     if len(seed_sets) != 1 or len(next(iter(seed_sets))) != 3:
         raise ValueError("Paired trials require the same seeds within a round")
-    if len(results) > MAX_PROBES:
+    if max_groups is not None and len(results) > max_groups:
         raise ValueError("Too many paired trials")
     variances = {}
     for eid, pairs in results.items():
@@ -45,7 +60,7 @@ def round_tests(results):
         se = sqrt((variance if isolate else pooled) / 3)
         tests[eid] = dict(test_alpha=0.05, test_df=df, pooled_variance=pooled,
                           local_variance=variance, standard_error=se, isolated=isolate,
-                          threshold=CRITICAL[df] * se)
+                          threshold=critical_value(df) * se)
     return tests
 
 
@@ -152,7 +167,7 @@ def verify(plans, seeds, score, higher, reserved):
     return results, len(cache)
 
 
-def decide(entries, previous, plans, results, noise, index, *, external_tests=None):
+def decide(entries, previous, plans, results, noise, index, *, external_tests=None, current_runs=()):
     """No trial is treated as evidence of a causal benefit from retrieval."""
     if len(plans) != len({p["id"] for p in plans}) or {p["id"] for p in plans} != set(results):
         raise ValueError("Verification results must match the selected plans")
@@ -195,6 +210,8 @@ def decide(entries, previous, plans, results, noise, index, *, external_tests=No
             reversed_source = old.get("source_reversed", False)
             if old.get("warning_disputed") == signature:
                 grade, parents, local, reason = "C", [], False, "unresolved_source"
+            elif old.get("unconfirmed_signature") == signature:
+                grade, parents, local, reason = "C", [], False, "insufficient_evidence"
             elif recovered and not suspended and entry.usage.get("conflicting_seeds", 0) <= old.get("conflicts", 0):
                 grade, parents, local, reason = "B", [original], True, "verified_local"
             elif not positive and not entry.counterexamples and not suspended and not reversed_source:
@@ -227,7 +244,8 @@ def decide(entries, previous, plans, results, noise, index, *, external_tests=No
                     raise ValueError("Probe does not match the proposed action")
                 pairs = results[eid]
                 gains = [r["gain"] for r in pairs]
-                historical = {e.seed for e in entry.supporting_evidence + entry.counterexamples}
+                historical = {e.seed for e in entry.supporting_evidence + entry.counterexamples
+                              if e.run_id not in current_runs}
                 historical.update(old.get("trial_seeds", []))
                 if (len(gains) != 3 or len({r["seed"] for r in pairs}) != 3 or
                         historical.intersection(r["seed"] for r in pairs) or
@@ -246,6 +264,7 @@ def decide(entries, previous, plans, results, noise, index, *, external_tests=No
                         grade, parents, local, reversed_source = "B", [original], True, False
                         reason = "warning_confirmed" if failed else "local_confirmed"
                         state.pop("warning_disputed", None)
+                        state.pop("unconfirmed_signature", None)
                         state.update(resolved_signature=signature, resolved_sign=-1 if failed else 1,
                                      resolved_suspended=bool(old.get("resolved_suspended") or suspended),
                                      local_pairs=pairs)
@@ -255,9 +274,11 @@ def decide(entries, previous, plans, results, noise, index, *, external_tests=No
                         state["warning_disputed"] = signature
                     elif failed:
                         grade, parents, local, reversed_source, reason = "C", [], False, True, "source_reversed"
+                        state.pop("unconfirmed_signature", None)
                     elif passed and not blocked:
                         # Only independent evidence on the original parent can rescue C.
                         grade, parents, local, reversed_source, reason = "B", [original], True, False, "local_confirmed"
+                        state.pop("unconfirmed_signature", None)
                         if suspended:
                             state.update(resolved_signature=signature, resolved_sign=1, resolved_suspended=True)
                         entry.usage.pop("positive_suspended", None)
@@ -355,7 +376,7 @@ def decide(entries, previous, plans, results, noise, index, *, external_tests=No
         keys = {digest_json(sorted((c["parameter"], c["before"], c["after"]) for c in variant))
                 for variant in variants}
         scopes = [constraints[k] for k in keys if k in constraints]
-        if scopes and any(h.get("source_reversed") or h.get("reason") == "source_conflict" or h.get("local_only") or h.get("resolved_signature")
+        if scopes and any(h.get("source_reversed") or h.get("reason") in ("source_conflict", "insufficient_evidence") or h.get("local_only") or h.get("resolved_signature")
                           for h in history.values() if h["edit"] in keys):
             item.usage["validated_parents"] = [p for p in scopes[0] if all(p in s for s in scopes)]
     for item in live:
