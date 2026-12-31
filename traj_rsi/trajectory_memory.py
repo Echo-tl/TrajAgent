@@ -369,7 +369,8 @@ class TrajectoryMemory:
                 for e in entry.supporting_evidence + entry.counterexamples:
                     position, role = runs.get(e.run_id, (-1, None))
                     key = (e.partition_sha256, e.seed)
-                    if (role in ("reference", "recheck_reference") and e.seed is not None and
+                    if (role in ("reference", "recheck_reference", "normal", "explore_a", "explore_b")
+                            and e.seed is not None and
                             position > last_use.get(eid, -1) and key not in matched[eid]):
                         fresh[key].append(e.validation_gain)
                 votes = [mean(values) for values in fresh.values()]

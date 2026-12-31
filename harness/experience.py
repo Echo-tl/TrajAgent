@@ -156,7 +156,8 @@ class DistilledExperience(CheckedModel):
         return {
             "experience_id": self.experience_id, "source": "distilled", "rule": self.rule,
             **({"usage": {k: v for k, v in self.usage.items()
-                          if k not in ("_retrieval", "validated_parents", "scope_hint", "reference_exclusions")}} if self.usage else {}),
+                          if k not in ("_retrieval", "validated_parents", "scope_hint",
+                                       "reference_exclusions", "interaction_exclusions")}} if self.usage else {}),
             **({"retrieval_match": retrieval} if retrieval else {}),
             **({"lesson": {k: v for k, v in self.lesson.items() if k != "fingerprint"}} if self.lesson else {}),
             "direction": self.usage.get("verified_direction", direction), **self.support_statistics(),
@@ -352,18 +353,34 @@ class ExperienceMemory:
             return bool(entry.evidence_grade == "A" and entry.usage.get("scope_hint")
                         and scope and parent not in scope)
 
+        def conditional_match(entry):
+            cond = entry.usage.get("interaction_condition")
+            scope = entry.usage.get("validated_parents", [])
+            if not (entry.usage.get("interaction_id") and cond and scope and parent and parent not in scope):
+                return False
+            if any(p.keys() != parent.keys() for p in scope):
+                return False
+            if parent_hash in entry.usage.get("interaction_exclusions", []):
+                return False
+            return all(parent.get(k) == v for k, v in cond.items())
+
+        def reference_mode(entry):
+            return bool(entry.evidence_grade == "B" and "reference_exclusions" in entry.usage
+                        and parent not in entry.usage.get("validated_parents", []))
+
         def applicable(entry):
             scope = entry.usage.get("validated_parents")
             reference = entry.evidence_grade == "B" and "reference_exclusions" in entry.usage
             if reference and parent_hash in entry.usage["reference_exclusions"]:
                 return False
             if scope is not None and parent not in scope and not reference:
-                hint = entry.usage.get("scope_hint", {})
-                if (not advisory(entry) or not parent or len(scope) < 2
-                        or any(p.keys() != parent.keys() for p in scope)
-                        or parent_hash in hint.get("excluded", []) or entry.counterexamples
-                        or not entry.action.get("changes")):
-                    return False
+                if not conditional_match(entry):
+                    hint = entry.usage.get("scope_hint", {})
+                    if (not advisory(entry) or not parent or len(scope) < 2
+                            or any(p.keys() != parent.keys() for p in scope)
+                            or parent_hash in hint.get("excluded", []) or entry.counterexamples
+                            or not entry.action.get("changes")):
+                        return False
             exact = entry.action.get("changes")
             edits = exact or entry.action.get("directions")
             if entry.action_type() == "general":
@@ -393,6 +410,8 @@ class ExperienceMemory:
                 multiplier *= 0.75
             if advisory(entry):
                 multiplier *= 0.5
+            elif conditional_match(entry):
+                multiplier *= 0.65
             if meta_policy:
                 return multiplier * entry.usage.get("direction_reliability", 0.5)
             # Paired success is an association, not credit for a particular edit.
@@ -401,7 +420,22 @@ class ExperienceMemory:
         for entry in distilled:
             entry.usage["_retrieval"] = {"class": classes[entry.experience_id],
                                          "confidence_multiplier": reliability(entry)}
-            if ("reference_exclusions" in entry.usage and parent not in entry.usage["validated_parents"]):
+            if entry.usage.get("interaction_id"):
+                if parent in entry.usage.get("validated_parents", []):
+                    entry.usage["_retrieval"].update(
+                        mode="interaction",
+                        condition=entry.usage.get("interaction_condition"),
+                        verified_configs=entry.usage["validated_parents"],
+                        guidance=("Local effect only on this tested configuration. Interaction unconfirmed."
+                                  if entry.usage.get("interaction_local_only") else
+                                  "Verified by paired 2x2 trials on this configuration."))
+                elif conditional_match(entry):
+                    entry.usage["_retrieval"].update(
+                        mode="conditional",
+                        condition=entry.usage.get("interaction_condition"),
+                        verified_configs=entry.usage["validated_parents"],
+                        guidance="Verified conditional interaction under this moderator on another base config. Check whether other differing parameters change the effect.")
+            elif ("reference_exclusions" in entry.usage and parent not in entry.usage["validated_parents"]):
                 entry.usage["_retrieval"].update(mode="reference",
                     guidance="Local evidence from another configuration. Check applicability before using.")
             if entry.usage.get("scope_hint") and entry.evidence_grade == "A":
@@ -435,7 +469,8 @@ class ExperienceMemory:
                                       for c in changes))
                 if effect > 0 and (not entry.counterexamples or entry.usage.get("verified_direction")):
                     match = match_class(entry)
-                    rows.append(((not advisory(entry), match == "exact", match == "similar", entry.evidence_grade == "A",
+                    rows.append(((not advisory(entry) and not conditional_match(entry), match == "exact",
+                                  match == "similar", entry.evidence_grade == "A",
                                   effect * reliability(entry), bool(exact)), mean(gains) > 0, family, entry))
             sides, families = {True: [], False: []}, set()
             for _, positive, family, entry in sorted(rows, key=lambda r: r[0], reverse=True):
@@ -486,7 +521,14 @@ class ExperienceMemory:
                 prioritized = {entry.experience_id for entry in matched}
                 # Backfill only distinct edits. Keep every source in the underlying catalog.
                 ordered = matched + [entry for entry in distilled if entry.experience_id not in prioritized]
-                ordered.sort(key=lambda e: (not advisory(e), match_class(e) == "exact", same_parent(e)), reverse=True)
+                ordered.sort(key=lambda e: (
+                    bool(e.usage.get("interaction_id")) and same_parent(e),
+                    same_parent(e),
+                    conditional_match(e),
+                    not advisory(e) and not reference_mode(e),
+                    not advisory(e),
+                    match_class(e) == "exact",
+                ), reverse=True)
                 unique = {}
                 for entry in ordered:
                     unique.setdefault(edit_key(entry), entry)

@@ -1,0 +1,66 @@
+{
+  "seed": 308,
+  "runs": 100000,
+  "scenarios": {
+    "ordinary_null": {
+      "v307_clean_peers_either": 0.04479,
+      "v308_clean_peers_either": 0.053935,
+      "v307_outlier_either": 0.04424,
+      "v308_outlier_either": 0.05335
+    },
+    "ordinary_unequal_null": {
+      "v307_clean_peers_either": 0.00484,
+      "v308_clean_peers_either": 0.042855,
+      "v307_outlier_either": 0.1005,
+      "v308_outlier_either": 0.10109
+    },
+    "ordinary_unequal_power_1sd": {
+      "v307_clean_peers_either": 0.04639,
+      "v308_clean_peers_either": 0.21335,
+      "v307_outlier_either": 0.1005,
+      "v308_outlier_either": 0.10109
+    },
+    "interaction_null": {
+      "delta_old_df2_either": 0.04939,
+      "delta_new_pooled_either": 0.04561,
+      "ord_old_df2_either": 0.05037,
+      "ord_new_pooled_either": 0.05337,
+      "joint_new_pooled_pos": 0.02123
+    },
+    "interaction_shared_seed_null": {
+      "delta_old_df2_either": 0.04939,
+      "delta_new_pooled_either": 0.04561,
+      "ord_old_df2_either": 0.05037,
+      "ord_new_pooled_either": 0.05337,
+      "joint_new_pooled_pos": 0.02123
+    },
+    "interaction_unequal_ord_null": {
+      "delta_old_df2_either": 0.04939,
+      "delta_new_pooled_either": 0.04268,
+      "ord_old_df2_either": 0.05037,
+      "ord_new_pooled_either": 0.10143,
+      "joint_new_pooled_pos": 0.01576
+    },
+    "interaction_delta_1sd": {
+      "delta_old_df2_either": 0.18137,
+      "delta_new_pooled_either": 0.26401,
+      "ord_old_df2_either": 0.05037,
+      "ord_new_pooled_either": 0.05337,
+      "joint_new_pooled_pos": 0.44711
+    },
+    "interaction_delta_2sd": {
+      "delta_old_df2_either": 0.47236,
+      "delta_new_pooled_either": 0.71089,
+      "ord_old_df2_either": 0.05037,
+      "ord_new_pooled_either": 0.05337,
+      "joint_new_pooled_pos": 0.8792
+    },
+    "interaction_additive_2sd": {
+      "delta_old_df2_either": 0.04939,
+      "delta_new_pooled_either": 0.04561,
+      "ord_old_df2_either": 0.05037,
+      "ord_new_pooled_either": 0.05337,
+      "joint_new_pooled_pos": 0.69275
+    }
+  }
+}

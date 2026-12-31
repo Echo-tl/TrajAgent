@@ -212,14 +212,14 @@ def test_three_arms(tmp_path, monkeypatch, turns):
             return original(args, suite, case, *rest)
         monkeypatch.setattr(runner, "run_case", interrupted)
         assert cli.main(arguments) != 0
-        study, = (tmp_path / "out/memory-v30.7").iterdir()
+        study, = (tmp_path / "out/memory-v30.8").iterdir()
         arguments.extend(["--resume", str(study)])
     assert cli.main(arguments) == 0
     if turns == 4:
         assert seen.count(10) == 1
     workflow, = tmp_path.rglob("workflow.json")
     manifest = json.loads(workflow.read_bytes())
-    assert manifest["comparison"] == "memory-v30.7"
+    assert manifest["comparison"] == "memory-v30.8"
     protocol = json.loads((workflow.parent / "protocol.json").read_bytes())
     assert "max_cards" not in protocol
     assert (protocol["proposer_input_target"], protocol["max_proposals"], protocol["max_probes"]) == (48000, 6, 3)

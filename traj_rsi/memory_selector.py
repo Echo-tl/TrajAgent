@@ -27,13 +27,21 @@ def round_tests(results):
         if len(gains) != 3 or not all(isfinite(g) for g in gains):
             raise ValueError("Incomplete or reused verification")
         variances[eid] = stdev(gains) ** 2
-    pooled = mean(variances.values())
-    tests = {}
+    isolated = {}
+    excluded = {}
     for eid, variance in variances.items():
         peers = [v for other, v in variances.items() if other != eid]
-        # Fall back to the local estimate when this SD exceeds twice the peer RMS.
-        isolate = bool(peers and variance > 4 * mean(peers))
-        df = 2 if isolate else 2 * len(results)
+        peer_mean = mean(peers) if peers else 0.0
+        # Isolate this edit when its SD exceeds 2x peer RMS; exclude extreme outliers (>4x) from peers' pool.
+        isolated[eid] = bool(peers and variance > 4 * peer_mean)
+        excluded[eid] = bool(peers and variance > 16 * peer_mean)
+    pooled_terms = [v for eid, v in variances.items() if not excluded[eid]]
+    pooled = mean(pooled_terms) if pooled_terms else mean(variances.values())
+    pooled_df = 2 * len(pooled_terms) if pooled_terms else 2
+    tests = {}
+    for eid, variance in variances.items():
+        isolate = isolated[eid]
+        df = 2 if isolate else pooled_df
         se = sqrt((variance if isolate else pooled) / 3)
         tests[eid] = dict(test_alpha=0.05, test_df=df, pooled_variance=pooled,
                           local_variance=variance, standard_error=se, isolated=isolate,
@@ -41,8 +49,9 @@ def round_tests(results):
     return tests
 
 
-def prescreen(requests, cards, entries, legal):
+def prescreen(requests, cards, entries, legal, *, limit=MAX_PROBES, excluded_pairs=()):
     """Resolve model references against the frozen evidence, never execute model-supplied configs."""
+    excluded_set = set(excluded_pairs)
     by_id = {e.experience_id: e.require_diagnosis() for e in entries}
     adverse = {(edit_key(e), digest_json(e.conditions["parent_config"])) for e in entries
                if e.conditions.get("parent_config") and e.action.get("changes") and
@@ -52,9 +61,12 @@ def prescreen(requests, cards, entries, legal):
     for rank, req in enumerate(requests):
         check = dict(rank=rank, status="rejected", reason="invalid_schema")
         audit.append(check)
-        if not isinstance(req, dict) or set(req) != set(FIELDS) or not all(
-                isinstance(req[k], str) and 0 < len(req[k].strip()) <= 500
-                for k in FIELDS if k != "evidence"):
+        if not isinstance(req, dict) or set(req) != set(FIELDS):
+            continue
+        if not all(isinstance(req[k], str) and req[k].strip() for k in FIELDS if k != "evidence"):
+            continue
+        # Explanations are free text. Only the card references have a hard length limit.
+        if any(len(req[k].strip()) > 500 for k in ("id", "operation", "target")):
             continue
         eid, op, label = req["id"], req["operation"], req["target"]
         check.update(id=eid, operation=op)
@@ -88,6 +100,9 @@ def prescreen(requests, cards, entries, legal):
                 or child == parent or not legal(parent) or not legal(child)):
             check["reason"] = "invalid_comparison"
             continue
+        if (digest_json(parent), digest_json(child)) in excluded_set:
+            check["reason"] = "covered_by_interaction"
+            continue
         check.update(status="deferred", reason="budget")
         plan = dict(id=eid, edit=edit_key(entry), operation=op, origin=origin,
                     parent=parent, child=child, stamp=card["stamp"], request=req,
@@ -103,7 +118,7 @@ def prescreen(requests, cards, entries, legal):
                 continue
             if any(p["id"] == plan["id"] or p["edit"] == plan["edit"] for p in selected):
                 check.update(status="rejected", reason="duplicate_memory_or_edit")
-            elif len(selected) < MAX_PROBES:
+            elif len(selected) < limit:
                 selected.append(plan)
                 check.update(status="selected", reason=plan["lane"])
                 if lane:
@@ -134,11 +149,13 @@ def verify(plans, seeds, score, higher, reserved):
     return results, len(cache)
 
 
-def decide(entries, previous, plans, results, noise, index):
+def decide(entries, previous, plans, results, noise, index, *, external_tests=None):
     """No trial is treated as evidence of a causal benefit from retrieval."""
     if len(plans) != len({p["id"] for p in plans}) or {p["id"] for p in plans} != set(results):
         raise ValueError("Verification results must match the selected plans")
-    tests = round_tests(results)
+    tests = external_tests if external_tests is not None else round_tests(results)
+    if set(results) - set(tests):
+        raise ValueError("Missing statistical test for verification plan")
     history = dict(previous)
     proposals = {p["id"]: p for p in plans}
     live, audit = [], []
@@ -165,13 +182,17 @@ def decide(entries, previous, plans, results, noise, index):
             local = old.get("local_confirmed", False)
             blocked = (not positive or bool(entry.counterexamples) or
                        (key, digest_json(original)) in opposite)
-            suspended = entry.usage.get("positive_suspended", False)
+            suspended_resolved = (recovered and bool(old.get("resolved_suspended"))
+                                  and entry.usage.get("conflicting_seeds", 0) <= old.get("conflicts", 0))
+            if suspended_resolved:
+                entry.usage.pop("positive_suspended", None)
+            suspended = bool(entry.usage.get("positive_suspended", False)) and not suspended_resolved
             risk = (entry.usage.get("generalization", {}).get("local_only") or
                     entry.usage.get("conflicting_seeds", 0) > old.get("conflicts", 0))
             reversed_source = old.get("source_reversed", False)
             if old.get("warning_disputed") == signature:
                 grade, parents, local, reason = "C", [], False, "unresolved_source"
-            elif recovered and not suspended and entry.usage.get("conflicting_seeds",0) <= old.get("conflicts",0):
+            elif recovered and not suspended and entry.usage.get("conflicting_seeds", 0) <= old.get("conflicts", 0):
                 grade, parents, local, reason = "B", [original], True, "verified_local"
             elif not positive and not entry.counterexamples and not suspended and not reversed_source:
                 local = False
@@ -223,6 +244,7 @@ def decide(entries, previous, plans, results, noise, index):
                         reason = "warning_confirmed" if failed else "local_confirmed"
                         state.pop("warning_disputed", None)
                         state.update(resolved_signature=signature, resolved_sign=-1 if failed else 1,
+                                     resolved_suspended=bool(old.get("resolved_suspended") or suspended),
                                      local_pairs=pairs)
                         entry.usage.pop("positive_suspended", None)
                     elif passed and not positive:
@@ -233,6 +255,8 @@ def decide(entries, previous, plans, results, noise, index):
                     elif passed and not blocked:
                         # Only independent evidence on the original parent can rescue C.
                         grade, parents, local, reversed_source, reason = "B", [original], True, False, "local_confirmed"
+                        if suspended:
+                            state.update(resolved_signature=signature, resolved_sign=1, resolved_suspended=True)
                         entry.usage.pop("positive_suspended", None)
                         state["local_pairs"] = pairs
                     elif not positive and not entry.counterexamples and grade == "B":

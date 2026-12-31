@@ -73,6 +73,19 @@ def test_pending_recovery_and_repeated_distillation(tmp_path):
     assert len(repaired.usage["validated_parents"]) == 1
 
 
+def test_prescreen_accepts_long_explanations():
+    rows = observations()[:1]
+    items = distill(rows)
+    gate(items, llm_model="test")
+    cards = diagnose(items, rows, {}, legal)
+    request = dict(proposal(cards[0]), reason="r" * 878, expected_effect="e" * 501)
+    plans, audit = prescreen([dict(request, reason=" "), dict(request, expected_effect=None),
+                              request], cards, items, legal)
+    assert [a["reason"] for a in audit[:2]] == ["invalid_schema", "invalid_schema"]
+    assert len(plans) == 1
+    assert len(plans[0]["request"]["reason"]) == 878
+
+
 def test_malformed_abstention_and_paired_guard(tmp_path):
     rows = observations()[:1]
     items = distill(rows)

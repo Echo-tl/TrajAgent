@@ -59,7 +59,7 @@ def main(argv=None):
     policy_args = run.add_mutually_exclusive_group()
     policy_args.add_argument("--policy", type=Path, help="Saved optimizer policy version JSON.")
     policy_args.add_argument("--policy-registry", type=Path, help="Directory containing the published policy registry.")
-    evolve = commands.add_parser("evolve", parents=[llm], help="V30.7 multi-start memory evolution and sealed A/B/C evaluation.")
+    evolve = commands.add_parser("evolve", parents=[llm], help="V30.8 multi-start memory evolution and sealed A/B/C evaluation.")
     from harness.token_budget import TokenBudget
     for field, spec in TokenBudget.model_fields.items():
         if field.startswith("diagnosis_"):
@@ -77,7 +77,7 @@ def main(argv=None):
     evolve.add_argument("--gpu-id", type=int)
     evolve.add_argument("--output-dir", type=Path, default=Path("eval_runs/workflows"))
     evolve.add_argument("--parallel", type=int, choices=range(1, 9), help="Concurrent search seeds.")
-    evolve.add_argument("--resume", type=Path, help="Resume an interrupted V30.7 diagnosis directory.")
+    evolve.add_argument("--resume", type=Path, help="Resume an interrupted V30.8 diagnosis directory.")
     evolve.add_argument("--rounds", type=int, choices=range(1, 21), default=3)
     evolve.add_argument("--pilot", action="store_true", help="Short diagnosis only, without sealed testing.")
     evolve.add_argument("--fixed-optimizer-updates", type=int,

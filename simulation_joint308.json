@@ -1,0 +1,182 @@
+{
+  "before": {
+    "n": 3000,
+    "seed": 308,
+    "sigma": 0.01,
+    "baseline": 0.5,
+    "means_a_b_ab": {
+      "only_a": [
+        0.55,
+        0.5,
+        0.55
+      ],
+      "only_b": [
+        0.5,
+        0.55,
+        0.55
+      ],
+      "null": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "additive": [
+        0.53,
+        0.52,
+        0.55
+      ],
+      "synergy": [
+        0.51,
+        0.51,
+        0.58
+      ]
+    },
+    "counts": {
+      "only_a": {
+        "joint": 1398,
+        "confirmed_additive": 1343,
+        "any_rule": 1473
+      },
+      "only_b": {
+        "joint": 1402,
+        "confirmed_additive": 1345,
+        "any_rule": 1474
+      },
+      "null": {
+        "joint": 46,
+        "confirmed_additive": 42,
+        "any_rule": 156
+      },
+      "additive": {
+        "joint": 2788,
+        "confirmed_additive": 2674,
+        "any_rule": 2804
+      },
+      "synergy": {
+        "joint": 2989,
+        "confirmed_additive": 271,
+        "any_rule": 2996
+      }
+    }
+  },
+  "after": {
+    "n": 3000,
+    "seed": 308,
+    "sigma": 0.01,
+    "baseline": 0.5,
+    "means_a_b_ab": {
+      "only_a": [
+        0.55,
+        0.5,
+        0.55
+      ],
+      "only_b": [
+        0.5,
+        0.55,
+        0.55
+      ],
+      "null": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "additive": [
+        0.53,
+        0.52,
+        0.55
+      ],
+      "synergy": [
+        0.51,
+        0.51,
+        0.58
+      ]
+    },
+    "counts": {
+      "only_a": {
+        "joint": 69,
+        "confirmed_additive": 51,
+        "any_rule": 2864
+      },
+      "only_b": {
+        "joint": 77,
+        "confirmed_additive": 54,
+        "any_rule": 2434
+      },
+      "null": {
+        "joint": 11,
+        "confirmed_additive": 8,
+        "any_rule": 155
+      },
+      "additive": {
+        "joint": 1159,
+        "confirmed_additive": 1093,
+        "any_rule": 2014
+      },
+      "synergy": {
+        "joint": 2896,
+        "confirmed_additive": 207,
+        "any_rule": 2955
+      }
+    }
+  },
+  "replication": {
+    "n": 3000,
+    "seed": 1308,
+    "sigma": 0.01,
+    "baseline": 0.5,
+    "means_a_b_ab": {
+      "only_a": [
+        0.55,
+        0.5,
+        0.55
+      ],
+      "only_b": [
+        0.5,
+        0.55,
+        0.55
+      ],
+      "null": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "additive": [
+        0.53,
+        0.52,
+        0.55
+      ],
+      "synergy": [
+        0.51,
+        0.51,
+        0.58
+      ]
+    },
+    "counts": {
+      "only_a": {
+        "joint": 71,
+        "confirmed_additive": 44,
+        "any_rule": 2871
+      },
+      "only_b": {
+        "joint": 92,
+        "confirmed_additive": 55,
+        "any_rule": 2456
+      },
+      "null": {
+        "joint": 10,
+        "confirmed_additive": 3,
+        "any_rule": 161
+      },
+      "additive": {
+        "joint": 1133,
+        "confirmed_additive": 1058,
+        "any_rule": 2045
+      },
+      "synergy": {
+        "joint": 2910,
+        "confirmed_additive": 221,
+        "any_rule": 2956
+      }
+    }
+  }
+}
