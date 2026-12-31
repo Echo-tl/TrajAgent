@@ -40,7 +40,7 @@ def _contrast_test(gains, pooled_var, pooled_df, *, var_scale=1.0, force_isolate
                 threshold=CRITICAL[df] * se)
 
 
-def candidates(entries, tried, legal, tunable, default_config=None, noise=None):
+def candidates(entries, tried, legal, tunable, default_config=None, noise=None, rows=None):
     """Compare the same edit in different contexts or two edits from a shared parent."""
     singles = []
     for entry in entries:
@@ -56,6 +56,26 @@ def candidates(entries, tried, legal, tunable, default_config=None, noise=None):
             continue
         evidence = entry.require_diagnosis().supporting_evidence + entry.counterexamples
         singles.append((entry, parent, name, change["after"], evidence))
+
+    tested_pairs = ({frozenset(r["pair"]) for r in tried.values() if isinstance(r, dict) and r.get("pair")}
+                    if isinstance(tried, dict) else set())
+    config_scores = {}
+    best_score = None
+    higher = singles[0][0].scope.higher_is_better if singles else True
+    sign = 1 if higher else -1
+    if rows:
+        grouped = {}
+        for row in rows:
+            val = row.get("validation")
+            if val is None:
+                continue
+            if row.get("trial_config"):
+                grouped.setdefault(digest_json(row["trial_config"]), []).append(val)
+            if row.get("parent_config") and row.get("gain") is not None:
+                grouped.setdefault(digest_json(row["parent_config"]), []).append(val - sign * row["gain"])
+        config_scores = {k: mean(v) for k, v in grouped.items()}
+        if config_scores:
+            best_score = max(config_scores.values()) if higher else min(config_scores.values())
 
     def anchor_rank(item):
         entry, parent, _, _, evidence = item
@@ -112,16 +132,32 @@ def candidates(entries, tried, legal, tunable, default_config=None, noise=None):
             found[key] = dict(id=key, kind=kind, A=a, B=moderator, arms=arms,
                               sources=[source.experience_id, peer.experience_id],
                               historical_gains=gains, other_parent=other, contrast=contrast,
-                              moderator_diff_count=diff_count, opposite_sign=opposite_sign)
-    # Contrasts within two standard deviations of training noise go last. Then prioritize
-    # opposite-sign single-moderator contrasts and distinct parameter pairs.
+                              moderator_diff_count=diff_count, opposite_sign=opposite_sign,
+                              **({"base_score": config_scores.get(digest_json(base)),
+                                  "other_score": config_scores.get(digest_json(other)),
+                                  "best_score": best_score} if best_score is not None else {}))
+    # Contrasts within two standard deviations of training noise, already-tested parameter pairs,
+    # and low-baseline starts far below the best observed score are deprioritized.
     distinct, variants = {}, []
+    low_gap = max(0.05, 4 * (noise or 0))
+
     def noisy(card):
         # A same_edit contrast combines four scores and a shared_parent gain combines two.
         scores = 4 if card["kind"] == "same_edit" else 2
         return card["contrast"] <= 2 * sqrt(scores) * (noise or 0)
+
+    def pair_tested(card):
+        return frozenset((card["A"], card["B"])) in tested_pairs
+
+    def low_baseline(card):
+        if best_score is None or card.get("base_score") is None:
+            return False
+        return sign * (best_score - card["base_score"]) > low_gap
+
     ordered = sorted(found.values(), key=lambda c: (
         noisy(c),
+        pair_tested(c),
+        low_baseline(c),
         not (c["kind"] == "same_edit" and c["opposite_sign"]),
         c["moderator_diff_count"] != 1,
         -c["contrast"],
@@ -133,7 +169,8 @@ def candidates(entries, tried, legal, tunable, default_config=None, noise=None):
             variants.append(card)
         else:
             distinct[pair] = card
-    return sorted([*distinct.values(), *variants], key=noisy)[:8]
+    return sorted([*distinct.values(), *variants],
+                  key=lambda c: (noisy(c), pair_tested(c), low_baseline(c)))[:8]
 
 
 def select_interaction(reflection, options):
@@ -218,8 +255,8 @@ def evaluate(card, results, source, index, *, shared_tests=None, existing_obs=()
     has_raw = all("parent" in x and "child" in x for x in (*left, *right))
     sign = 1 if source.scope.higher_is_better else -1
 
-    report = dict(round=index, kind=card["kind"], delta=delta, effect=effect, test=delta_test,
-                  prediction_matched=prediction_matched, rules=[], local_tests={},
+    report = dict(round=index, kind=card["kind"], pair=sorted([a, b]), delta=delta, effect=effect,
+                  test=delta_test, prediction_matched=prediction_matched, rules=[], local_tests={},
                   known_obs=sorted(set(existing_obs)), status="insufficient_evidence")
 
     change_a = dict(parameter=a, before=base[a], after=arm_a[a], present_before=True, present_after=True)

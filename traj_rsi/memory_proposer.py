@@ -37,7 +37,8 @@ and predict the effect on validation. Gains are signed so positive means improve
 promote_local tests provisional C on its source for B. replicate tests B locally.
 extend_scope tests B on a different parent for A. review_conflict retests a disputed
 source. split_scope retests an extension and keeps only its supported region if it fails.
-Prioritize conflicting observations, negative actions worth warning against and uncertain
+Prioritize genuine conflicts (both signs clearly above noise), negative actions worth warning against,
+repeatedly deferred promotions/extensions (check previous.deferred_count) and uncertain
 transfer boundaries. Avoid replicating clear, stable gains. Negative-only promote_local
 means verify a warning. Cite each observed sign. Consider recent observations, usage, uncertainty and prior verification before ranking.
 Compare related records for the identical edit across parent configurations. Use delta
@@ -118,9 +119,18 @@ def diagnose(entries, rows, previous, legal, recent_seeds=(), *, noise=None, pri
                               and usage.get("conflicting_seeds", 0) <= old.get("conflicts", 0))
         active_suspended = bool(usage.get("positive_suspended")) and not suspended_resolved
         unresolved_conflicts = usage.get("conflicting_seeds", 0) > (old.get("conflicts", 0) if resolved_here else 0)
-        conflict = bool((entry.counterexamples and not resolved_here) or active_suspended or
+        raw_conflict = bool(entry.counterexamples and not resolved_here)
+        if raw_conflict and prioritize and noise:
+            all_gains = signed_gains(entry)
+            pos_gains = [g for g in all_gains if g > 0]
+            neg_gains = [-g for g in all_gains if g < 0]
+            raw_conflict = bool(len(all_gains) >= 2 and pos_gains and neg_gains
+                                and max(pos_gains) > noise and max(neg_gains) > noise)
+        conflict = bool(raw_conflict or active_suspended or
                         unresolved_conflicts or usage.get("generalization", {}).get("local_only")
                         or old.get("source_reversed"))
+        if entry.counterexamples and not resolved_here and not conflict:
+            continue
         # New search seeds can independently satisfy the ordinary B gate.
         # Distinguish this from accepting an LLM promotion on held-out trials.
         grade = "B" if entry.evidence_grade != "C" or old.get("local_confirmed") else "C"
@@ -194,9 +204,10 @@ def diagnose(entries, rows, previous, legal, recent_seeds=(), *, noise=None, pri
             usage={k: usage.get(k, 0) for k in ("injections", "citations", "cited_matches",
                 "conflicting_seeds", "confirmed_seeds", "mean_cited_match_gain")},
             previous={k: old[k] for k in ("grade", "last_trial", "trial_result", "test_df", "probe_mean_gain", "probe_wins",
-                                          "reason", "last_proposal", "last_condition", "hypothesis", "threshold") if k in old}))
-    return sorted(cards, key=lambda c: (not c["conflict"], c["clear_source"],
-                                       c["grade"] != "C", -abs(c["mean_gain"]), c["id"]))
+                                          "reason", "last_proposal", "last_condition", "hypothesis", "threshold",
+                                          "deferred_count") if k in old}))
+    return sorted(cards, key=lambda c: (not c["conflict"], -(c["previous"].get("deferred_count", 0)),
+                                       c["clear_source"], c["grade"] != "C", -abs(c["mean_gain"]), c["id"]))
 
 
 def propose(provider, cards, folder, index, scope, interactions=()):

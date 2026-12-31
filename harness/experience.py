@@ -423,25 +423,37 @@ class ExperienceMemory:
                                          "confidence_multiplier": reliability(entry)}
             observed = entry.conditions.get("parent_config")
             match = entry.usage["_retrieval"]
-            match["state_match"] = match["class"]
+            validated_parents = entry.usage.get("validated_parents") or []
+            in_validated = isinstance(parent, dict) and parent in validated_parents
             if isinstance(observed, dict) and isinstance(parent, dict):
                 match["parent_diff"] = {
                     key: {"observed": observed.get(key), "current": parent.get(key)}
                     for key in sorted(observed.keys() | parent.keys())
                     if key not in observed or key not in parent or observed[key] != parent[key]}
-                if observed != parent:
+                if match["class"] == "cross_state":
+                    match["state_match"] = "cross_state"
+                elif observed == parent:
+                    match["state_match"] = "exact" if match["class"] == "exact" else "parent_matched"
+                elif in_validated:
+                    match["state_match"] = "verified_parent"
+                else:
                     match["state_match"] = "cross_state"
             else:
                 match["parent_diff"] = None
-            match["evidence_scope"] = ("matched" if match["state_match"] == "exact" else "reference_only")
+                match["state_match"] = match["class"]
+            match["evidence_scope"] = (
+                "matched" if match["state_match"] in ("exact", "parent_matched", "verified_parent")
+                else "reference_only"
+            )
             if entry.usage.get("interaction_id"):
                 if parent in entry.usage.get("validated_parents", []):
+                    local_only = bool(entry.usage.get("interaction_local_only"))
                     entry.usage["_retrieval"].update(
-                        mode="interaction",
+                        mode="interaction_local" if local_only else "interaction",
                         condition=entry.usage.get("interaction_condition"),
                         verified_configs=entry.usage["validated_parents"],
                         guidance=("Local effect only on this tested configuration. Interaction unconfirmed."
-                                  if entry.usage.get("interaction_local_only") else
+                                  if local_only else
                                   "Verified by paired 2x2 trials on this configuration."))
                 elif conditional_match(entry):
                     entry.usage["_retrieval"].update(

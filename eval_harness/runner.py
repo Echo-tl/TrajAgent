@@ -246,7 +246,8 @@ def evaluate_suite(args, policy=None):
                 saved = json.loads(path.read_bytes())
                 if saved["row"]["case_id"] != case.case_id or saved["row"]["seed"] != case.seed:
                     raise ValueError("Invalid seed checkpoint")
-                args.baseline_pool.restore_baseline(partition, saved["baseline"], args.output_dir.parent)
+                study_root = getattr(args, "baseline_root", None) or args.output_dir.parent
+                args.baseline_pool.restore_baseline(partition, saved["baseline"], study_root)
                 return saved["row"]
             row = run_with_retry(args, case, output, lambda: run_case(
                 args, suite, case, source, output, evaluation_id, llm_model, policy))

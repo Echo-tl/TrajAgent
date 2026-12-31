@@ -67,6 +67,22 @@ def summarize(report, suite, arm):
                 train_calls=sum(c["physical_train_calls"] for c in cases))
 
 
+def _shared_baseline_pool(target, suite):
+    """Restore arm A's verified default baselines so B and C across rounds never retrain baseline."""
+    pool = BaselinePool(share_po=False)
+    marker = target / "baseline" / "A" / "checkpoint.json"
+    if not marker.exists():
+        return pool
+    eval_dir = target / "baseline" / "A" / read_json(marker)["evaluation"]
+    for case in suite.cases:
+        seed_file = eval_dir / f"seed-{case.seed}.json"
+        if seed_file.exists():
+            saved = read_json(seed_file)
+            if "baseline" in saved:
+                pool.restore_baseline((case.partition.sha256, case.seed), saved["baseline"], target)
+    return pool
+
+
 def evaluate_round(args, source, folder, output, index):
     suite = diagnostic_suite(source, args.eval_search_turns)
     paths = catalogs(folder, suite)
@@ -76,6 +92,7 @@ def evaluate_round(args, source, folder, output, index):
     if suite_path.exists() and read_json(suite_path) != raw:
         raise ValueError("Frozen evaluation suite changed")
     write_json(suite_path, raw)
+    pool = _shared_baseline_pool(target, suite)
     result = {}
     for arm, memory in {"A": None, **paths}.items():
         # A has no round-dependent input. Cache it once, including its actual seed scores.
@@ -94,7 +111,7 @@ def evaluate_round(args, source, folder, output, index):
                 trajectory_policy=False, experience_retrieval=memory is not None,
                 distilled_experiences=memory, compare_to=None, output_dir=directory,
                 save_weights=True, parallel=args.parallel or 1, diagnosis_checkpoint=True,
-                baseline_pool=BaselinePool())
+                baseline_pool=pool, baseline_root=target)
             report, run = evaluate_suite(opts, INITIAL_POLICY)
             if memory and digest_file(memory) != key["memory"]:
                 raise ValueError(f"Catalog changed during evaluation: {memory}")

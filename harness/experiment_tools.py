@@ -59,7 +59,7 @@ def install_experiment_tools(registry, backend: TrainingBackend, model_profile):
             pool = getattr(state, "baseline_pool", None)
             if pool is not None and state.stage == Stage.BASELINE and not (action or parent):
                 validation, test, trained_artifacts = pool.train(state, backend, exp_id, sessions)
-            elif pool is not None and state.stage == Stage.OPTIMIZE_PO and augmentation is None:
+            elif pool is not None and getattr(pool, "share_po", True) and state.stage == Stage.OPTIMIZE_PO and augmentation is None:
                 validation, test, trained_artifacts = pool.train_po(state, backend, exp_id, sessions, overrides)
             else:
                 state.trace("training_start", exp_id=exp_id)

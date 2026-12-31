@@ -31,10 +31,10 @@ python cli.py evolve --model MHSA --dataset geolife --data-root ../data --llm-mo
 
 - frozen_eval/suite.json 保存评测协议。三个固定新种子为 20000、20001、20002。每组从相同默认配置开始，内层验证在基线和候选中选择胜者，再用外层验证集给胜者打分。单步指一次调参机会，一次可改多个合法参数。
 - frozen_eval/curve.json 按轮给出 A 无记忆、B 普通记忆、C 进化记忆的逐种子分数、均值、样本标准差、训练调用数、配对增益和原始报告路径。paired_gains 已统一方向，正值表示前者更好。每轮也有 round-XX/comparison.json。
-- A 没有依赖轮次的输入，只运行一次。reused_A 为 true 时不要重复累计 A 的成本。四轮共 9 组、27 个种子任务，正常每个任务训练基线和一个候选，共 54 次训练，不含重试。评测日志不会写入进化轨迹库。
+- A 没有依赖轮次的输入，只运行一次；B/C 各轮在同种子上直接复用 A 验证过的默认基线（PO 试验仍各自独立），避免重复训练基线并消除基线随机抖动。reused_A 为 true 时不要重复累计 A 的成本。四轮共 9 组、27 个种子任务，单步评测正常仅需 3 次基线 + 27 次候选 = 30 次训练（2 步评测为 57 次），不含重试。评测日志不会写入进化轨迹库。
 - 新种子仍使用进化阶段的同一外层验证样本。曲线是诊断指标，不能当成未见样本的测试成绩。仅新进化流程可另行生成 final/comparison.json。不要根据诊断分数重复挑选封闭测试结果。
 - 旧快照复用测量的是 V30.9 对历史知识的使用效果。要评估新检索对后续知识生产的影响，需从空记忆进化。
 
 ## 检索变化
 
-组合验证记录不再自动置顶。在相同匹配条件下，优先比较扣除标准误后的效果幅度乘以可靠性，保留正向建议与警告的交替检索。动作具体程度由 action_specificity 表示。retrieval_match 中的 state_match、parent_diff、evidence_scope 描述状态匹配、历史值与当前值差异、证据是否仅供参考。旧快照的存储结构保持兼容。
+组合验证记录不再自动置顶。在相同匹配条件下，优先比较扣除标准误后的效果幅度乘以可靠性，保留正向建议与警告的交替检索。动作具体程度由 action_specificity 表示。retrieval_match 中的 state_match（exact / parent_matched / verified_parent / cross_state）、parent_diff、evidence_scope（matched / reference_only）描述状态匹配、历史值与当前值差异与证据适用范围；交互未证实的局部回收规则单独记为 interaction_local 模式。旧快照的存储结构保持兼容。

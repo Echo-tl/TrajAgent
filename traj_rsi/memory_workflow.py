@@ -51,7 +51,7 @@ def update(archive, previous, folder, index, probe, reserved, provider, recent_s
                            if r.get("role") == "initial" and r.get("step_id") == "optimize_po:1"
                            and r.get("parent_config")), None)
     options = interactions.candidates(exact, trials, probe.legal, tunable,
-                                      default_config=default_config, noise=noise) if index else []
+                                      default_config=default_config, noise=noise, rows=rows) if index else []
     cards = diagnose(evolving, rows, previous, probe.legal, recent_seeds, noise=noise, prioritize=True) if index else []
     card_hash = digest_json([cards, options])
     scope = dict(task=archive.task, noise=noise, seeds=sorted(recent_seeds))
@@ -87,6 +87,14 @@ def update(archive, previous, folder, index, probe, reserved, provider, recent_s
     ordinary_tests = {p["id"]: shared_tests[p["id"]] for p in ordinary}
     live, state, decisions = decide(evolving, previous, ordinary, ordinary_results, noise, index,
                                     external_tests=ordinary_tests)
+    selected_ids = {p["id"] for p in ordinary}
+    for eid in selected_ids:
+        if eid in state:
+            state[eid]["deferred_count"] = 0
+    for item in screening:
+        eid = item.get("id")
+        if item.get("status") == "deferred" and item.get("reason") == "budget" and eid in state and eid not in selected_ids:
+            state[eid]["deferred_count"] = previous.get(eid, {}).get("deferred_count", 0) + 1
     if hypothesis:
         source = next(e for e in exact if e.experience_id == hypothesis["sources"][0])
         existing_obs = [f"{obs.run_id}/{obs.step_id}" for item in exact

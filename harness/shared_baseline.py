@@ -20,7 +20,8 @@ def data_digest(sessions):
 
 
 class BaselinePool:
-    def __init__(self):
+    def __init__(self, *, share_po=True):
+        self.share_po = share_po
         self.entries = {}
         self.outer_scores = {}
         self.trials = {}
