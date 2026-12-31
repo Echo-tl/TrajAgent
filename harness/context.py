@@ -170,6 +170,9 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
             # Keep routing provenance in the trace only, outside the paired request.
             payload["po_decision"].pop("mode_reason", None)
             system += " Follow po_decision and the effective change limit relative to po_parent_configuration. "
+            system += (" Memory action_specificity describes the edit only. Check retrieval_match.state_match"
+                       " and parent_diff against po_parent_configuration. For reference_only evidence,"
+                       " historical gains are not verified on the current state.")
             if decision.get("search_mode"):
                 system += (" Use po_decision.search_mode as a soft search preference. Exploit: use the target"
                            " or refine the best known edit. Verify: test target_memory_id in isolation on the"

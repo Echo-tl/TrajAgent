@@ -68,9 +68,9 @@ conditional diffusion sample per next event. MAE measures event gaps in source t
 See [the smoke runs](docs/sequence_smoke.json) for example outputs. The sample runs check
 execution only and do not estimate model quality.
 
-### TrajRSI-Memory V30.7
+### TrajRSI-Memory V30.9
 
-See [V30.7 运行与验收说明](MEMORY_V30_7.md). The evolve command uses a fixed PO agent
+See [V30.9 逐轮评测与快照复用](MEMORY_V30_9.md). The evolve command uses a fixed PO agent
 with recursive memory updates. Each study starts with an empty cross-run catalog.
 Set the OpenAI-compatible endpoint and credentials in your environment.
 The endpoint receives model instructions, route metadata, diagnostic evidence and optimization feedback.
@@ -82,9 +82,10 @@ python cli.py evolve --model MHSA --dataset geolife --mode po --data-root ../dat
 The initial search uses three opening branches and later rounds use two, sharing
 the baseline within each seed. The proposer sees eligible evidence summaries up
 to the input token budget. Each round selects up to three exact edits for fresh paired trials on the diagnosis
-partition. The frozen A/B/C evaluation runs independent searches for the fixed
+partition. Every round freezes both catalogs for one-turn validation on fixed seeds.
+The frozen A/B/C evaluation runs independent searches for the fixed
 agent, incremental distillation and recursive memory. Results are in
-`eval_runs/workflows/memory-v30.7/<id>/final/comparison.json`. Use `--pilot` for a
+`eval_runs/workflows/memory-v30.9/<id>/final/comparison.json`. Use `--pilot` for a
 short run without sealed evaluation. Use `--no-final-test` to defer formal evaluation.
 
 ### Fixed-task Harness evaluation

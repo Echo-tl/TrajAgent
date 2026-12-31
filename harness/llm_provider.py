@@ -54,7 +54,7 @@ FALLBACK_ERRORS = ("APIConnectionError", "InternalServerError")
 KEY_STATUS = (401, 402, 403, 429)
 # Seconds each endpoint gets, in route order. The last configured endpoint always gets the final, longest wait.
 # Inner decisions are short; outer proposals think for thousands of tokens.
-INNER_WAITS = (30, 30, 100)
+INNER_WAITS = (100, 100, 100)
 OUTER_WAITS = (100, 100, 150)
 # Fallback endpoints in the order they are tried, by environment variable prefix.
 FALLBACK_PREFIXES = ("TRAJAGENT_LLM_FALLBACK", "TRAJAGENT_LLM_FALLBACK2")

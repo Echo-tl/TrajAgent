@@ -122,7 +122,7 @@ def evaluate(args):
         return obj
 
     protocol = snapshot("protocol")
-    v30 = protocol.get("memory_version") in (30, "30.1", "30.2", "30.3", "30.4", "30.5", "30.6", "30.7", "30.8")
+    v30 = protocol.get("memory_version") in (30, "30.1", "30.2", "30.3", "30.4", "30.5", "30.6", "30.7", "30.8", "30.9")
     if v30 and result.get("pilot"):
         raise ValueError("Pilot runs cannot open the sealed test.")
     suite = Suite.model_validate(snapshot("final_suite"))
@@ -235,7 +235,7 @@ def evaluate(args):
             llm_model=suite.llm_model, llm_base_url=args.llm_base_url,
             trajectory_policy=v1, experience_retrieval=plan[arm].get("experience_retrieval", True),
             distilled_experiences=None if v1 and arm in ("A", "B") else memory,
-            search_curve=protocol.get("memory_version") in ("30.5", "30.6", "30.7", "30.8"),
+            search_curve=protocol.get("memory_version") in ("30.5", "30.6", "30.7", "30.8", "30.9"),
             compare_to=None, output_dir=output / arm, save_weights=True, sealed_final=True)
         report, directory = evaluate_suite(options, policy)
         cases = report["cases"]
@@ -248,7 +248,7 @@ def evaluate(args):
         if v1 or v30:
             if snapshot(memory_key + "_memory") != memories[memory_key]:
                 raise ValueError("Memory changed during final evaluation.")
-            if protocol.get("memory_version") in ("30.4", "30.5", "30.6", "30.7", "30.8"):
+            if protocol.get("memory_version") in ("30.4", "30.5", "30.6", "30.7", "30.8", "30.9"):
                 plan[arm]["memory_rates"] = memory_rates(cases)
             if options.search_curve:
                 plan[arm]["search_curve"] = curve_summary(cases, suite)

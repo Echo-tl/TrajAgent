@@ -161,7 +161,8 @@ class DistilledExperience(CheckedModel):
             **({"retrieval_match": retrieval} if retrieval else {}),
             **({"lesson": {k: v for k, v in self.lesson.items() if k != "fingerprint"}} if self.lesson else {}),
             "direction": self.usage.get("verified_direction", direction), **self.support_statistics(),
-            "evidence_grade": self.evidence_grade, "applicability_type": self.action_type(),
+            "evidence_grade": self.evidence_grade, "action_specificity": ("concrete" if self.action_type() == "exact" else self.action_type()),
+            **({"applicability_type": self.action_type()} if self.action_type() != "exact" else {}),
             "epochs": self.conditions.get("epochs"),
             "action": self.action, "validation_status": self.validation_status, "quality": self.quality,
             "supporting_partitions": self.supporting_partitions,
@@ -420,6 +421,19 @@ class ExperienceMemory:
         for entry in distilled:
             entry.usage["_retrieval"] = {"class": classes[entry.experience_id],
                                          "confidence_multiplier": reliability(entry)}
+            observed = entry.conditions.get("parent_config")
+            match = entry.usage["_retrieval"]
+            match["state_match"] = match["class"]
+            if isinstance(observed, dict) and isinstance(parent, dict):
+                match["parent_diff"] = {
+                    key: {"observed": observed.get(key), "current": parent.get(key)}
+                    for key in sorted(observed.keys() | parent.keys())
+                    if key not in observed or key not in parent or observed[key] != parent[key]}
+                if observed != parent:
+                    match["state_match"] = "cross_state"
+            else:
+                match["parent_diff"] = None
+            match["evidence_scope"] = ("matched" if match["state_match"] == "exact" else "reference_only")
             if entry.usage.get("interaction_id"):
                 if parent in entry.usage.get("validated_parents", []):
                     entry.usage["_retrieval"].update(
@@ -470,8 +484,8 @@ class ExperienceMemory:
                 if effect > 0 and (not entry.counterexamples or entry.usage.get("verified_direction")):
                     match = match_class(entry)
                     rows.append(((not advisory(entry) and not conditional_match(entry), match == "exact",
-                                  match == "similar", entry.evidence_grade == "A",
-                                  effect * reliability(entry), bool(exact)), mean(gains) > 0, family, entry))
+                                  match == "similar", effect * reliability(entry),
+                                  entry.evidence_grade == "A", bool(exact)), mean(gains) > 0, family, entry))
             sides, families = {True: [], False: []}, set()
             for _, positive, family, entry in sorted(rows, key=lambda r: r[0], reverse=True):
                 action = edit_key(entry)
@@ -522,7 +536,6 @@ class ExperienceMemory:
                 # Backfill only distinct edits. Keep every source in the underlying catalog.
                 ordered = matched + [entry for entry in distilled if entry.experience_id not in prioritized]
                 ordered.sort(key=lambda e: (
-                    bool(e.usage.get("interaction_id")) and same_parent(e),
                     same_parent(e),
                     conditional_match(e),
                     not advisory(e) and not reference_mode(e),

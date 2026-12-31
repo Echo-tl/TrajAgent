@@ -212,14 +212,14 @@ def test_three_arms(tmp_path, monkeypatch, turns):
             return original(args, suite, case, *rest)
         monkeypatch.setattr(runner, "run_case", interrupted)
         assert cli.main(arguments) != 0
-        study, = (tmp_path / "out/memory-v30.8").iterdir()
+        study, = (tmp_path / "out/memory-v30.9").iterdir()
         arguments.extend(["--resume", str(study)])
     assert cli.main(arguments) == 0
     if turns == 4:
         assert seen.count(10) == 1
     workflow, = tmp_path.rglob("workflow.json")
     manifest = json.loads(workflow.read_bytes())
-    assert manifest["comparison"] == "memory-v30.8"
+    assert manifest["comparison"] == "memory-v30.9"
     protocol = json.loads((workflow.parent / "protocol.json").read_bytes())
     assert "max_cards" not in protocol
     assert (protocol["proposer_input_target"], protocol["max_proposals"], protocol["max_probes"]) == (48000, 6, 3)
@@ -240,8 +240,12 @@ def test_three_arms(tmp_path, monkeypatch, turns):
     for arm in summary["arms"].values():
         curve = arm["search_curve"]
         assert len(curve["by_seed"]) == 3
-        assert f"Best@{turns}" in curve["stats"]
-        if turns == 4:
-            assert curve["stats"]["AUC"]["mean"] == pytest.approx(3 * curve["stats"]["normalized_AUC"]["mean"])
+        assert set(curve["stats"]) == {"Best@1"}
+    frozen = json.loads((workflow.parent / "frozen_eval/curve.json").read_bytes())
+    assert frozen["turns"] == 1 and len(frozen["rounds"]) == 3
+    assert frozen["seeds"] == [20000, 20001, 20002]
+    assert [r["reused_A"] for r in frozen["rounds"]] == [False, True, True]
+    assert len(list((workflow.parent / "frozen_eval").rglob("report.json"))) == 7
+    assert protocol["suites"][0]["budget"]["stage_turns"] == turns
     assert summary["paired_memory_seeds"] == [100, 101, 102]
     assert len(list((workflow.parent / "final").glob("*/*/report.json"))) == 3

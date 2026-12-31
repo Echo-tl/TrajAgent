@@ -59,7 +59,7 @@ def main(argv=None):
     policy_args = run.add_mutually_exclusive_group()
     policy_args.add_argument("--policy", type=Path, help="Saved optimizer policy version JSON.")
     policy_args.add_argument("--policy-registry", type=Path, help="Directory containing the published policy registry.")
-    evolve = commands.add_parser("evolve", parents=[llm], help="V30.8 multi-start memory evolution and sealed A/B/C evaluation.")
+    evolve = commands.add_parser("evolve", parents=[llm], help="V30.9 multi-start memory evolution and sealed A/B/C evaluation.")
     from harness.token_budget import TokenBudget
     for field, spec in TokenBudget.model_fields.items():
         if field.startswith("diagnosis_"):
@@ -77,13 +77,17 @@ def main(argv=None):
     evolve.add_argument("--gpu-id", type=int)
     evolve.add_argument("--output-dir", type=Path, default=Path("eval_runs/workflows"))
     evolve.add_argument("--parallel", type=int, choices=range(1, 9), help="Concurrent search seeds.")
-    evolve.add_argument("--resume", type=Path, help="Resume an interrupted V30.8 diagnosis directory.")
+    evolve.add_argument("--resume", type=Path, help="Resume an interrupted V30.9 diagnosis directory.")
     evolve.add_argument("--rounds", type=int, choices=range(1, 21), default=3)
     evolve.add_argument("--pilot", action="store_true", help="Short diagnosis only, without sealed testing.")
     evolve.add_argument("--fixed-optimizer-updates", type=int,
                         help="MHSA control: exact optimizer updates per trial, including baseline and final arms.")
-    evolve.add_argument("--search-turns", type=int, choices=range(1, 21),
-                        help="Formal PO turns per case for sequence models and MulT-TTE (default 4).")
+    evolve.add_argument("--reuse-rounds", type=Path, help="Evaluate frozen round-XX catalogs only (1231, MHSA or rounds directory).")
+    evolve.add_argument("--check-rounds", action="store_true", help="Validate --reuse-rounds offline without training.")
+    evolve.add_argument("--eval-search-turns", type=int, choices=range(1, 21), default=1,
+                        help="PO turns for frozen validation and sealed final (default 1).")
+    evolve.add_argument("--search-turns", "--evolve-search-turns", type=int, choices=range(1, 21),
+                        help="Evolution PO turns per case for sequence models and MulT-TTE (default 4).")
     evolve.add_argument("--comparison-max-epochs", type=int,
                         help="Override the per-training epoch cap for diagnosis and paired evaluation.")
     evolve.add_argument("--comparison-patience", type=int,

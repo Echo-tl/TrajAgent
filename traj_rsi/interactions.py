@@ -40,7 +40,7 @@ def _contrast_test(gains, pooled_var, pooled_df, *, var_scale=1.0, force_isolate
                 threshold=CRITICAL[df] * se)
 
 
-def candidates(entries, tried, legal, tunable, default_config=None):
+def candidates(entries, tried, legal, tunable, default_config=None, noise=None):
     """Compare the same edit in different contexts or two edits from a shared parent."""
     singles = []
     for entry in entries:
@@ -113,9 +113,15 @@ def candidates(entries, tried, legal, tunable, default_config=None):
                               sources=[source.experience_id, peer.experience_id],
                               historical_gains=gains, other_parent=other, contrast=contrast,
                               moderator_diff_count=diff_count, opposite_sign=opposite_sign)
-    # Prioritize opposite-sign single-moderator contrasts and distinct parameter pairs first.
+    # Contrasts within two standard deviations of training noise go last. Then prioritize
+    # opposite-sign single-moderator contrasts and distinct parameter pairs.
     distinct, variants = {}, []
+    def noisy(card):
+        # A same_edit contrast combines four scores and a shared_parent gain combines two.
+        scores = 4 if card["kind"] == "same_edit" else 2
+        return card["contrast"] <= 2 * sqrt(scores) * (noise or 0)
     ordered = sorted(found.values(), key=lambda c: (
+        noisy(c),
         not (c["kind"] == "same_edit" and c["opposite_sign"]),
         c["moderator_diff_count"] != 1,
         -c["contrast"],
@@ -127,7 +133,7 @@ def candidates(entries, tried, legal, tunable, default_config=None):
             variants.append(card)
         else:
             distinct[pair] = card
-    return [*distinct.values(), *variants][:8]
+    return sorted([*distinct.values(), *variants], key=noisy)[:8]
 
 
 def select_interaction(reflection, options):

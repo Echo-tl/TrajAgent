@@ -201,7 +201,7 @@ def test_three_endpoints_are_tried_in_order_with_inner_waits():
         provider = OpenAICompatibleProvider("self-hosted/model", tool_mode="text", base_url="http://primary")
         call = provider.complete(MESSAGES, TOOLS, 1, float("inf"))
     assert [(url, request["model"], request["timeout"], request["api_key"]) for url, request in sent] == [
-        ("http://primary", "self-hosted/model", 30, "secret-key"), ("http://hosted", "hosted-model", 30, "secret-key"),
+        ("http://primary", "self-hosted/model", 100, "secret-key"), ("http://hosted", "hosted-model", 100, "secret-key"),
         ("http://official", "official-model", 100, "other-key")]
     assert call.fallback_model == "official-model" and call.exchange["primary_error"] == "APITimeoutError"
     assert "other-key" not in json.dumps(call.exchange)
@@ -216,12 +216,12 @@ def test_endpoint_waits_follow_route_count_and_budget():
     # With no fallback, the only endpoint gets the final, longest wait.
     assert sent[0][1]["timeout"] == 100
 
-    # With one fallback, it is the last endpoint and gets the longest wait.
+    # Both inner routes use the archived 100-second timeout.
     module, sent = routed_openai({"http://primary": "APITimeoutError"})
     with patch.dict(sys.modules, {"openai": module}), patch.dict("os.environ", FALLBACK_ENV):
         OpenAICompatibleProvider("self-hosted/model", tool_mode="text", base_url="http://primary").complete(
             MESSAGES, TOOLS, 1, float("inf"))
-    assert [request["timeout"] for _, request in sent] == [30, 100]
+    assert [request["timeout"] for _, request in sent] == [100, 100]
 
     # The remaining budget caps every wait.
     module, sent = routed_openai({"http://primary": "APITimeoutError"})

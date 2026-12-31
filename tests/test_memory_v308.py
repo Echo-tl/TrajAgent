@@ -393,3 +393,38 @@ def test_cross_run_legal_controls_and_memory_rates():
     rates = memory_rates(cases)
     assert rates["interaction"]["hits"] == 1 and rates["interaction"]["win_rate"] == 1.0
     assert rates["conditional"]["hits"] == 1 and rates["conditional"]["win_rate"] == 0.0
+
+
+def test_noisy_contrasts_rank_after_clear_ones():
+    tunable = {"width": {}, "lr": {}, "drop": {}}
+    base = dict(width=32, lr=.001, drop=.1)
+    rows = []
+    # A tiny opposite-sign contrast on width and a clear same-sign contrast on drop.
+    for i, (parent, name, after, gain) in enumerate([
+            (base, "width", 64, .004), ({**base, "lr": .002}, "width", 64, -.004),
+            (base, "drop", .3, .20), ({**base, "lr": .002}, "drop", .3, .05)]):
+        row = dict(history()[0], run_id=f"r{i}", seed=10 + i, exp_id=f"e{i}", parent_config=parent,
+                   parent_config_sha256=digest_json(parent), gain=gain,
+                   outcome="improved" if gain > 0 else "regressed",
+                   effective_changes=[dict(parameter=name, before=parent[name], after=after)])
+        rows.append(row)
+    entries = distill(rows, keep_ties=True)
+    legal = lambda config: True
+    before = interactions.candidates(entries, {}, legal, tunable)
+    after = interactions.candidates(entries, {}, legal, tunable, noise=.01)
+    assert before[0]["opposite_sign"] and before[0]["contrast"] < .02
+    assert after[0]["contrast"] > .04 and {c["id"] for c in before} == {c["id"] for c in after}
+    flags = [c["contrast"] <= (.04 if c["kind"] == "same_edit" else .02 * 2 ** .5) for c in after]
+    assert flags == sorted(flags)
+
+
+def test_single_ordinary_slot_follows_llm_rank():
+    entries = distill(observations(), keep_ties=True)
+    for entry in entries:
+        entry.usage = {}
+    cards = diagnose(entries, observations(), {}, lambda c: True)
+    requests = [proposal(card) for card in cards]
+    for order in (requests, requests[::-1]):
+        plans, audit = prescreen(order, cards, entries, lambda c: True, limit=1)
+        first = next(a["id"] for a in audit if a["status"] != "rejected")
+        assert [p["id"] for p in plans] == [first]

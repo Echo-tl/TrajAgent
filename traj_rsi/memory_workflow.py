@@ -1,4 +1,4 @@
-"""V30.8: one fixed PO agent, multi-start search and two frozen memory catalogs."""
+"""V30.9: one fixed PO agent, multi-start search and two frozen memory catalogs."""
 from argparse import Namespace
 from uuid import uuid4
 from pathlib import Path
@@ -14,7 +14,7 @@ from harness.selection import RunnableSelection, catalog_selection, select_from_
 from harness.state import write_json
 from harness.shared_baseline import BaselinePool
 from .initial_exploration import first_edit, alternative_start
-from . import interactions
+from . import interactions, frozen_rounds
 from .distill import distill
 from .lessons import directional_rules, general_rules
 from .memory_probe import Probe
@@ -51,7 +51,7 @@ def update(archive, previous, folder, index, probe, reserved, provider, recent_s
                            if r.get("role") == "initial" and r.get("step_id") == "optimize_po:1"
                            and r.get("parent_config")), None)
     options = interactions.candidates(exact, trials, probe.legal, tunable,
-                                      default_config=default_config) if index else []
+                                      default_config=default_config, noise=noise) if index else []
     cards = diagnose(evolving, rows, previous, probe.legal, recent_seeds, noise=noise, prioritize=True) if index else []
     card_hash = digest_json([cards, options])
     scope = dict(task=archive.task, noise=noise, seeds=sorted(recent_seeds))
@@ -141,6 +141,8 @@ def run_study(args, suite, final, output, rounds, provider):
                     if opening and opening not in prior_edits:
                         prior_edits.append(opening)
             records.append(read_json(folder / "budget.json"))
+            if not args.pilot:
+                frozen_rounds.evaluate_round(args, suite, folder, output, index)
             continue
         current = suite.model_copy(update={"cases": cases})
         path = folder / "suite.json"
@@ -213,10 +215,24 @@ def run_study(args, suite, final, output, rounds, provider):
         records.append(record)
         write_json(folder / "budget.json", record)
         print(record, flush=True)
+        if not args.pilot:
+            frozen_rounds.evaluate_round(args, suite, folder, output, index)
     return records, folder
 
 
 def run_workflow(args):
+    args.eval_search_turns = getattr(args, "eval_search_turns", 1)
+    if getattr(args, "reuse_rounds", None):
+        import os
+        if (args.pilot or args.query or args.search_turns or args.comparison_max_epochs
+                or args.comparison_patience or args.fixed_optimizer_updates or args.sample_users):
+            raise ValueError("Replay uses the archived training suite. Do not override evolution settings.")
+        from harness.llm_provider import load_dotenv_file
+        load_dotenv_file()
+        args.llm_base_url = args.llm_base_url or os.environ.get("TRAJAGENT_LLM_BASE_URL")
+        return frozen_rounds.replay(args)
+    if getattr(args, "check_rounds", False):
+        raise ValueError("--check-rounds requires --reuse-rounds")
     if not args.llm_model or not args.data_root or not isinstance(args.llm_extra_body, dict):
         raise ValueError("Supply --llm-model, --data-root and a valid LLM configuration.")
     # Freeze the same inference settings for the agent, the proposer and all final arms.
@@ -241,17 +257,19 @@ def run_workflow(args):
     if not isinstance(result, RunnableSelection):
         raise ValueError(result.model_dump_json())
     suite, _, final = suite_builder.prepare_suites(args, result.selection)
+    if not args.pilot:
+        final = frozen_rounds.with_turns(final, args.eval_search_turns)
     if (suite.mode != "po" or not (sequence.nested_validation(suite) or suite.model == "MulT-TTE")
             or suite.purpose != "diagnosis" or final.purpose != "final_test"
             or {c.seed for c in suite.cases} & {c.seed for c in final.cases}):
-        raise ValueError("V30.8 requires nested PO with a separate sealed test suite.")
+        raise ValueError("V30.9 requires nested PO with a separate sealed test suite.")
     if not args.pilot and (len(suite.cases) != 3 or {c.seed for c in suite.cases} != {10, 11, 12}):
-        raise ValueError("Formal V30.8 runs require exactly the three initial seeds 10, 11 and 12.")
+        raise ValueError("Formal V30.9 runs require exactly the three initial seeds 10, 11 and 12.")
     if not provider.base_url:
         raise ValueError("Supply --llm-base-url or TRAJAGENT_LLM_BASE_URL.")
     args.llm_base_url = provider.base_url
     rounds = args.rounds or 3
-    output = args.output_dir.resolve() / "memory-v30.8" / uuid4().hex
+    output = args.output_dir.resolve() / "memory-v30.9" / uuid4().hex
     resume = getattr(args, "resume", None)
     if resume:
         output = resume.resolve()
@@ -266,7 +284,7 @@ def run_workflow(args):
     root = Path(__file__).resolve().parents[1]
     workflow_hash = digest_json({str(p.relative_to(root).as_posix()): digest_json(p.read_text("utf8"))
                                  for sub in ("traj_rsi", "eval_harness") for p in (root / sub).glob("*.py")})
-    identity = dict(memory_version="30.8", paired_alpha=0.05, source=harness_source(), workflow_hash=workflow_hash,
+    identity = dict(memory_version="30.9", paired_alpha=0.05, source=harness_source(), workflow_hash=workflow_hash,
         device=args.gpu_id, pilot=args.pilot,
         endpoint_hash=digest_json(provider.base_url), max_probes=MAX_PROBES, rounds=rounds,
         proposer_input_target=budgets["proposer_input_target"], max_proposals=MAX_REQUESTS,
@@ -291,7 +309,7 @@ def run_workflow(args):
     workflow = output / "workflow.json"
     write_json(workflow, dict(completed=True, final_test_run=False, freeze=freeze, rounds=rounds,
         initial_policy=INITIAL_POLICY.policy_version, active_policy=INITIAL_POLICY.policy_version,
-        budgets=records, pilot=args.pilot, comparison="memory-v30.8"))
+        budgets=records, pilot=args.pilot, comparison="memory-v30.9"))
     if not args.pilot and not args.no_final_test:
         from .final import evaluate
         evaluate(Namespace(workflow=workflow, data_root=args.data_root, llm_base_url=provider.base_url))

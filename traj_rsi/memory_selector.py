@@ -108,11 +108,14 @@ def prescreen(requests, cards, entries, legal, *, limit=MAX_PROBES, excluded_pai
                     parent=parent, child=child, stamp=card["stamp"], request=req,
                     lane=review_lane(op))
         pool.append((check, plan))
-    pool.sort(key=lambda pair: (pair[1]["lane"] == "replicate",
-                                shown[pair[1]["id"]].get("clear_source", False)))
+    # A shortened budget cannot cover every priority, so follow the LLM rank alone.
+    ranked = limit < len(PRIORITIES)
+    if not ranked:
+        pool.sort(key=lambda pair: (pair[1]["lane"] == "replicate",
+                                    shown[pair[1]["id"]].get("clear_source", False)))
     selected = []
     # One per priority first. Fill vacancies by LLM rank, including local replication.
-    for lane in (*PRIORITIES, None):
+    for lane in ((None,) if ranked else (*PRIORITIES, None)):
         for check, plan in pool:
             if check["status"] != "deferred" or (lane and plan["lane"] != lane):
                 continue
