@@ -64,7 +64,10 @@ def main(argv=None):
     for field, spec in TokenBudget.model_fields.items():
         if field.startswith("diagnosis_"):
             continue
-        evolve.add_argument("--" + field.replace("_", "-"), type=int,
+        flags = ["--" + field.replace("_", "-")]
+        if field == "inner_memory_tokens":
+            flags.append("--memory-token-budget")
+        evolve.add_argument(*flags, type=int,
                             help=f"Token budget for {field} (default {spec.default}).")
     evolve.add_argument("--query", help="Describe the task, or specify --model and --dataset directly.")
     evolve.add_argument("--model")
@@ -79,6 +82,8 @@ def main(argv=None):
     evolve.add_argument("--parallel", type=int, choices=range(1, 9), help="Concurrent search seeds.")
     evolve.add_argument("--resume", type=Path, help="Resume an interrupted V30.10 diagnosis directory.")
     evolve.add_argument("--rounds", type=int, choices=range(1, 21), default=3)
+    evolve.add_argument("--match-training-budget", action="store_true",
+                        help="Add an ordinary B search on fresh seeds to match C training calls.")
     evolve.add_argument("--pilot", action="store_true", help="Short diagnosis only, without sealed testing.")
     evolve.add_argument("--fixed-optimizer-updates", type=int,
                         help="MHSA control: exact optimizer updates per trial, including baseline and final arms.")

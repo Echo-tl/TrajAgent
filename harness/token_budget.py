@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, PositiveInt
 class TokenBudget(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     inner_max_tokens: PositiveInt = 800
+    inner_memory_tokens: PositiveInt = 8192
     diagnosis_max_tokens: PositiveInt = 16384
     proposer_max_tokens: PositiveInt = 32768
     diagnosis_input_target: PositiveInt = 40000

@@ -149,6 +149,12 @@ def replay(args):
         print(folder.name, {arm: len(read_json(path)["entries"]) for arm, path in paths.items()})
     print(suite.model, suite.dataset, suite.llm_model, "turns", source.budget.stage_turns,
           "->", suite.budget.stage_turns, "evaluation seeds", SEEDS)
+    memory_budget = (getattr(args, "llm_extra_body", {}) or {}).get("token_budget", {}).get("inner_memory_tokens")
+    if memory_budget is not None:
+        body = dict(source.llm_extra_body)
+        body["token_budget"] = dict(body.get("token_budget", {}), inner_memory_tokens=memory_budget)
+        source = source.model_copy(update={"llm_extra_body": body})
+        suite = diagnostic_suite(source, args.eval_search_turns)
     if args.check_rounds:
         if args.data_root:
             travel = suite.model == "MulT-TTE"

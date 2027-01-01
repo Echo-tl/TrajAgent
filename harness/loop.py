@@ -15,10 +15,10 @@ from .llm_provider import ModelProvider, ToolCall, pop_edit_reason, require_edit
 from .memory import working_memory
 from .schemas import Stage, ToolResult
 from .state import write_json
-from .token_budget import estimate
+from .token_budget import TokenBudget, estimate
 
 
-EXPERIENCE_TOKEN_BUDGET = 4096
+EXPERIENCE_TOKEN_BUDGET = TokenBudget().inner_memory_tokens
 PO_MEMORY_TRIGGERS = ("initial", "regressing", "repeat", "stagnating")
 
 
@@ -154,7 +154,9 @@ class UnifiedAgentLoop:
             from .meta_policy import prioritize_evidence
             retrieved = prioritize_evidence(retrieved)
         injected, items = [], []
-        remaining_tokens = EXPERIENCE_TOKEN_BUDGET
+        memory_budget = getattr(getattr(self.provider, "limits", None), "inner_memory_tokens",
+                                EXPERIENCE_TOKEN_BUDGET)
+        remaining_tokens = memory_budget
         for entry in retrieved:
             item = entry.prompt_item()
             cost = estimate([{"content": json.dumps(item, ensure_ascii=False)}])
@@ -201,8 +203,8 @@ class UnifiedAgentLoop:
         self.state.trace("working_memory", turn=turn, snapshot=before.model_dump(mode="json"))
         self.state.trace("experience_retrieval", turn=turn, enabled=enabled, snapshot_id=before.snapshot_id,
                          applicable_ids=audit.get("applicable_ids", []),
-                         trigger=trigger, token_budget=EXPERIENCE_TOKEN_BUDGET,
-                         estimated_tokens=EXPERIENCE_TOKEN_BUDGET - remaining_tokens,
+                         trigger=trigger, token_budget=memory_budget,
+                         estimated_tokens=memory_budget - remaining_tokens,
                          items=[entry.model_dump(mode="json") for entry in retrieved],
                          injected=retrieval["items"])
         hints = self.diagnostics.for_stage(self.state.task, self.state.stage, getattr(self.provider, "model", None)) if (

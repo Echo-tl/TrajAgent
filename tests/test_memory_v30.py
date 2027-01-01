@@ -151,8 +151,8 @@ def test_proposer_respects_limit_and_deduplicates_edits():
     assert len(plans) == len({p["edit"] for p in plans}) == 3
 
 
-@pytest.mark.parametrize("turns", [1, 4])
-def test_three_arms(tmp_path, monkeypatch, turns):
+@pytest.mark.parametrize("turns,match", [(1, False), (4, False), (4, True)])
+def test_three_arms(tmp_path, monkeypatch, turns, match):
     root = sequence.source_dir(tmp_path, SimpleNamespace(model="TrajBERT", dataset="porto"))
     root.mkdir(parents=True)
     for split in ("train", "test"):
@@ -179,12 +179,19 @@ def test_three_arms(tmp_path, monkeypatch, turns):
     branch_index = 0
     def complete(self, messages, tools, turn, timeout):
         nonlocal branch_index
+        assert self.limits.inner_memory_tokens == (5000 if match else 8192)
         assert self.thinking and self.limits.inner_max_tokens == 32768
         assert self.limits.proposer_max_tokens == 32768
         if tools[0]["name"] == "plan_experiments":
             context = json.loads(messages[-1]["content"])
             assert context["count"] == turns + 1
-            configs = [{}] + [dict(learning_rate=.00011 + .0001*i) for i in range(turns)]
+            i = context["next_index"]
+            assert i == len(context["completed"]) == turn - 1
+            assert tools[0]["parameters"]["properties"]["experiments"]["maxItems"] == 1
+            if i:
+                assert context["completed"][-1]["scores"] == [2., 2., 2.]
+                assert context["completed"][-1]["gains"] == ([0., 0., 0.] if i > 1 else [])
+            configs = [dict(learning_rate=.00011 + .0001*(i-1)) if i else {}]
             return ToolCall("plan_experiments", dict(reflection="test unused rates", experiments=[
                 dict(parent=0, overrides=edit, hypothesis="test learning rate") for edit in configs]))
         if turns == 4:
@@ -205,6 +212,8 @@ def test_three_arms(tmp_path, monkeypatch, turns):
     arguments = ["evolve","--model","TrajBERT","--dataset","porto","--llm-model","offline",
                      "--llm-base-url","http://localhost:9999/v1","--data-root",str(tmp_path),
                      "--rounds","2","--search-turns",str(turns),"--output-dir",str(tmp_path / "out")]
+    if match:
+        arguments.extend(["--match-training-budget","--memory-token-budget","5000"])
     if turns == 4:
         import eval_harness.runner as runner
         original = runner.run_case
@@ -227,7 +236,15 @@ def test_three_arms(tmp_path, monkeypatch, turns):
     assert manifest["comparison"] == "memory-v30.10"
     protocol = json.loads((workflow.parent / "protocol.json").read_bytes())
     assert "max_cards" not in protocol
-    assert protocol["planner"] == "autonomous"
+    assert protocol["planner"] == "sequential"
+    assert protocol["match_training_budget"] is match
+    assert protocol["memory_token_budget"] == (5000 if match else 8192)
+    for target in ("round-01/B", "frozen_eval/round-01/B", "final/C"):
+        budgets = {json.loads(line)["token_budget"]
+                   for trace in (workflow.parent / target).rglob("trace.jsonl")
+                   for line in trace.read_text(encoding="utf8").splitlines()
+                   if '"estimated_tokens"' in line and '"experience_retrieval"' in line}
+        assert budgets == {protocol["memory_token_budget"]}
     root = workflow.parent
     load = lambda path: json.loads((root / path).read_bytes())
     assert load("round-00/distilled.json") == load("round-00/evolved.json")
@@ -235,7 +252,8 @@ def test_three_arms(tmp_path, monkeypatch, turns):
     assert manifest["budgets"][0]["shared_train_calls"] == 3+9*turns
     for idx in (1, 2):
         record = manifest["budgets"][idx]
-        assert record["B_train_calls"] == record["C_train_calls"] == 6+9*turns
+        assert record["B_train_calls"] == (6+9*turns if match else 3+6*turns)
+        assert record["C_train_calls"] == 6+9*turns
         assert record["C_planned_calls"] == 3*(turns+1)
         paths = [p.relative_to(root / f"round-{idx:02d}") for p in physical_calls
                  if p.is_relative_to(root / f"round-{idx:02d}")]
@@ -252,7 +270,8 @@ def test_three_arms(tmp_path, monkeypatch, turns):
             assert len(pairs) == turns
             for measured in pairs.values():
                 assert {p["seed"] for p in measured} == {3006, 3007, 3008}
-        assert len(load(folder+"/B/branches.json")) == 3
+        assert ("ordinary_extra" in load(folder+"/B/branches.json")) is match
+        assert len(load(folder+"/proposals.json")["completed"]) == turns+1
         assert len(load(folder+"/C/branches.json")) == 2
     import sqlite3
     from contextlib import closing
@@ -268,12 +287,15 @@ def test_three_arms(tmp_path, monkeypatch, turns):
     def mismatched(path):
         data = read_original(path)
         if path == root / "round-01/budget.json":
-            data.update(budget_shortfall=1, C_train_calls=data["B_train_calls"] - 1)
+            if match:
+                data.update(budget_shortfall=1, C_train_calls=data["B_train_calls"] - 1)
+            else:
+                data["C_planned_calls"] -= 1
         return data
     with monkeypatch.context() as patch:
         patch.setattr(memory_workflow, "read_json", mismatched)
-        with pytest.raises(ValueError, match="Unequal training calls"):
-            memory_workflow.run_study(SimpleNamespace(pilot=True), Suite.model_validate(load("evolve_suite.json")),
+        with pytest.raises(ValueError, match="Unequal training calls" if match else "Unexpected C planning budget"):
+            memory_workflow.run_study(SimpleNamespace(pilot=True, match_training_budget=match), Suite.model_validate(load("evolve_suite.json")),
                                       Suite.model_validate(load("final_suite.json")), root, 1, None)
     assert manifest["final_test_run"]
     summary = json.loads((workflow.parent / "final/comparison.json").read_bytes())
@@ -326,26 +348,25 @@ def test_outer_retry_and_checkpoint(tmp_path):
     model = {"parameters": {"width": dict(type="int", ge=1, le=128)}}
     probe = SimpleNamespace(model=model, legal=lambda cfg: True)
     history = [dict(id="old", edit=dict(changes=[dict(parameter="width", before=32, after=64)]))]
-    payload = dict(count=2, default={"width": 32}, history=history)
+    payload = dict(count=2, next_index=1, completed=[dict(config={"width":32})], default={"width": 32}, history=history)
     calls = []
 
     def complete(messages, tools, turn, timeout):
         calls.append(turn)
         return ToolCall("plan_experiments", dict(reflection="check transfer", experiments=[
-            dict(parent=0, overrides={}, hypothesis="control"),
             dict(parent=0, overrides=dict(width=32 if len(calls)==1 else 64),
                  source_id="old", hypothesis="double width")]))
     provider = SimpleNamespace(complete=complete, limits=SimpleNamespace(proposer_input_target=8000))
     args, configs = plan(provider, probe, tmp_path, payload)
-    assert configs == [{"width": 32}, {"width": 64}]
+    assert configs == {"width": 64}
     assert plan(provider, probe, tmp_path, payload) == (args, configs)
     assert len(calls) == 2
     with pytest.raises(ValueError, match="evidence changed"):
         plan(provider, probe, tmp_path, dict(payload, count=3))
     for width in (0, 48, 129):
-        args["experiments"][1]["overrides"]["width"] = width
+        args["experiments"][0]["overrides"]["width"] = width
         with pytest.raises(ValueError):
-            validate(args, parameter_schema(model), probe, payload["default"], 2, history)
+            validate(args, parameter_schema(model), probe, payload["default"], 1, history, payload["completed"])
 
 
 def _mock_archive(rows):
@@ -424,7 +445,7 @@ def test_autonomous_gating_prevents_bypass_and_pools_variance(tmp_path):
             dict(parent=0, overrides=dict(width=96), hypothesis="try weak 96"),
             dict(parent=0, overrides=dict(width=128), hypothesis="try strong 128"),
             dict(parent=0, overrides=dict(lr=.002), hypothesis="try lr 0.002"),
-        ]))
+        ][turn-1:turn]))
     provider = SimpleNamespace(complete=complete, limits=SimpleNamespace(proposer_input_target=32000))
     r1 = tmp_path / "r1"
     r1.mkdir()
@@ -491,17 +512,33 @@ def test_autonomous_factorial_quartet_detection(tmp_path):
         def legal(self, cfg): return True
         def __call__(self, cfg, seed): return scores[(cfg["width"], cfg["lr"])][seed]
 
+    calls = []
     def complete(messages, tools, turn, timeout):
+        done = json.loads(messages[-1]["content"])["completed"]
+        calls.append(turn)
+        assert len(done) == turn - 1
+        if turn == 1:
+            edit = {}
+        elif turn == 2:
+            edit = dict(width=64) if done[0]["mean_score"] < .6 else dict(width=16)
+        elif turn == 3:
+            assert done[1]["mean_gain"] == pytest.approx(.04)
+            if calls == [1, 2, 3]:
+                raise RuntimeError("planner interrupted")
+            edit = dict(lr=.002)
+        else:
+            # Only combine the two moves after both return positive measured gains.
+            assert all(r["mean_gain"] > 0 for r in done[1:])
+            edit = dict(width=done[1]["config"]["width"], lr=done[2]["config"]["lr"])
         return ToolCall("plan_experiments", dict(reflection="2x2 factorial", experiments=[
-            dict(parent=0, overrides={}, hypothesis="base"),
-            dict(parent=0, overrides=dict(width=64), hypothesis="A"),
-            dict(parent=0, overrides=dict(lr=.002), hypothesis="B"),
-            dict(parent=0, overrides=dict(width=64, lr=.002), hypothesis="AB"),
-        ]))
+            dict(parent=0, overrides=edit, hypothesis="adaptive trial")]))
     provider = SimpleNamespace(complete=complete, limits=SimpleNamespace(proposer_input_target=32000))
     folder = tmp_path / "fac"
     folder.mkdir()
+    with pytest.raises(RuntimeError, match="planner interrupted"):
+        autonomous.evolve(archive, [], {}, DummyProbe(), provider, folder, 1, [3003, 3004, 3005], 12)
     autonomous.evolve(archive, [], {}, DummyProbe(), provider, folder, 1, [3003, 3004, 3005], 12)
+    assert calls == [1, 2, 3, 3, 4]
     sel = json.loads((folder / "selection.json").read_bytes())
     assert len(sel["interaction_ids"]) == 1
     evolved = json.loads((folder / "evolved.json").read_bytes())["entries"]

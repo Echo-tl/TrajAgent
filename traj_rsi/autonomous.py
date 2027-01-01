@@ -24,7 +24,9 @@ SYSTEM = """Design the most informative next experiments for this optimizer. Tre
 Reflect on past results, usage, missing knowledge, uncertainty and likely impact on future decisions.
 Choose freely which hypotheses to test, including unseen legal values, replications, transfer to
 a new parent, interactions or alternatives you invent. There are no category quotas.
-Submit exactly count distinct configurations. Each overrides the DEFAULT independently.
+Submit ONLY ONE new configuration for next_index. count is the total number of configurations.
+Read completed (earlier configurations, scores, and paired gains; positive gain means improvement).
+Adapt the next hypothesis to the results. Use a distinct configuration, overriding DEFAULT independently.
 Index 0 is a control you choose ({} means default), with parent=0. Each subsequent parent is
 a zero-based earlier index to compare against on matched seeds. For a 2x2 factorial design
 (base, base+A, base+B, base+A+B on matched seeds), interaction effects and joint superiority
@@ -116,14 +118,15 @@ def context(archive, rows, probe, index, count, prior, *, all_rows=None):
         noise=noise, history=[row[4] for row in evidence])
 
 
-def validate(args, schema, probe, default, count, history=()):
+def validate(args, schema, probe, default, count, history=(), completed=()):
     if not isinstance(args, dict) or not isinstance(args.get("reflection"), str) or not args["reflection"].strip():
         raise ValueError("Include a reflection on the observed evidence")
     items = args.get("experiments")
     if not isinstance(items, list) or len(items) != count:
-        raise ValueError(f"Need exactly {count} configurations including the control")
-    configs, used = [], set()
-    for i, item in enumerate(items):
+        raise ValueError(f"Need exactly {count} new configuration(s)")
+    configs = [r["config"] for r in completed]
+    used = {r.get("source_id") for r in completed}
+    for i, item in enumerate(items, start=len(completed)):
         if not isinstance(item, dict) or not isinstance(item.get("overrides"), dict):
             raise ValueError(f"Missing overrides at {i}")
         parent = item.get("parent")
@@ -157,22 +160,27 @@ def validate(args, schema, probe, default, count, history=()):
 def plan(provider, probe, folder, payload):
     payload = dict(payload)
     schema = parameter_schema(probe.model)
-    count = payload["count"]
-    tool = dict(name="plan_experiments", description="Plan matched experiments",
+    step = payload["next_index"]
+    count = 1
+    tool = dict(name="plan_experiments", description="Choose the next configuration after reviewing completed trials",
         parameters=dict(type="object", required=["reflection", "experiments"], additionalProperties=False,
             properties=dict(reflection=dict(type="string"), experiments=dict(type="array",
                 minItems=count, maxItems=count, items=dict(type="object", additionalProperties=False,
                     required=["parent", "hypothesis", "overrides"], properties=dict(
                         parent=dict(type="integer"), source_id=dict(type="string"), hypothesis=dict(type="string"),
                         overrides=schema.model_json_schema()))))))
-    path = folder / "proposals.json"
+    path = folder / "planner" / f"step-{step:02d}.json"
+
+    def check(args, shown):
+        return validate(args, schema, probe, shown["default"], count, shown["history"], shown["completed"])[-1]
+
     key = digest_json(payload)
     if path.exists():
         saved = read_json(path)
         if saved["input_hash"] != key:
             raise ValueError("C planning evidence changed since checkpoint")
         args = saved["plan"]
-        return args, validate(args, schema, probe, payload["default"], count, saved["shown"]["history"])
+        return args, check(args, saved["shown"])
     messages = [dict(role="system", content=SYSTEM), dict(role="user", content="")]
     while True:
         messages[1]["content"] = json.dumps(payload, ensure_ascii=False)
@@ -182,22 +190,22 @@ def plan(provider, probe, folder, payload):
             raise ValueError("Increase token_budget.proposer_input_target to fit experiment context")
         payload["history"] = payload["history"][:len(payload["history"]) * 3 // 4]
     for attempt in range(3):
-        call = provider.complete(messages, [tool], turn=1, timeout=300)
+        call = provider.complete(messages, [tool], turn=step+1, timeout=300)
         args = call.arguments
         append_llm_call(folder / "llm_calls.jsonl", dict(role="autonomous_planner",
-            attempt=attempt, tool=call.name, arguments=args, model=call.response_model,
+            step=step, attempt=attempt, tool=call.name, arguments=args, model=call.response_model,
             input_tokens=call.input_tokens, output_tokens=call.output_tokens))
         try:
             if call.name != tool["name"] or call.finish_reason == "length":
                 raise ValueError("Submit a complete plan_experiments call")
-            configs = validate(args, schema, probe, payload["default"], count, payload["history"])
+            cfg = check(args, payload)
         except ValueError as error:
             if attempt == 2:
                 raise ValueError(f"Invalid outer plan: {error}") from error
             messages[0]["content"] = SYSTEM + "\nCorrect the previous error: " + str(error)[:500]
             continue
         write_json(path, dict(input_hash=key, plan=args, shown=payload))
-        return args, configs
+        return args, cfg
 
 
 def _detect_factorials(configs, measured, seeds, higher_is_better):
@@ -286,17 +294,30 @@ def evolve(archive, prior_rows, prior, probe, provider, folder, index, seeds, bu
         count, remainder = divmod(budget, len(seeds))
     payload = context(archive, distill_rows, probe, index, count + bool(remainder), prior, all_rows=all_prior_rows)
     payload["replicates"] = [len(seeds)] * count + ([remainder] if remainder else [])
-    args, configs = plan(provider, probe, folder, payload)
-    measured, added = [], []
+    payload["seeds"] = seeds
+    completed, configs, measured, added = [], [], [], []
+    args = dict(experiments=[], reflections=[])
     sign = 1 if archive.suite.higher_is_better else -1
-    for i, cfg in enumerate(configs):
-        values = [probe(cfg, s) for s in seeds[:payload["replicates"][i]]]
+    for i, n in enumerate(payload["replicates"]):
+        # Checkpoint the decision before training. Probe caches each seed independently.
+        choice, cfg = plan(provider, probe, folder, dict(payload, next_index=i, completed=completed))
+        item = choice["experiments"][0]
+        args["experiments"].append(item)
+        args["reflections"].append(choice["reflection"])
+        configs.append(cfg)
+        values = [probe(cfg, s) for s in seeds[:n]]
         if not all(map(isfinite, values)):
             raise ValueError("Non-finite probe score")
         measured.append(values)
+        gains = [sign * (v - base) for v, base in zip(values, measured[item["parent"]])] if i else []
+        completed.append(dict(index=i, parent=item["parent"], hypothesis=item["hypothesis"],
+                              source_id=item.get("source_id"), config=cfg, seeds=seeds[:n],
+                              scores=values, mean_score=mean(values), gains=gains,
+                              mean_gain=mean(gains) if gains else None))
+        write_json(folder / "proposals.json", dict(plan=args, completed=completed,
+                   count=payload["count"], mode="sequential"))
         if i == 0:
             continue
-        item = args["experiments"][i]
         parent = configs[item["parent"]]
         changes = [dict(parameter=k, before=parent.get(k), after=v, present_before=k in parent,
                         present_after=True) for k, v in cfg.items() if parent.get(k) != v]

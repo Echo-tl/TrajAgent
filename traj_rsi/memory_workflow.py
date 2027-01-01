@@ -201,6 +201,7 @@ def seeded(suite, seeds):
 
 def run_study(args, suite, final, output, rounds, provider):
     from . import autonomous
+    match = getattr(args, "match_training_budget", False)
     archives, prior, evidence = {}, {}, []
     openings = {"B": [], "C": []}
     records = []
@@ -243,11 +244,12 @@ def run_study(args, suite, final, output, rounds, provider):
                 directory.mkdir(exist_ok=True)
                 calls[arm] = run_search(args, suite, current, output, directory, index, provider,
                     {arm: archives[arm]}, previous / f"{name}.json", openings[arm],
-                    seeded(suite, extra) if arm == "B" else None)
+                    seeded(suite, extra) if match and arm == "B" else None)
             b_rows = list(archives["B"].experience_rows())
             autonomous.basic(b_rows, folder / "distilled.json", index)
             autonomous.gated_from_rows(b_rows, suite.llm_model, folder / "distilled_gated.json", index)
-            remaining = calls["B"] - calls["C"]
+            remaining = (calls["B"] - calls["C"] if match else
+                         size * (current.budget.stage_turns + 1))
             if remaining >= 2:
                 used = autonomous.evolve(archives["C"], evidence, prior, Probe(args, suite, folder / "probes"),
                                          provider, folder, index, extra, remaining)
@@ -256,11 +258,13 @@ def run_study(args, suite, final, output, rounds, provider):
             else:
                 raise ValueError(f"Cannot match training budgets in {folder}: B={calls['B']}, "
                                  f"C={calls['C']}. A paired experiment requires at least two calls.")
-            record = dict(round=index, B_train_calls=calls["B"], C_train_calls=calls["C"]+used,
+            record = dict(round=index, match_training_budget=match, B_train_calls=calls["B"], C_train_calls=calls["C"]+used,
                           C_search_calls=calls["C"], C_planned_calls=used,
                           total_train_calls=sum(calls.values())+used)
-        if record["B_train_calls"] != record["C_train_calls"]:
+        if (match or not index) and record["B_train_calls"] != record["C_train_calls"]:
             raise ValueError(f"Unequal training calls in {folder}")
+        if index and not match and record["C_planned_calls"] != size * (current.budget.stage_turns + 1):
+            raise ValueError(f"Unexpected C planning budget in {folder}")
         if not (folder / "distilled_gated.json").exists():
             autonomous.gated_from_rows(list(archives["B"].experience_rows()), suite.llm_model,
                                        folder / "distilled_gated.json", index)
@@ -286,7 +290,7 @@ def run_workflow(args):
     args.eval_search_turns = getattr(args, "eval_search_turns", 1)
     if getattr(args, "reuse_rounds", None):
         import os
-        if (args.pilot or args.query or args.search_turns or args.comparison_max_epochs
+        if (getattr(args, "match_training_budget", False) or args.pilot or args.query or args.search_turns or args.comparison_max_epochs
                 or args.comparison_patience or args.fixed_optimizer_updates or args.sample_users):
             raise ValueError("Replay uses the archived training suite. Do not override evolution settings.")
         from harness.llm_provider import load_dotenv_file
@@ -350,7 +354,9 @@ def run_workflow(args):
         paired_alpha=0.05, source=harness_source(), workflow_hash=workflow_hash,
         device=args.gpu_id, pilot=args.pilot,
         endpoint_hash=digest_json(provider.base_url), rounds=rounds,
-        proposer_input_target=budgets["proposer_input_target"], planner="autonomous",
+        proposer_input_target=budgets["proposer_input_target"], planner="sequential",
+        match_training_budget=getattr(args, "match_training_budget", False),
+        memory_token_budget=provider.limits.inner_memory_tokens,
         thinking=True, initial_branches=3, round_branches=2,
         suites=[s.model_dump(mode="json") for s in (suite, final)])
     if suite.model == "MulT-TTE":
