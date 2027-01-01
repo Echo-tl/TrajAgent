@@ -19,7 +19,7 @@ from harness.state import write_json
 def memory_rates(cases):
     steps = [step for case in cases for step in case.get("experience_steps", [])]
     result = {}
-    for mode in ("all", "standard", "verified", "advisory", "reference",
+    for mode in ("all", "standard", "verified", "advisory", "reference", "weak_reference",
                  "interaction", "interaction_local", "conditional"):
         hits = exposures = adopted = wins = 0
         for step in steps:

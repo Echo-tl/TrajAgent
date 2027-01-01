@@ -257,10 +257,19 @@ def decide(entries, previous, plans, results, noise, index, *, external_tests=No
                 failed = mean(gains) < -threshold
                 state.update(test)
                 state["trial_result"] = "positive" if passed else "negative" if failed else "insufficient_evidence"
+                if target == original:
+                    state["local_review"] = dict(round=index, result=state["trial_result"],
+                        mean_gain=mean(gains), threshold=threshold, pairs=pairs)
+                    for field in ("resolved_signature", "resolved_sign", "resolved_suspended",
+                                  "warning_disputed", "unconfirmed_signature", "local_pairs"):
+                        state.pop(field, None)
                 if not passed and not failed:
                     reason = "insufficient_evidence"
+                    if target == original:
+                        grade, parents, local = "C", [], False
+                        state["unconfirmed_signature"] = signature
                 elif target == original:
-                    if (entry.counterexamples or not positive) and (failed or (passed and positive)):
+                    if failed or (entry.counterexamples and positive):
                         grade, parents, local, reversed_source = "B", [original], True, False
                         reason = "warning_confirmed" if failed else "local_confirmed"
                         state.pop("warning_disputed", None)
@@ -272,9 +281,6 @@ def decide(entries, previous, plans, results, noise, index, *, external_tests=No
                     elif passed and not positive:
                         grade, parents, local, reason = "C", [], False, "unresolved_source"
                         state["warning_disputed"] = signature
-                    elif failed:
-                        grade, parents, local, reversed_source, reason = "C", [], False, True, "source_reversed"
-                        state.pop("unconfirmed_signature", None)
                     elif passed and not blocked:
                         # Only independent evidence on the original parent can rescue C.
                         grade, parents, local, reversed_source, reason = "B", [original], True, False, "local_confirmed"
@@ -328,8 +334,14 @@ def decide(entries, previous, plans, results, noise, index, *, external_tests=No
                     excluded=sorted({h for edit, h in opposite if edit == key} | set(state.get("excluded_targets", []))))
             else:
                 entry.usage.pop("scope_hint", None)
+            if state.get("discovery"):
+                entry.usage["discovery"] = state["discovery"]
+            if state.get("local_review"):
+                entry.usage["local_review"] = state["local_review"]
             if state.get("resolved_signature") == signature and grade == "B":
                 sign = state["resolved_sign"]
+                if sign < 0:
+                    state["local_only"] = True
                 entry.usage["verified_direction"] = "positive" if sign > 0 else "negative"
                 entry.usage["historical_conflicts"] = len(entry.counterexamples)
                 entry.rule = ("Fresh local probes support this edit." if sign > 0 else

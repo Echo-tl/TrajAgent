@@ -344,6 +344,16 @@ def test_noise_tied_observations_consistent_downstream(tmp_path):
     assert tm.experience_usage(update_reliability=True, catalog=[peer_with_ties])[
         peer_entry.experience_id]["positive_suspended"] is True
 
+    with sqlite3.connect(tm.path) as db:
+        for seed, gain in zip((40, 41, 42), (-.004, .004, -.01)):
+            steps = [dict(stage="optimize_po", turn=1, gain=gain, experience_feedback=links)]
+            db.execute("UPDATE trajectories SET steps=?, paired_gain=? WHERE seed=?",
+                       (json.dumps(steps), gain, seed))
+    counts = tm.experience_usage(update_reliability=True, catalog=[peer_entry], noise=.01)[peer_entry.experience_id]
+    assert counts["neutral_seeds"] == counts["paired_ties"] == 3
+    assert counts["conflicting_seeds"] == counts["confirmed_seeds"] == 0
+    assert not counts.get("positive_suspended")
+
     # 5. general_rules must not count a noise-tied parent as independent cross-parent support.
     one_tie_peer = [dict(peer_rows[-1], run_id="only-tie", seed=55)]
     partial = distill(base_rows[:2] + one_tie_peer, keep_ties=True, noise=.01)

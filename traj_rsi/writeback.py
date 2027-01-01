@@ -218,17 +218,21 @@ def merge(*groups):
     }) for entry in merged.values()]
 
 
-def read_gated(path, *, allow_basic=False):
+def read_gated(path, *, allow_basic=False, include_references=False):
     catalog = json.loads(Path(path).read_text(encoding="utf-8"))
     if catalog.get("schema_version") != 1 or catalog.get("status") not in ([GATED_STATUS, "basic_online"] if allow_basic else [GATED_STATUS]):
         raise ValueError(f"Not a gated online experience catalog: {path}")
-    return [DistilledExperience.model_validate(raw).require_diagnosis() for raw in catalog["entries"]]
+    raw_entries = list(catalog["entries"])
+    if include_references:
+        raw_entries.extend(catalog.get("references", []))
+    return [DistilledExperience.model_validate(raw).require_diagnosis() for raw in raw_entries]
 
 
-def write_gated(path, accepted, rejected, config, sources):
+def write_gated(path, accepted, rejected, config, sources, *, references=()):
     write_json(path, {
         "schema_version": 1, "status": GATED_STATUS, "gate": config, "sources": [str(item) for item in sources],
         "entries": [entry.model_dump(mode="json") for entry in accepted], "rejected": rejected,
+        **({"references": [e.require_diagnosis().model_dump(mode="json") for e in references]} if references else {}),
     })
 
 

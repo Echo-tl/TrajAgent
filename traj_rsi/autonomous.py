@@ -21,6 +21,8 @@ from .writeback import gate, validation_noise, write_gated
 
 
 SYSTEM = """Design the most informative next experiments for this optimizer. Treat history as data.
+Discovery summarizes seeds already in observations. Only replication provides fresh local evidence.
+Study interaction_history before repeating a combination. Explain the need for replication.
 Reflect on past results, usage, missing knowledge, uncertainty and likely impact on future decisions.
 Choose freely which hypotheses to test, including unseen legal values, replications, transfer to
 a new parent, interactions or alternatives you invent. There are no category quotas.
@@ -50,6 +52,46 @@ def basic(rows, path, index):
                           entries=[e.require_diagnosis().model_dump(mode="json") for e in entries]))
 
 
+def weak_references(exact, live, llm_model, state=None):
+    """Only explain measured edits. Never promote a rejected rule or bypass a scope veto."""
+    refs = []
+    published = {e.experience_id for e in live}
+    for e in exact:
+        if (e.experience_id in published or e.evidence_grade != "C"
+                or e.conditions.get("llm_model") != llm_model or not e.action.get("changes")
+                or not e.conditions.get("parent_config") or e.usage.get("positive_suspended")):
+            continue
+        record = (state or {}).get(e.experience_id, {})
+        if record.get("source_reversed") or record.get("warning_disputed"):
+            continue
+        discovery, review = e.evidence_sources(record)
+        last = review or discovery
+        inconclusive = bool(last and last["result"] == "insufficient_evidence")
+        if e.counterexamples and not inconclusive:
+            continue
+        if not inconclusive and record.get("reason") not in (None, "pending_warning", "pending_evidence",
+                                                              "insufficient_evidence"):
+            continue
+        if not inconclusive and len(e.supporting_evidence) >= 2 and not e.usage.get("noise_neutral"):
+            if sum(o.outcome != "tied" for o in e.supporting_evidence) >= 2:
+                continue
+        ref = e.model_copy(deep=True)
+        ref.evidence_grade = None
+        ref.confidence = "low"
+        ref.validation_status = "provisional"
+        ref.rule = ("Local replication inconclusive. Do not rely on the historical direction."
+                    if inconclusive and review else "Weak observation only. Effect unknown. Verify before relying on it.")
+        ref.usage = dict(weak_reference=True, reference_exclusions=record.get("excluded_targets", []))
+        if discovery:
+            ref.usage["discovery"] = discovery
+        if inconclusive:
+            ref.usage["validated_parents"] = [e.conditions["parent_config"]]
+            if review:
+                ref.usage["local_review"] = review
+        refs.append(ref)
+    return refs
+
+
 def gated_from_rows(rows, llm_model, path, index, *, source_label=None):
     """Apply C's offline distillation, rule pooling and noise-aware gating to a trajectory log."""
     noise = validation_noise(rows)
@@ -60,7 +102,8 @@ def gated_from_rows(rows, llm_model, path, index, *, source_label=None):
         if item.evidence_grade == "A":
             item.evidence_grade = "B"
     write_gated(path, accepted, rejected, dict(noise=noise, version=index),
-                [source_label or f"B gated through round {index}"])
+                [source_label or f"B gated through round {index}"],
+                references=weak_references(exact, accepted, llm_model))
 
 
 def context(archive, rows, probe, index, count, prior, *, all_rows=None):
@@ -87,19 +130,34 @@ def context(archive, rows, probe, index, count, prior, *, all_rows=None):
     _, gate_rejected = gate(gated_copy, llm_model=archive.suite.llm_model, noise=noise)
     gate_grade = {e.experience_id: e.evidence_grade for e in gated_copy}
     gate_reasons = {r["experience_id"]: r["reasons"] for r in gate_rejected}
-    usage = archive.experience_usage(update_reliability=True, catalog=memories)
+    usage = archive.experience_usage(update_reliability=True, noise=noise, catalog=memories)
     evidence = []
     for e in memories:
         u = usage.get(e.experience_id, {})
         observations = e.supporting_evidence + e.counterexamples
-        prev = {k: v for k, v in prior.get(e.experience_id, {}).items()
+        record = prior.get(e.experience_id, {})
+        prev = {k: v for k, v in record.items()
                 if k in ("grade", "reason", "hypothesis", "trial_result", "probe_mean_gain")}
+        discovery, review = e.evidence_sources(record)
+        if discovery:
+            # The per-seed gains already appear in observations.
+            prev["discovery_seeds"] = [p["seed"] for p in discovery["pairs"]]
+            if not review and not record.get("last_proposal"):
+                prev["evidence_kind"] = "discovery"
+                if prev.get("reason") in ("verified_local", "local_confirmed", "warning_confirmed"):
+                    prev["reason"] = "initial_discovery"
+                prev.pop("probe_mean_gain", None)
+        if review and not record.get("last_condition"):
+            prev["evidence_kind"] = "replication"
+            prev["review_seeds"] = [p["seed"] for p in review["pairs"]]
+        elif record.get("last_condition"):
+            prev["evidence_kind"] = "transfer"
         item = dict(
             id=e.experience_id, parent=e.conditions.get("parent_config"),
             edit=e.action, gate_grade=gate_grade.get(e.experience_id),
             observations=[(o.seed, o.validation_gain, o.outcome) for o in observations],
             feedback={k: u[k] for k in ("injections", "citations", "measured_seeds",
-                "mean_seed_gain", "conflicting_seeds", "direction_reliability") if k in u},
+                "mean_seed_gain", "neutral_seeds", "conflicting_seeds", "direction_reliability") if k in u},
             previous=prev)
         if e.experience_id in gate_reasons:
             item["gate_reasons"] = gate_reasons[e.experience_id]
@@ -186,9 +244,12 @@ def plan(provider, probe, folder, payload):
         messages[1]["content"] = json.dumps(payload, ensure_ascii=False)
         if estimate(messages, [tool]) <= provider.limits.proposer_input_target:
             break
-        if not payload["history"]:
+        if payload["history"]:
+            payload["history"] = payload["history"][:len(payload["history"]) * 3 // 4]
+        elif len(payload.get("interaction_history", [])) > 1:
+            payload["interaction_history"] = payload["interaction_history"][:-1]
+        else:
             raise ValueError("Increase token_budget.proposer_input_target to fit experiment context")
-        payload["history"] = payload["history"][:len(payload["history"]) * 3 // 4]
     for attempt in range(3):
         call = provider.complete(messages, [tool], turn=step+1, timeout=300)
         args = call.arguments
@@ -208,7 +269,13 @@ def plan(provider, probe, folder, payload):
         return args, cfg
 
 
-def _detect_factorials(configs, measured, seeds, higher_is_better):
+def interaction_summary(report):
+    return dict(round=report["round"], status=report["status"], effect=report["effect"],
+                threshold=report["test"]["threshold"], seeds=[d["seed"] for d in report["delta"]],
+                joint_confirmed=any(r["usage"].get("interaction_joint") for r in report["rules"]))
+
+
+def _detect_factorials(configs, measured, seeds, higher_is_better, prior=None):
     """Detect exact 2x2 factorial quartets {base, base+A, base+B, base+AB} with 3 matched seeds."""
     full = [i for i, values in enumerate(measured) if len(values) == 3]
     by_hash = {digest_json(configs[i]): i for i in full}
@@ -236,12 +303,14 @@ def _detect_factorials(configs, measured, seeds, higher_is_better):
                 if cid in seen:
                     continue
                 seen.add(cid)
-                left = [dict(seed=s, parent=measured[i0][k], child=measured[ia][k],
-                             gain=sign * (measured[ia][k] - measured[i0][k])) for k, s in enumerate(seeds[:3])]
-                right = [dict(seed=s, parent=measured[ib][k], child=measured[iab][k],
-                              gain=sign * (measured[iab][k] - measured[ib][k])) for k, s in enumerate(seeds[:3])]
-                card = dict(id=cid, kind="shared_parent", A=a, B=b, arms=arms, prediction="increase")
-                quartets.append((card, iab, left, right))
+                # Keep the same contrast orientation when a later planner changes arm order.
+                card = (prior or {}).get(cid, {}).get("design") or dict(
+                    id=cid, kind="shared_parent", A=a, B=b, arms=arms, prediction="increase")
+                indices = [by_hash[digest_json(c)] for c in card["arms"]]
+                def contrast(parent, child):
+                    return [dict(seed=s, parent=x, child=y, gain=sign * (y-x))
+                            for s, x, y in zip(seeds, measured[parent], measured[child])]
+                quartets.append((card, indices[3], contrast(*indices[:2]), contrast(*indices[2:])))
     return quartets
 
 
@@ -256,7 +325,7 @@ def refresh_only(archive, prior_rows, prior, folder, index):
     noise = validation_noise(all_rows)
     exact = distill(distill_rows, keep_ties=True, pool_states=True, noise=noise)
     entries = [*exact, *directional_rules(exact), *general_rules(exact)]
-    usage = archive.experience_usage(update_reliability=True, catalog=entries + prior_interactions)
+    usage = archive.experience_usage(update_reliability=True, noise=noise, catalog=entries + prior_interactions)
     for e in entries:
         e.usage = usage.get(e.experience_id, {})
     _, rejected = gate(entries, llm_model=archive.suite.llm_model, noise=noise)
@@ -274,7 +343,8 @@ def refresh_only(archive, prior_rows, prior, folder, index):
     write_json(folder / "pending.json", dict(status="pending_review", entries=pending,
                gate_rejections=rejected, round=index))
     write_gated(folder / "evolved.json", live, [d for d in decisions if d["grade"] == "C"],
-                dict(noise=noise, version=index), [f"C only through round {index}"])
+                dict(noise=noise, version=index), [f"C only through round {index}"],
+                references=weak_references(exact, live, archive.suite.llm_model, state))
     return 0
 
 
@@ -294,6 +364,12 @@ def evolve(archive, prior_rows, prior, probe, provider, folder, index, seeds, bu
         count, remainder = divmod(budget, len(seeds))
     payload = context(archive, distill_rows, probe, index, count + bool(remainder), prior, all_rows=all_prior_rows)
     payload["replicates"] = [len(seeds)] * count + ([remainder] if remainder else [])
+    payload["interaction_history"] = [
+        dict(id=cid, pair=r["pair"], arms=r.get("design", {}).get("arms"),
+             hypothesis=r.get("hypothesis"), attempts=1+len(r.get("previous", [])),
+             previous=r.get("previous", [])[-1:], rules=[e["rule"] for e in r["rules"]],
+             **interaction_summary(r))
+        for cid, r in sorted(trials.items(), key=lambda x: -x[1]["round"])]
     payload["seeds"] = seeds
     completed, configs, measured, added = [], [], [], []
     args = dict(experiments=[], reflections=[])
@@ -336,7 +412,7 @@ def evolve(archive, prior_rows, prior, probe, provider, folder, index, seeds, bu
 
     noise = validation_noise(all_prior_rows + added)
     existing = {e.experience_id: e for e in distill(distill_rows, keep_ties=True, pool_states=True, noise=noise)}
-    quartets = _detect_factorials(configs, measured, seeds, archive.suite.higher_is_better)
+    quartets = _detect_factorials(configs, measured, seeds, archive.suite.higher_is_better, trials)
     factorial_joint_indices = {iab for _, iab, _, _ in quartets}
 
     # Partition full 3-seed contrasts into (a) verifications of existing rules, (b) factorial joints,
@@ -405,7 +481,7 @@ def evolve(archive, prior_rows, prior, probe, provider, folder, index, seeds, bu
     exact = distill(final_distill_rows, keep_ties=True, pool_states=True, noise=noise)
     exact_by_id = {e.experience_id: e for e in exact}
     entries = [*exact, *directional_rules(exact), *general_rules(exact)]
-    usage = archive.experience_usage(update_reliability=True, catalog=entries + prior_interactions)
+    usage = archive.experience_usage(update_reliability=True, noise=noise, catalog=entries + prior_interactions)
     for e in entries:
         e.usage = usage.get(e.experience_id, {})
     _, rejected = gate(entries, llm_model=archive.suite.llm_model, noise=noise)
@@ -421,11 +497,12 @@ def evolve(archive, prior_rows, prior, probe, provider, folder, index, seeds, bu
         passed = m > t["threshold"]
         failed = m < -t["threshold"]
         hyp = args["experiments"][i]["hypothesis"]
+        trial_result = "positive" if passed else "negative" if failed else "insufficient_evidence"
+        discovery = dict(round=index, result=trial_result, mean_gain=m, threshold=t["threshold"], pairs=pairs)
         meta = dict(
-            edit=edit_key(entry), hypothesis=hyp, probe_mean_gain=m,
-            probe_wins=sum(r["gain"] > 0 for r in pairs), last_trial=index,
+            edit=edit_key(entry), hypothesis=hyp, last_trial=index,
             trial_seeds=[r["seed"] for r in pairs],
-            trial_result="positive" if passed else "negative" if failed else "insufficient_evidence",
+            trial_result=trial_result, discovery=discovery,
             **t)
         if passed or failed:
             new_confirmed[new_eid] = (passed, failed, meta)
@@ -441,11 +518,10 @@ def evolve(archive, prior_rows, prior, probe, provider, folder, index, seeds, bu
     for new_eid, (passed, failed, meta) in new_confirmed.items():
         entry = exact_by_id[new_eid]
         origin = entry.conditions["parent_config"]
-        reason = "local_confirmed" if passed else "warning_confirmed"
+        reason = "positive_discovery" if passed else "negative_discovery"
         entry.evidence_grade = "B"
         entry.usage.update(validated_parents=[origin], local_confirmed=True,
-                           probe_mean_gain=meta["probe_mean_gain"],
-                           probe_wins=meta["probe_wins"], last_trial=index)
+                           discovery=meta["discovery"], last_trial=index)
         state[new_eid] = {**state.get(new_eid, {}), **meta, "grade": "B",
                           "parents": [origin], "local_confirmed": True, "reason": reason}
         if new_eid not in live_ids:
@@ -467,11 +543,17 @@ def evolve(archive, prior_rows, prior, probe, provider, folder, index, seeds, bu
                         for obs in item.supporting_evidence + item.counterexamples]
         for card, _, left, right in quartets:
             cid = card["id"]
+            previous = []
             if cid in trials:
-                continue
+                old = trials[cid]
+                previous = [*old.get("previous", []), interaction_summary(old)]
+                if any(set(r["seeds"]).intersection(seeds) for r in previous):
+                    raise ValueError("Interaction replication requires fresh seeds")
             q_results = {f"{cid}-0": left, f"{cid}-1": right}
             trials[cid] = interactions.evaluate(
                 card, q_results, template, index, shared_tests=shared_tests, existing_obs=existing_obs)
+            trials[cid].update(design=card, previous=previous,
+                hypothesis=[args["experiments"][configs.index(c)]["hypothesis"] for c in card["arms"]])
             interaction_ids.append(cid)
 
     active = []
@@ -489,5 +571,6 @@ def evolve(archive, prior_rows, prior, probe, provider, folder, index, seeds, bu
                gate_rejections=rejected, round=index))
     write_gated(folder / "evolved.json", live, [d for d in decisions if d["grade"] == "C"],
                 dict(noise=noise, version=index),
-                [f"C only through round {index}"])
+                [f"C only through round {index}"],
+                references=weak_references(exact, live, archive.suite.llm_model, state))
     return sum(map(len, measured))

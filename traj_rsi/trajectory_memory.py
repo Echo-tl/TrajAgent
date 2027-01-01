@@ -261,8 +261,13 @@ class TrajectoryMemory:
                     contexts[key] = json.loads(saved or "[]") or legacy_contexts(path, evaluation, run)
         return collect_states(groups, contexts, index, self.suite.model, self.suite.higher_is_better)
 
-    def experience_usage(self, *, update_reliability=False, catalog=()):
+    def experience_usage(self, *, update_reliability=False, catalog=(), noise=None):
         """Recompute usage from unique diagnosis steps, including unsuccessful attempts."""
+        # One vote per paired seed. Keep raw gains for reporting.
+        floor = noise or 0.0
+        def votes_for(values):
+            return sum(x > floor for x in values), sum(x < -floor for x in values)
+
         stats = {}
         verified = defaultdict(lambda: defaultdict(list))
         matched = defaultdict(lambda: defaultdict(list))
@@ -340,19 +345,21 @@ class TrajectoryMemory:
             if update_reliability and paired[eid]:
                 # Repeated independent workflows can reuse seeds. Each partition/seed gets one vote.
                 outcomes = [mean(runs.values()) for runs in paired[eid].values()]
-                wins, losses = sum(g > 0 for g in outcomes), sum(g < 0 for g in outcomes)
+                wins, losses = votes_for(outcomes)
                 usage.update(paired_wins=wins, paired_losses=losses, paired_mean_gain=mean(outcomes),
                              paired_ties=len(outcomes) - wins - losses,
                              paired_reliability=(wins + 1) / (wins + losses + 2))
             if update_reliability and verified[eid]:
                 votes = [mean(group) for group in verified[eid].values()]
-                usage.update(verification_count=len(votes), positive_count=sum(v > 0 for v in votes),
-                             negative_count=sum(v < 0 for v in votes))
+                pos, neg = votes_for(votes)
+                usage.update(verification_count=len(votes), positive_count=pos,
+                             negative_count=neg, neutral_count=len(votes) - pos - neg)
             if update_reliability and matched[eid]:
                 # Did the observed action reproduce the predicted sign? Not a causal retrieval label.
                 signs = [mean(values) for values in matched[eid].values()]
-                support, conflict = sum(x > 0 for x in signs), sum(x < 0 for x in signs)
+                support, conflict = votes_for(signs)
                 usage.update(confirmed_seeds=support, conflicting_seeds=conflict,
+                             neutral_seeds=len(signs) - support - conflict, noise_floor=floor,
                              measured_seeds=len(signs), mean_seed_gain=mean(signs),
                              direction_reliability=(support + 1) / (support + conflict + 2))
         if update_reliability:
@@ -365,7 +372,7 @@ class TrajectoryMemory:
                         or not any(direction_vote(e) > 0 for e in entry.supporting_evidence)
                         or any(direction_vote(e) < 0 for e in entry.supporting_evidence)):
                     continue
-                if not (usage.get("positive_suspended") or (usage.get("measured_seeds", 0) >= 3
+                if not (usage.get("positive_suspended") or (usage.get("confirmed_seeds", 0) + usage.get("conflicting_seeds", 0) >= 3
                         and usage["conflicting_seeds"] > usage["confirmed_seeds"] and usage["mean_seed_gain"] < 0)):
                     continue
                 fresh = defaultdict(list)

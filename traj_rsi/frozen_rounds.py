@@ -34,7 +34,7 @@ def catalogs(folder, suite):
     paths = {"B": folder / "distilled.json", "C": folder / "evolved.json"}
     protocol = suite.training_protocol()
     for arm, path in paths.items():
-        for entry in read_gated(path, allow_basic=arm == "B" or folder.name == "round-00"):
+        for entry in read_gated(path, include_references=True, allow_basic=arm == "B" or folder.name == "round-00"):
             scope = entry.scope
             if (entry.conditions.get("protocol_sha256") != protocol or
                     (scope.task, scope.dataset, scope.model, scope.city, scope.metric, scope.higher_is_better)

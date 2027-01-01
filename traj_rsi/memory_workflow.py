@@ -141,7 +141,7 @@ def run_search(args, suite, current, output, folder, index, provider, archives,
     for archive in archives.values():
         archive.record(directory / "report.json", output.name, index,
                        "normal" if index else "initial", suite=current)
-    probe = Probe(args, suite, folder / "probes")
+    probe = Probe(args, suite, folder / "probes") if not index else None
     tried = list(report["cases"])
     def stats(batch):
         return dict(train_calls=sum(r["physical_train_calls"] for r in batch),
@@ -150,7 +150,7 @@ def run_search(args, suite, current, output, folder, index, provider, archives,
                     first_edits=[first_edit(r) if r.get("po_trials") else None for r in batch])
 
     branches = {"search": stats(tried)}
-    for branch in (("explore_a", "explore_b") if not index else ("explore_a",)):
+    for branch in (("explore_a", "explore_b") if not index else ()):
         plan_file = folder / f"{branch}_plan.json"
         if plan_file.exists():
             plan = read_json(plan_file)["plan"]
@@ -357,7 +357,7 @@ def run_workflow(args):
         proposer_input_target=budgets["proposer_input_target"], planner="sequential",
         match_training_budget=getattr(args, "match_training_budget", False),
         memory_token_budget=provider.limits.inner_memory_tokens,
-        thinking=True, initial_branches=3, round_branches=2,
+        thinking=True, initial_branches=3, round_branches=1,
         suites=[s.model_dump(mode="json") for s in (suite, final)])
     if suite.model == "MulT-TTE":
         identity["porto_protocol"] = porto.protocol()

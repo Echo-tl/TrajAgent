@@ -207,7 +207,9 @@ def test_new_search_evidence_not_attributed_to_failed_proposal():
     plans, _ = prescreen([proposal(cards[0])], cards, entries, legal)
     results, _ = verify(plans, [3000,3001,3002], lambda c,s:0., True, set())
     live, _, audit = decide(entries, previous, plans, results, 0., 1)
-    assert audit[0]["verdict"] == "deferred" and live[0].evidence_grade == "B"
+    assert audit[0]["verdict"] == "deferred" and not live
+    assert audit[0]["reason"] == "insufficient_evidence"
+    assert entries[0].usage["local_review"]["mean_gain"] == 0
 
 def test_negative_warning_and_state_pooling():
     rows = [dict(r, gain=-.02, outcome="regressed", parent_training={"training_steps": n})

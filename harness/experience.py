@@ -139,6 +139,18 @@ class DistilledExperience(CheckedModel):
             raise ValueError("Only diagnosis evidence can supply online experiences.")
         return self
 
+    def evidence_sources(self, record):
+        """Separate a first observation from an independent same-parent repeat."""
+        discovery = record.get("discovery")
+        review = record.get("local_review")
+        if review:
+            # Older snapshots also called the discovery panel a local_review.
+            observed = {e.seed for e in self.supporting_evidence + self.counterexamples if e.seed is not None}
+            seeds = {p["seed"] for p in review["pairs"]}
+            if seeds & observed:
+                return discovery or review, None
+        return discovery, review
+
     def support_statistics(self):
         gains = independent_gains(self)
         count = len(gains)
@@ -164,11 +176,34 @@ class DistilledExperience(CheckedModel):
             all_gains = independent_gains(combined)
             if all_gains:
                 stats["mean_all_gain"] = mean(all_gains)
+        discovery, review = self.evidence_sources(self.usage)
+        hidden = {"_retrieval", "validated_parents", "scope_hint", "reference_exclusions",
+                  "interaction_exclusions", "discovery", "local_review"}
+        rule = self.rule
+        if discovery or review:
+            hidden.update(("probe_mean_gain", "probe_wins", "local_confirmed"))
+            stats["evidence_kind"] = "replication" if review else "discovery"
+        if discovery and not review:
+            stats["discovery_result"] = discovery["result"]
+            if self.usage.get("weak_reference"):
+                rule = "Inconclusive first observation. No independent replication yet."
+        if self.usage.get("weak_reference") or review:
+            field = "observed_mean_gain" if discovery and not review else "historical_mean_gain"
+            stats[field] = stats.pop("mean_all_gain", stats["mean_support_gain"])
+            if self.usage.get("weak_reference"):
+                direction = "unknown"
+                stats["mean_support_gain"] = None
+                stats["confidence"] = "low"
+            elif review and self.usage.get("verified_direction"):
+                stats["mean_support_gain"] = review["mean_gain"]
+                stats["independent_count"] = len(review["pairs"])
+                stats["standard_error"] = stdev(p["gain"] for p in review["pairs"]) / sqrt(len(review["pairs"]))
+            if review:
+                stats["review_result"] = review["result"]
+                stats["review_mean_gain"] = review["mean_gain"]
         return {
-            "experience_id": self.experience_id, "source": "distilled", "rule": self.rule,
-            **({"usage": {k: v for k, v in self.usage.items()
-                          if k not in ("_retrieval", "validated_parents", "scope_hint",
-                                       "reference_exclusions", "interaction_exclusions")}} if self.usage else {}),
+            "experience_id": self.experience_id, "source": "distilled", "rule": rule,
+            **({"usage": {k: v for k, v in self.usage.items() if k not in hidden}} if self.usage else {}),
             **({"retrieval_match": retrieval} if retrieval else {}),
             **({"lesson": {k: v for k, v in self.lesson.items() if k != "fingerprint"}} if self.lesson else {}),
             "direction": self.usage.get("verified_direction", direction), **stats,
@@ -226,6 +261,11 @@ class ExperienceMemory:
         self.basic = catalog["status"] == "basic_online"
         self.action_warnings = (catalog.get("gate") or {}).get("action_warnings", [])
         self.distilled = [DistilledExperience.model_validate(raw).require_diagnosis() for raw in catalog["entries"]]
+        for raw in catalog.get("references", []):
+            ref = DistilledExperience.model_validate(raw).require_diagnosis()
+            if self.basic or not ref.usage.get("weak_reference") or ref.evidence_grade is not None:
+                raise ValueError("Invalid weak reference in memory catalog")
+            self.distilled.append(ref)
 
     def observe(self, task, trial, config, problem_type=None):
         if config.get("evaluation_purpose") in ("final_test", "post_release"):
@@ -384,7 +424,7 @@ class ExperienceMemory:
         def applicable(entry):
             scope = entry.usage.get("validated_parents")
             reference = entry.evidence_grade == "B" and "reference_exclusions" in entry.usage
-            if reference and parent_hash in entry.usage["reference_exclusions"]:
+            if (reference or entry.usage.get("weak_reference")) and parent_hash in entry.usage["reference_exclusions"]:
                 return False
             if scope is not None and parent not in scope and not reference:
                 if not conditional_match(entry):
@@ -473,9 +513,12 @@ class ExperienceMemory:
                         condition=entry.usage.get("interaction_condition"),
                         verified_configs=entry.usage["validated_parents"],
                         guidance="Verified conditional interaction under this moderator on another base config. Check whether other differing parameters change the effect.")
-            elif ("reference_exclusions" in entry.usage and parent not in entry.usage["validated_parents"]):
+            elif reference_mode(entry):
                 entry.usage["_retrieval"].update(mode="reference",
                     guidance="Local evidence from another configuration. Check applicability before using.")
+            if entry.usage.get("weak_reference"):
+                match.update(mode="weak_reference", confidence_multiplier=0.0,
+                             guidance="Context only. Not a verified recommendation.")
             if entry.usage.get("scope_hint") and entry.evidence_grade == "A":
                 entry.usage["_retrieval"].update(
                     mode="advisory" if advisory(entry) else "verified",
@@ -497,6 +540,8 @@ class ExperienceMemory:
                                      for edit in entry.action.get("tested_changes", [])):
                     continue
                 gains = independent_gains(entry) or [e.validation_gain for e in entry.supporting_evidence]
+                if entry.usage.get("verified_direction") and entry.usage.get("local_review"):
+                    gains = [p["gain"] for p in entry.usage["local_review"]["pairs"]]
                 if not gains:
                     continue
                 error = stdev(gains) / sqrt(len(gains)) if len(gains) > 1 else 0
@@ -566,6 +611,8 @@ class ExperienceMemory:
                 for entry in distilled:
                     unique.setdefault(edit_key(entry), entry)
                 return list(unique.values()) + sorted(matches, key=priority, reverse=True)[:2]
+            weak = [e for e in distilled if e.usage.get("weak_reference")]
+            distilled = [e for e in distilled if not e.usage.get("weak_reference")]
             distilled.sort(key=relevance, reverse=True)
             if distilled:
                 matched = next_edits()
@@ -574,6 +621,7 @@ class ExperienceMemory:
                 ordered = matched + [entry for entry in distilled if entry.experience_id not in prioritized]
                 ordered.sort(key=lambda e: (
                     same_parent(e),
+                    e.usage.get("verified_direction") == "negative",
                     conditional_match(e),
                     not advisory(e) and not reference_mode(e),
                     not advisory(e),
@@ -583,6 +631,18 @@ class ExperienceMemory:
                 for entry in ordered:
                     unique.setdefault(edit_key(entry), entry)
                 distilled = list(unique.values())
+            # Backfill only after all admitted actions, including warnings.
+            seen = {edit_key(e) for e in distilled}
+            weak.sort(key=lambda e: (same_parent(e), bool(e.usage.get("local_review")),
+                       sum((parent or {}).get(k) == v for k, v in e.conditions["parent_config"].items()),
+                       len(e.supporting_evidence)), reverse=True)
+            limit = len(distilled) + 4
+            for e in weak:
+                if edit_key(e) not in seen:
+                    distilled.append(e)
+                    seen.add(edit_key(e))
+                    if len(distilled) == limit:
+                        break
         if memory.problem_type == "continue" and not trigger:
             return []
         return distilled + sorted(matches, key=priority, reverse=True)[:2]
@@ -628,7 +688,8 @@ def experience_feedback(entry, trial, cited, changes=None):
     direction = ("positive" if outcomes in ({"improved"}, {"improvement"}) else
                  "negative" if outcomes in ({"regressed"}, {"regression"}) else "unknown")
     if distilled:
-        direction = entry.usage.get("verified_direction", direction)
+        direction = ("unknown" if entry.usage.get("weak_reference")
+                     else entry.usage.get("verified_direction", direction))
     match = "unknown"
     gain = None
     if trial and trial.status == "success" and trial.stage == stage:
