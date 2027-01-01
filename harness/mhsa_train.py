@@ -186,6 +186,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     best_metrics = None
     best_weights = None
     history = []
+    train_losses = []
     optimizer_steps = 0
 
     # A fixed budget uses the same validation and scheduler milestones for every batch size.
@@ -202,6 +203,8 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     batches = iter(train_loader)
     for check, milestone in enumerate(milestones):
         model.train()
+        loss_sum = torch.zeros((), device=dev)
+        target_count = 0
         while optimizer_steps < milestone:
             indices = next(batches, None)
             if indices is None:
@@ -216,9 +219,13 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
                 in_loc, user_idx, in_slot, in_weekday, in_cat, dur_seq=in_dur, padding_mask=pad_mask, select=scored
             )
             loss = F.cross_entropy(logits, out_loc[scored])
+            # Weight by valid targets, not batches (padding and window lengths vary).
+            loss_sum += loss.detach() * logits.shape[0]
+            target_count += logits.shape[0]
             step(optimizer, loss)
             optimizer_steps += 1
 
+        train_losses.append(loss_sum.item() / target_count)
         metrics = evaluate(val_tensors)
         scheduler.step(metrics["Acc@5"])
         history.append(metrics)
@@ -255,6 +262,9 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             unk_user_idx=vocab["unk_user_idx"],
         )
         save("test", evaluate(MHSASessionTensors(encoded_test, dev)))
+    # One diagnostic pass on the restored checkpoint, using the same last-visit
+    # scoring as validation. It never enters early stopping or model selection.
+    best_train_metrics = evaluate(train_tensors)
     save(
         "split_info",
         {
@@ -268,6 +278,8 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             "epochs_run": (optimizer_steps + len(train_loader) - 1) // len(train_loader),
             "epochs_budgeted": epochs if target_updates is None else (target_updates + len(train_loader) - 1) // len(train_loader),
             "validation_steps": validation_steps,
+            "train_losses": train_losses,
+            "best_train_metrics": best_train_metrics,
             "elapsed_seconds_by_check": elapsed,
             "best_optimizer_step": best_step,
             "steps_per_epoch": len(train_loader),

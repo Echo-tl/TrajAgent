@@ -52,6 +52,7 @@ class Experience(CheckedModel):
 
 
 class RuleEvidence(EvidenceRef):
+    contrast_source: Optional[Literal["inner", "outer"]] = None
     reason: Optional[str] = None
     config_sha256: Optional[str] = None
     role: Optional[str] = None
@@ -90,7 +91,20 @@ def direction_vote(item):
     return 0 if getattr(item, "outcome", None) == "tied" else item.validation_gain
 
 
+def paired_gains(entry):
+    """One signed effect per independent unit, including ties and counterexamples."""
+    groups = defaultdict(set)
+    single = entry.conditions.get("single_outer")
+    for obs in entry.supporting_evidence + entry.counterexamples:
+        if not obs.partition_sha256 or (single and obs.seed is None):
+            continue
+        groups[obs.partition_sha256, obs.seed if single else None].add(obs.validation_gain)
+    return [mean(values) for values in groups.values()]
+
+
 def independent_gains(entry, *, votes=False):
+    if not votes and ("paired_gate" in entry.usage or "observed_outcomes" in entry.usage):
+        return paired_gains(entry)
     groups = defaultdict(list)
     for item in unique_observations(entry.supporting_evidence):
         if not item.partition_sha256:
@@ -171,7 +185,9 @@ class DistilledExperience(CheckedModel):
             elif max(gains) <= 0 and min(gains) < 0:
                 direction = "negative"
         stats = self.support_statistics()
-        if self.counterexamples:
+        if "paired_gate" in self.usage or "observed_outcomes" in self.usage:
+            stats["mean_all_gain"] = stats.pop("mean_support_gain")
+        elif self.counterexamples:
             combined = self.model_copy(update={"supporting_evidence": self.supporting_evidence + self.counterexamples})
             all_gains = independent_gains(combined)
             if all_gains:
@@ -187,7 +203,7 @@ class DistilledExperience(CheckedModel):
             stats["discovery_result"] = discovery["result"]
             if self.usage.get("weak_reference"):
                 rule = "Inconclusive first observation. No independent replication yet."
-        if self.usage.get("weak_reference") or review:
+        if "paired_gate" not in self.usage and (self.usage.get("weak_reference") or review):
             field = "observed_mean_gain" if discovery and not review else "historical_mean_gain"
             stats[field] = stats.pop("mean_all_gain", stats["mean_support_gain"])
             if self.usage.get("weak_reference"):
@@ -540,7 +556,8 @@ class ExperienceMemory:
                                      for edit in entry.action.get("tested_changes", [])):
                     continue
                 gains = independent_gains(entry) or [e.validation_gain for e in entry.supporting_evidence]
-                if entry.usage.get("verified_direction") and entry.usage.get("local_review"):
+                if ("paired_gate" not in entry.usage and entry.usage.get("verified_direction")
+                        and entry.usage.get("local_review")):
                     gains = [p["gain"] for p in entry.usage["local_review"]["pairs"]]
                 if not gains:
                     continue
@@ -553,7 +570,8 @@ class ExperienceMemory:
                 if effect > 0 and (not entry.counterexamples or entry.usage.get("verified_direction")):
                     match = match_class(entry)
                     rows.append(((not advisory(entry) and not conditional_match(entry), match == "exact",
-                                  match == "similar", effect * reliability(entry),
+                                  match == "similar", "paired_gate" in entry.usage and entry.evidence_grade == "A",
+                                  effect * reliability(entry),
                                   entry.evidence_grade == "A", bool(exact)), mean(gains) > 0, family, entry))
             sides, families = {True: [], False: []}, set()
             for _, positive, family, entry in sorted(rows, key=lambda r: r[0], reverse=True):
@@ -580,7 +598,9 @@ class ExperienceMemory:
                 matched = sum(c["parameter"] in (parent_config or {}) and
                               parent_config[c["parameter"]] == c.get("before") for c in changes)
                 similarity = matched / max(1, len(changes))
-                positive = any(direction_vote(e) > 0 for e in entry.supporting_evidence)
+                positive = (entry.usage["verified_direction"] == "positive"
+                            if "paired_gate" in entry.usage else
+                            any(direction_vote(e) > 0 for e in entry.supporting_evidence))
                 related = bool(names & latest)
                 novel = bool(names - tried)
                 if trigger == "initial":
@@ -621,6 +641,7 @@ class ExperienceMemory:
                 ordered = matched + [entry for entry in distilled if entry.experience_id not in prioritized]
                 ordered.sort(key=lambda e: (
                     same_parent(e),
+                    "paired_gate" in e.usage and e.evidence_grade == "A",
                     e.usage.get("verified_direction") == "negative",
                     conditional_match(e),
                     not advisory(e) and not reference_mode(e),

@@ -27,6 +27,7 @@ def evidence(row):
         "run_id", "step_id", "exp_id", "parent_exp_id", "partition_sha256", "seed", "outcome",
     )}, suite_purpose=row.get("suite_purpose"), validation_gain=row["gain"],
         reason=row.get("reason"), config_sha256=row.get("config_sha256"), role=row.get("role"),
+        contrast_source="outer" if row.get("role") == "automatic_contrast" else row.get("contrast_source"),
         inner_gain=(row.get("inner_feedback") or {}).get("gain"))
 
 

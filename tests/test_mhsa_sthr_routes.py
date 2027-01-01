@@ -203,6 +203,21 @@ def test_mhsa_geolife_staypoint_train_and_score_saved_roundtrip(tmp_path, monkey
     assert 0.0 <= val_metrics["Acc@5"] <= 1.0
     assert split_info["schema"] == "staypoint"
     assert (work / "weights.pt").is_file()
+    from harness.context import search_evidence
+    from harness.schemas import Stage
+    record = SimpleNamespace(exp_id="baseline", parent_exp_id=None, status="success",
+                             stage=Stage.BASELINE, validation=val_metrics,
+                             artifacts={"split_info": "split_info.json"})
+    state = SimpleNamespace(task=SimpleNamespace(model="MHSA", metric_name="Acc@5", higher_is_better=True),
+                            config=SimpleNamespace(epochs=2), root=work, records=[record])
+    evidence = search_evidence(state, SimpleNamespace(turns_remaining=4), record)
+    summary = evidence["training_by_id"]["baseline"]
+    best = summary["best_checkpoint"]
+    assert 0 <= best["train_score"] <= 1
+    assert best["validation_score"] == val_metrics["Acc@5"]
+    assert best["interval_train_loss"] == split_info["train_losses"][split_info["best_epoch"] - 1]
+    assert len(summary["last_train_losses"]) == len(summary["last_validation_scores"]) == 2
+    assert all(np.isfinite(x) and x >= 0 for x in summary["last_train_losses"])
 
     outer_data = {**data, "validation_ids": [6, 7, 8, 9]}
     outer_metrics = score_saved(outer_data, cfg, "cpu", 0, work / "weights.pt", final=False)
@@ -480,6 +495,12 @@ def test_mhsa_fixed_update_control(tmp_path, monkeypatch, batch_size):
     assert info["best_optimizer_step"] in info["validation_steps"]
     assert info["epochs_run"] == (3 if batch_size == 2 else 7)
     record = SimpleNamespace(artifacts={"model_config": "model.json", "split_info": "split_info.json"})
+    from harness.context import training_summary
+    summary = training_summary(tmp_path, record, task.metric_name)
+    idx = info["validation_steps"].index(info["best_optimizer_step"])
+    assert summary["best_checkpoint"]["validation_score"] == info["history"][idx]["Acc@5"]
+    assert summary["best_checkpoint"]["interval_train_loss"] == info["train_losses"][idx]
+    assert len(summary["last_train_losses"]) == 3
     facts = training_state(tmp_path, record, task.metric_name, True)
     assert facts["training_steps"] == 7 and facts["best_epoch"] == info["best_epoch"]
     assert facts["training_progress"] in ("improving", "regressing", "plateau")

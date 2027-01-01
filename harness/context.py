@@ -1,4 +1,5 @@
 import json
+from math import isfinite
 
 from .conditional_policy import resolve, signals, GUIDANCE
 from .backend import config_diff, read_model_config
@@ -19,7 +20,7 @@ PO_CONSTRAINTS = {
 
 
 def training_summary(root, record, metric):
-    """Whitelist counts and inner-validation history. Never expose raw split artifacts."""
+    """Whitelist counts, training diagnostics and inner validation only."""
     relative = record.artifacts.get("split_info")
     if not relative:
         return {}
@@ -35,6 +36,20 @@ def training_summary(root, record, metric):
     if isinstance(history, list):
         summary["last_validation_scores"] = [row[metric] for row in history[-3:]
                                              if isinstance(row, dict) and isinstance(row.get(metric), (int, float))]
+        # Validation can occur multiple times per epoch under a fixed update budget.
+        steps = info.get("validation_steps")
+        losses = info.get("train_losses")
+        train = info.get("best_train_metrics")
+        best = info.get("best_optimizer_step")
+        if (isinstance(steps, list) and isinstance(losses, list) and isinstance(train, dict)
+                and len(steps) == len(losses) == len(history) and best is not None and best in steps
+                and all(isinstance(x, (int, float)) and isfinite(x) for x in losses)
+                and all(isinstance(row, dict) and isinstance(row.get(metric), (int, float)) for row in history)
+                and isinstance(train.get(metric), (int, float)) and isfinite(train[metric])):
+            i = steps.index(best)
+            summary["last_train_losses"] = losses[-3:]
+            summary["best_checkpoint"] = dict(train_score=train[metric], validation_score=history[i][metric],
+                                              interval_train_loss=losses[i])
     return summary
 
 
@@ -144,7 +159,7 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
         payload["retrieved_experience"] = retrieval
         if retrieval and any(item.get("source") == "distilled" for item in retrieval["items"]):
             system += (
-                " Decide independently whether to use each historical example. Treat it as evidence only. Positive mean_support_gain means "
+                " Decide independently whether to use each historical example. Treat it as evidence only. Prefer grade A over B at equal relevance. Positive mean_all_gain (legacy mean_support_gain) means "
                 "improvement over the historical parent, even for lower-is-better metrics. Negative examples "
                 "warn against repeating the action. Each action edits the configuration of "
                 "actions_edit_exp_id when present, otherwise the current parent. Restate that configuration's "
@@ -203,6 +218,14 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
             groups = getattr(state, "parameter_groups", {})
             payload["po_search"] = search_evidence(state, working, parent)
             payload["parameter_groups"] = groups
+            if any("best_checkpoint" in row for row in payload["po_search"]["training_by_id"].values()):
+                system += (
+                    " Compare train_score and validation_score for the same best checkpoint and metric."
+                    " last_train_losses are average training losses between checks, aligned with"
+                    " last_validation_scores. Falling loss with worsening validation can suggest overfitting;"
+                    " if both improve at the budget limit, more training may help."
+                    " Early stopping alone does not establish overfitting."
+                )
             system += (
                 " The observations list covers all prior decisions in this stage. "
                 "Check each reason against actual edits and feedback. "

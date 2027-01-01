@@ -232,7 +232,7 @@ def run_study(args, suite, final, output, rounds, provider):
             b_rows = list(archives["B"].experience_rows())
             autonomous.basic(b_rows, folder / "distilled.json", index)
             autonomous.gated_from_rows(b_rows, suite.llm_model, folder / "distilled_gated.json", index)
-            write_json(folder / "evolved.json", read_json(folder / "distilled.json"))
+            write_json(folder / "evolved.json", read_json(folder / "distilled_gated.json"))
             record = dict(round=0, shared_train_calls=shared, total_train_calls=shared,
                           B_train_calls=shared, C_train_calls=shared)
         else:

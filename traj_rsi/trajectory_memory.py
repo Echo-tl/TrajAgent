@@ -94,7 +94,7 @@ def incremental_steps(steps, sign):
         for other in others:
             if other["exp_id"] == step["parent_exp_id"] or not differing(other):
                 continue
-            row = dict(step, parent_exp_id=other["exp_id"], parent_config_sha256=other["config"],
+            row = dict(step, contrast_source="inner", parent_exp_id=other["exp_id"], parent_config_sha256=other["config"],
                        parent_config=other["params"], parent_training=other["training"],
                        parent_augmentation=other["augmentation"], gain=sign * (step["validation"] - other["score"]),
                        effective_changes=[dict(parameter=k, before=other["edits"].get(k, base[k]),
@@ -405,7 +405,8 @@ class TrajectoryMemory:
                     step.setdefault("exp_id", None)
                     step.setdefault("parent_exp_id", None)
                     yield dict(step, scope=self.task, suite_purpose="diagnosis", run_id=row["run"],
-                               role=row["role"], policy_version=row["policy"], seed=row["seed"],
+                               role=row["role"], round_index=row["round_index"],
+                               policy_version=row["policy"], seed=row["seed"],
                                partition_sha256=row["partition"], protocol_sha256=self.suite.training_protocol(),
                                single_outer=self.single_outer, epochs=self.suite.budget.epochs,
                                training_budget=self.suite.budget.model_dump(include={"epochs", "fixed_optimizer_updates",

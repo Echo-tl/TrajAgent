@@ -11,7 +11,7 @@ from statistics import mean, median, stdev
 import json
 from pathlib import Path
 
-from harness.experience import DistilledExperience, direction_vote, independent_gains, unique_observations
+from harness.experience import DistilledExperience, direction_vote, independent_gains, paired_gains, unique_observations
 from harness.state import write_json
 
 GATED_STATUS = "gated_online"
@@ -123,7 +123,61 @@ def validation_noise(rows):
     return median(spreads) if spreads else None
 
 
+def paired_gate(entries, *, llm_model, noise):
+    """Shared PO admission for gated and evolving catalogs. Recompute from raw paired gains."""
+    from scipy.special import stdtr
+
+    accepted, rejected = [], []
+    assess_transfer(entries)
+    for entry in entries:
+        entry.require_diagnosis()
+        gains = paired_gains(entry)
+        n = len(gains)
+        avg = mean(gains) if n else None
+        spread = stdev(gains) if n >= 2 else None
+        threshold = max(noise or 0., spread) / math.sqrt(n) if n >= 2 else None
+        reasons = []
+        if entry.conditions.get("llm_model") != llm_model:
+            reasons.append("Different LLM model.")
+        if n < 2:
+            reasons.append("Fewer than two independent observations.")
+        elif abs(avg) <= threshold:
+            reasons.append("Mean effect does not exceed the adaptive threshold.")
+
+        # Two-sided paired t test against zero. A constant nonzero effect has
+        # zero sampling error; it must still exceed the same-configuration floor.
+        p = None
+        if n >= 3:
+            p = (float(2 * stdtr(n - 1, -abs(avg) * math.sqrt(n) / spread))
+                 if spread else (0.0 if avg else 1.0))
+        strong = p is not None and p < .05
+        grade = "C" if reasons else "A" if strong else "B"
+        entry.evidence_grade = grade
+        entry.applicability_type = entry.action_type()
+        entry.usage["paired_gate"] = dict(n=n, mean_gain=avg, stdev=spread, threshold=threshold, p_value=p)
+        # Keep provenance for follow-up without changing grades or counting extra seeds.
+        sources = {o.contrast_source or ("outer" if o.role == "automatic_contrast" else "direct")
+                   for o in entry.supporting_evidence + entry.counterexamples}
+        entry.usage["paired_gate"]["sources"] = sorted(sources)
+        # Feedback can affect ranking, never act as a second admission veto.
+        entry.usage.pop("positive_suspended", None)
+        entry.usage.pop("verified_direction", None)
+        if reasons:
+            rejected.append(dict(experience_id=entry.experience_id, evidence_grade=grade,
+                                 applicability_type=entry.applicability_type, reasons=reasons,
+                                 **entry.usage["paired_gate"]))
+            continue
+        entry.usage["verified_direction"] = "positive" if avg > 0 else "negative"
+        entry.confidence = "moderate" if grade == "A" else "low"
+        if not entry.usage.get("interaction_id"):
+            effect = "improved" if avg > 0 else "reduced"
+            entry.rule = f"Under the recorded conditions this edit {effect} validation on average."
+        accepted.append(entry)
+    return accepted, rejected
+
+
 def gate(entries, *, llm_model, allowed_quality=None, min_mean_abs_gain=None, adaptive=None, noise=None):
+    """Legacy gate for pre-V30.10 studies and explicit quality-filter workflows."""
     """Use measured evidence by default. Explicit quality filters support legacy experiments."""
     if adaptive is None:
         adaptive = allowed_quality is None and min_mean_abs_gain is None

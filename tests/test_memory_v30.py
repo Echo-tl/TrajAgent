@@ -198,7 +198,8 @@ def test_three_arms(tmp_path, monkeypatch, turns, match):
                 assert context["completed"][-1]["gains"] == ([0., 0., 0.] if i > 1 else [])
             configs = [dict(learning_rate=.00011 + .0001*(i-1)) if i else {}]
             return ToolCall("plan_experiments", dict(reflection="test unused rates", experiments=[
-                dict(parent=0, overrides=edit, hypothesis="test learning rate") for edit in configs]))
+                dict(parent=0, overrides=edit, hypothesis="test learning rate",
+                     expected_gain=.01, budget_assessment="exploratory") for edit in configs]))
         if turns == 4:
             context = json.loads(messages[-1]["content"])
             if "excluded_edits" in context:
@@ -253,7 +254,7 @@ def test_three_arms(tmp_path, monkeypatch, turns, match):
         assert budgets == {protocol["memory_token_budget"]}
     root = workflow.parent
     load = lambda path: json.loads((root / path).read_bytes())
-    assert load("round-00/distilled.json") == load("round-00/evolved.json")
+    assert load("round-00/distilled_gated.json") == load("round-00/evolved.json")
     assert len(load("round-00/branches.json")) == 3
     assert manifest["budgets"][0]["shared_train_calls"] == 3+9*turns
     for idx in (1, 2):
@@ -270,7 +271,9 @@ def test_three_arms(tmp_path, monkeypatch, turns, match):
         assert load(folder+"/distilled.json")["status"] == "basic_online"
         assert load(folder+"/distilled_gated.json")["status"] == "gated_online"
         assert load(folder+"/evolved.json")["status"] == "gated_online"
-        assert len(load(folder+"/experiments.json")["rows"]) == 3*turns
+        experiments = load(folder+"/experiments.json")
+        assert len(experiments["automatic_contrasts"]) == turns*(turns-1)//2
+        assert len(experiments["rows"]) == 3*(turns + len(experiments["automatic_contrasts"]))
         if idx == 2:
             pairs = load(folder+"/selection.json")["pairs"]
             assert len(pairs) == turns
@@ -348,6 +351,80 @@ def test_basic_keeps_mixed_ties_and_single_observations(tmp_path):
         basic(rows, path, 2)
 
 
+def test_planning_budget_is_an_estimate_for_the_actual_panel():
+    from traj_rsi.autonomous import planning_budget
+    budget = planning_budget([3, 3, 3, 1], 1, .014, .02)
+    assert budget["remaining_train_calls"] == 7
+    assert budget["comparison_seeds"] == 3
+    assert budget["estimated_abs_gain_B"] == pytest.approx(.02 / np.sqrt(3))
+    assert budget["estimated_abs_gain_A"] == pytest.approx(4.30265273 * .02 / np.sqrt(3))
+    partial = planning_budget([3, 3, 1], 2, .014, None)
+    assert partial["estimated_abs_gain_A"] is partial["estimated_abs_gain_B"] is None
+    assert planning_budget([3, 3], 0, None, None)["sd_source"] == "unknown"
+
+
+def test_automatic_contrasts_match_seeds_not_score_order():
+    from traj_rsi.autonomous import automatic_contrasts
+    completed = [
+        dict(index=0, parent=0, config=dict(width=256, lr=.0006), seeds=[1, 2, 3], scores=[.5]*3),
+        dict(index=1, parent=0, config=dict(width=32, lr=.0003), seeds=[1, 2, 3], scores=[.4, .5, .3]),
+        dict(index=2, parent=0, config=dict(width=32, lr=.001), seeds=[3, 1, 2], scores=[.532, .488, .596]),
+        dict(index=3, parent=0, config=dict(width=32, lr=.002), seeds=[1, 2], scores=[.1, .2]),
+    ]
+    pair, = automatic_contrasts(completed, True)
+    assert (pair["parent"], pair["child"], pair["parameter"]) == (1, 2, "lr")
+    assert pair["gains"] == pytest.approx([.232, .088, .096])
+    reverse, = automatic_contrasts(completed, False)
+    assert reverse["mean_gain"] == pytest.approx(-.416 / 3)
+    completed[2]["parent"] = 1
+    assert automatic_contrasts(completed, True) == []
+
+
+@pytest.mark.parametrize("gains,expected", [
+    ([.04, .05, .06], "A"),
+    ([.088, .096, .232], "B"),
+    ([-.1, -.044, .064], "C"),
+])
+def test_contrast_source_does_not_change_grades_or_seed_counts(gains, expected):
+    from traj_rsi.writeback import paired_gate
+    rows = [dict(r, gain=g, outcome="improved" if g > 0 else "regressed")
+            for r, g in zip(observations(), gains)]
+    sources = dict(inner=dict(contrast_source="inner"), outer=dict(role="automatic_contrast"),
+                   direct=dict(role="autonomous"))
+    for names in (["inner"], ["outer"], ["direct"], list(sources)):
+        entry, = distill([dict(r, **sources[name]) for name in names for r in rows])
+        paired_gate([entry], llm_model="test", noise=.01)
+        stats = entry.usage["paired_gate"]
+        assert entry.evidence_grade == expected
+        assert stats["sources"] == sorted(names)
+        assert stats["n"] == 3
+        assert stats["mean_gain"] == pytest.approx(np.mean(gains))
+
+
+def test_outer_inherits_selected_parent():
+    from traj_rsi.autonomous import validate
+    from harness.profile import parameter_schema
+
+    model = {"parameters": {"width": dict(type="int"), "heads": dict(type="int"), "lr": dict(type="float")}}
+    probe = SimpleNamespace(model=model, legal=lambda cfg: True)
+    default = dict(width=32, heads=8, lr=.0003)
+
+    def resolve(parent, edit, completed):
+        args = dict(reflection="test", experiments=[dict(parent=parent, overrides=edit, hypothesis="test")])
+        return validate(args, parameter_schema(model), probe, default, 1, completed=completed)[-1]
+
+    control = resolve(0, dict(width=256, heads=4), [])
+    assert control == dict(width=256, heads=4, lr=.0003)
+    done = [dict(config=control)]
+    trial = resolve(0, dict(heads=8), done)
+    assert trial == dict(width=256, heads=8, lr=.0003)
+    done.append(dict(config=trial))
+    assert resolve(1, dict(lr=.001), done) == dict(width=256, heads=8, lr=.001)
+    assert resolve(0, dict(lr=.001), done) == dict(width=256, heads=4, lr=.001)
+    with pytest.raises(ValueError, match="duplicate"):
+        resolve(1, dict(heads=4), done)
+
+
 def test_outer_retry_and_checkpoint(tmp_path):
     from traj_rsi.autonomous import plan, validate
     from harness.profile import parameter_schema
@@ -362,7 +439,7 @@ def test_outer_retry_and_checkpoint(tmp_path):
         calls.append(turn)
         return ToolCall("plan_experiments", dict(reflection="check transfer", experiments=[
             dict(parent=0, overrides=dict(width=32 if len(calls)==1 else 64),
-                 source_id="old", hypothesis="double width")]))
+                 source_id="old", hypothesis="double width", expected_gain=.05, budget_assessment="large effect")]))
     provider = SimpleNamespace(complete=complete, limits=SimpleNamespace(proposer_input_target=8000))
     args, configs = plan(provider, probe, tmp_path, payload)
     assert configs == {"width": 64}
@@ -392,7 +469,116 @@ def _mock_archive(rows):
     )
 
 
-def test_autonomous_gating_prevents_bypass_and_pools_variance(tmp_path):
+def test_outer_hints_match_conditions_rounds_and_seeds():
+    from traj_rsi.autonomous import context
+
+    rows = []
+    def add(width, heads, seed, rnd, gain, partition="one"):
+        parent = dict(width=width, heads=heads)
+        trial = dict(width=256, heads=heads)
+        rows.append(dict(observations()[0], role="initial", run_id=f"run-{len(rows)}",
+                         seed=seed, round_index=rnd, partition_sha256=partition,
+                         parent_config=parent, parent_config_sha256=digest_json(parent),
+                         trial_config=trial, config_sha256=digest_json(trial),
+                         effective_changes=[dict(parameter="width", before=width, after=256)],
+                         validation=.5 + gain, gain=gain, outcome="improved" if gain > 0 else "regressed"))
+
+    for seed, gain in enumerate([.01, .02, .015]):
+        add(128, 4, seed, 0, gain)
+    for seed, gain in enumerate([-.04, -.03, -.05], 3):
+        add(128, 4, seed, 1, gain)
+    add(128, 4, 3, 1, -.04)  # repeated seed
+    add(128, 8, 3, 1, .04)
+    add(128, 2, 3, 1, .06, "other")  # same seed, different split
+    add(64, 4, 6, 0, .04)
+    add(64, 4, 7, 0, .03)
+    probe = SimpleNamespace(space={"space": {"width": {"choices": [64, 128, 192, 256]},
+                                             "heads": {"choices": [2, 4, 8, 16]}}},
+                            legal=lambda cfg: cfg["heads"] != 16)
+    payload = context(_mock_archive(rows), rows, probe, 1, 5, {})
+    hints = payload["planning_hints"]
+    assert any(h["grade"] == "B" and h["n"] == 2 for h in hints["promising"])
+    assert any(h["grade"] == "C" for h in hints["promising"])
+    conflict, = hints["recent_conflicts"]
+    assert conflict["prior_n"] == conflict["recent_n"] == 3
+    assert conflict["prior_mean"] == pytest.approx(.015)
+    assert conflict["recent_mean"] == pytest.approx(-.04)
+    interaction, = hints["possible_interactions"]
+    assert interaction["moderator"] == "heads" and interaction["matched_n"] == 1
+    assert abs(interaction["difference"]) == pytest.approx(.08)
+    assert interaction["example_seeds"] == [3]
+    assert hints["coverage_gaps"]
+    for gap in hints["coverage_gaps"]:
+        tested = {v for v, _ in gap["tested_seed_counts"]}
+        assert tested.isdisjoint(gap["untried_examples"])
+        assert 16 not in gap["untried_examples"]
+
+
+def test_planner_can_ignore_hints_and_preserve_history_under_budget(tmp_path, monkeypatch):
+    from traj_rsi import autonomous
+
+    model = {"parameters": {"width": dict(type="int", ge=1, le=128)}}
+    probe = SimpleNamespace(model=model, legal=lambda cfg: True)
+    hints = dict(promising=[dict(edit={"width": v}) for v in (64, 80, 96, 112, 128)],
+                 recent_conflicts=[], possible_interactions=[], coverage_gaps=[])
+    payload = dict(next_index=0, completed=[], default={"width": 32},
+                   history=[{"id": "old"}], planning_hints=hints)
+    monkeypatch.setattr(autonomous, "estimate", lambda messages, tools:
+                        len(json.loads(messages[1]["content"])["planning_hints"]["promising"]))
+
+    def complete(messages, tools, turn, timeout):
+        shown = json.loads(messages[1]["content"])
+        assert shown["history"] == payload["history"]
+        assert len(shown["planning_hints"]["promising"]) == 1
+        return ToolCall("plan_experiments", dict(reflection="unlisted control", experiments=[
+            dict(parent=0, overrides={"width": 48}, hypothesis="alternative baseline")]))
+
+    provider = SimpleNamespace(complete=complete, limits=SimpleNamespace(proposer_input_target=1))
+    _, cfg = autonomous.plan(provider, probe, tmp_path, payload)
+    assert cfg == {"width": 48}
+    assert len(hints["promising"]) == 5
+
+
+@pytest.mark.parametrize("gains,grade", [
+    ([.1], "C"),
+    ([.01, .01], "B"),
+    ([.001, .001, .001], "C"),
+    ([-.1, -.044, .064], "C"),
+    ([-.04, -.05, -.06], "A"),
+    ([.064, .112, .26], "B"),
+    ([.1, .1, .1], "A"),
+])
+def test_paired_gate_thresholds(gains, grade):
+    from traj_rsi.writeback import paired_gate
+    rows = [dict(row, gain=g) for row, g in zip(observations(), gains)]
+    entry, = distill(rows, keep_ties=True, noise=.01378)
+    live, rejected = paired_gate([entry], llm_model="test", noise=.01378)
+    assert entry.evidence_grade == grade
+    assert bool(live) == (grade != "C")
+    assert bool(rejected) == (grade == "C")
+    if live:
+        assert entry.prompt_item()["direction"] == ("positive" if sum(gains) > 0 else "negative")
+
+
+def test_paired_gate_mixed_effect_and_duplicates():
+    from traj_rsi.writeback import paired_gate
+    gains = [.008, .024, .020, .044, .008, .004, .024, .024, .020, .012, .032, .040,
+             -.040, -.012, -.028, -.004, -.004]
+    rows = [dict(observations()[0], seed=i, run_id=str(i), gain=g) for i, g in enumerate(gains)]
+    rows.append(dict(rows[-1], run_id="duplicate"))
+    entry, = distill(rows, keep_ties=True, noise=.01378)
+    assert entry.counterexamples
+    live, rejected = paired_gate([entry], llm_model="test", noise=.01378)
+    assert live and not rejected
+    prompt = entry.prompt_item()
+    assert prompt["evidence_grade"] == "B" and prompt["direction"] == "positive"
+    assert prompt["independent_count"] == 17
+    assert prompt["mean_all_gain"] == pytest.approx(.010117647)
+    assert "mean_support_gain" not in prompt
+    assert entry.usage["paired_gate"]["p_value"] == pytest.approx(.083906088)
+
+
+def test_shared_gate_regrades_discoveries_and_replications(tmp_path):
     from traj_rsi import autonomous
 
     default = {"width": 32, "lr": .001}
@@ -425,11 +611,7 @@ def test_autonomous_gating_prevents_bypass_and_pools_variance(tmp_path):
     }}
     # 5 configs on 3 fresh seeds (budget=15), with realistic per-config seed scatter (~0.02):
     # 0: default (control): 0.48, 0.50, 0.52 (sd=0.02)
-    # 1: repeat width=64 (existing Grade C): gains +0.00, +0.015, +0.030 (mean +0.015, sd=0.015 -> < threshold -> MUST stay Grade C!)
-    # 2: brand-new width=96: gains -0.003, +0.012, +0.027 (mean +0.012, sd=0.015 -> < threshold -> MUST stay Grade C!)
-    # 3: brand-new width=128: gains +0.020, +0.050, +0.080 (mean +0.050, sd=0.030; FAILS isolated df=2: 4.303*0.0173=0.0745,
-    #    PASSES pooled df=8: var=0.0009 <= 4*peer_mean, threshold ~0.030 < 0.050!)
-    # 4: brand-new lr=0.002: gains +0.080, +0.100, +0.120 (mean +0.100, sd=0.020 -> strong discovery -> MUST enter Grade B!)
+    # 64 is a repeat, 96 a weak new edit, 128 a tentative edit, .002 a strong new edit.
     scores = {
         (32, .001): {3003: .48, 3004: .50, 3005: .52},
         (64, .001): {3003: .480, 3004: .515, 3005: .550},
@@ -446,13 +628,16 @@ def test_autonomous_gating_prevents_bypass_and_pools_variance(tmp_path):
     seen_payload = {}
     def complete(messages, tools, turn, timeout):
         seen_payload.update(json.loads(messages[-1]["content"]))
-        return ToolCall("plan_experiments", dict(reflection="test pooling and gating", experiments=[
+        item = [
             dict(parent=0, overrides={}, hypothesis="control"),
             dict(parent=0, overrides=dict(width=64), hypothesis="repeat provisional 64"),
             dict(parent=0, overrides=dict(width=96), hypothesis="try weak 96"),
             dict(parent=0, overrides=dict(width=128), hypothesis="try strong 128"),
             dict(parent=0, overrides=dict(lr=.002), hypothesis="try lr 0.002"),
-        ][turn-1:turn]))
+        ][turn-1]
+        if turn > 1:
+            item.update(expected_gain=.01, budget_assessment="below noise, exploratory")
+        return ToolCall("plan_experiments", dict(reflection="test pooling and gating", experiments=[item]))
     provider = SimpleNamespace(complete=complete, limits=SimpleNamespace(proposer_input_target=32000))
     r1 = tmp_path / "r1"
     r1.mkdir()
@@ -460,80 +645,62 @@ def test_autonomous_gating_prevents_bypass_and_pools_variance(tmp_path):
     assert used == 15
     # Context in Round 1 must expose gate_grade and noise even when prior={}.
     assert seen_payload["noise"] == pytest.approx(.02)
+    snapshot = json.loads((r1 / "planning_hints.json").read_bytes())
+    assert snapshot["promising"] == seen_payload["planning_hints"]["promising"]
+    assert snapshot["promising"][0]["grade"] == "C"
+    assert seen_payload["budget"]["remaining_train_calls"] == 3
+    assert seen_payload["budget"]["estimated_abs_gain_B"] == pytest.approx(.02 / np.sqrt(3))
+    assert seen_payload["completed"][1]["expected_gain"] == .01
+    comparisons = json.loads((r1 / "experiments.json").read_bytes())["automatic_contrasts"]
+    assert {(x["parent"], x["child"]) for x in comparisons} == {(1, 2), (1, 3), (2, 3)}
     assert seen_payload["history"][0]["gate_grade"] == "C"
-    # Pooled variance across all 4 contrasts gives df=8 (not df=2).
     sel1 = json.loads((r1 / "selection.json").read_bytes())
-    assert set(sel1["pairs"]) == {seen_payload["history"][0]["id"]}
-    assert any(d.get("test") and d["test"]["test_df"] == 8 for d in sel1["decisions"])
-
-    evolved_cat = json.loads((r1 / "evolved.json").read_bytes())
-    evolved = evolved_cat["entries"]
-    admitted_edits = {(e["action"]["changes"][0]["parameter"], e["action"]["changes"][0]["after"])
-                      for e in evolved if e["action"].get("changes")}
-    assert ("width", 64) not in admitted_edits   # repeat failed noise threshold -> not smuggled in!
-    assert ("width", 96) not in admitted_edits   # new discovery failed noise threshold -> not smuggled in!
-    assert ("width", 128) in admitted_edits      # passed thanks to pooled df=8 variance!
-    assert ("lr", .002) in admitted_edits        # strong new discovery admitted!
-    # A first panel is one observation set, even when a weak reference is published.
-    from harness.experience import DistilledExperience
-    refs_by_edit = {(r["action"]["changes"][0]["parameter"], r["action"]["changes"][0]["after"]): r
-                    for r in evolved_cat.get("references", []) if r["action"].get("changes")}
-    assert ("width", 96) in refs_by_edit
-    weak = DistilledExperience.model_validate(refs_by_edit[("width", 96)])
-    strong = DistilledExperience.model_validate(next(e for e in evolved
-        if e["action"].get("changes") and e["action"]["changes"][0]["after"] == 128))
-    assert weak.prompt_item()["observed_mean_gain"] == pytest.approx(.012)
-    assert strong.prompt_item()["mean_support_gain"] == pytest.approx(.05)
-    for item in (weak, strong):
-        prompt = item.prompt_item()
-        assert prompt["evidence_kind"] == "discovery"
-        assert "local_review" not in item.usage and "discovery" in item.usage
-        assert "historical_mean_gain" not in prompt and "review_mean_gain" not in prompt
-        assert "probe_mean_gain" not in prompt["usage"]
-    # An old snapshot stored the exact same three seeds as a review.
-    legacy = weak.model_copy(deep=True)
-    legacy.usage["local_review"] = legacy.usage.pop("discovery")
-    legacy.rule = "Local replication inconclusive."
-    assert legacy.prompt_item() == weak.prompt_item()
-
-    # Round 2 refresh_only (simulating budget shortfall < 2): unconfirmed width=96 must STILL stay blocked!
-    state1 = json.loads((r1 / "selection.json").read_bytes())["state"]
+    eid = seen_payload["history"][0]["id"]
+    assert set(sel1["pairs"]) == {eid}
+    assert sel1["state"][eid]["last_panel"]["operation"] == "replication"
     exp1_rows = json.loads((r1 / "experiments.json").read_bytes())["rows"]
+    assert all(not row.get("verification_only") for row in exp1_rows)
+    # A replay with the identical evidence must produce exactly the same grades.
+    autonomous.gated_from_rows(base_rows + exp1_rows, "test", r1 / "common.json", 1)
+    def grades(path):
+        cat = json.loads(path.read_bytes())
+        assert not cat.get("references")
+        return {e["experience_id"]: e["evidence_grade"] for e in cat["entries"] + cat["rejected"]}
+    expected = grades(r1 / "common.json")
+    assert grades(r1 / "evolved.json") == expected
+    catalog = json.loads((r1 / "evolved.json").read_bytes())
+    exact = {e["action"]["changes"][0]["after"]: e for e in catalog["entries"]
+             if e["action"].get("changes") and e["conditions"]["parent_config"] == default}
+    assert {k: e["evidence_grade"] for k, e in exact.items()} == {64: "B", 128: "B", .002: "A"}
+    assert exact[64]["usage"]["paired_gate"]["n"] == 4
+    assert exact[128]["usage"]["paired_gate"]["n"] == 3
+    assert exact[128]["usage"]["paired_gate"]["mean_gain"] == pytest.approx(.05)
+    weak, = [e for e in json.loads((r1 / "pending.json").read_bytes())["entries"]
+             if e["conditions"].get("parent_config") == default and e["action"].get("changes")]
+    assert weak["action"]["changes"][0]["after"] == 96
+    assert weak["usage"]["paired_gate"]["mean_gain"] == pytest.approx(.012)
+    assert expected[weak["experience_id"]] == "C"
+
     r2 = tmp_path / "r2"
     r2.mkdir()
-    assert autonomous.refresh_only(archive, exp1_rows, state1, r2, 2) == 0
-    evolved2 = json.loads((r2 / "evolved.json").read_bytes())["entries"]
-    admitted2 = {(e["action"]["changes"][0]["parameter"], e["action"]["changes"][0]["after"])
-                 for e in evolved2 if e["action"].get("changes")}
-    assert ("width", 64) not in admitted2
-    assert ("width", 96) not in admitted2
-    assert ("width", 128) in admitted2 and ("lr", .002) in admitted2
-    cat2 = json.loads((r2 / "evolved.json").read_bytes())
-    for raw in cat2["entries"] + cat2["references"]:
-        if raw["experience_id"] in (weak.experience_id, strong.experience_id):
-            assert DistilledExperience.model_validate(raw).prompt_item()["evidence_kind"] == "discovery"
+    # A stale selector veto cannot overrule current measurements.
+    sel1["state"][eid].update(grade="C", source_reversed=True)
+    assert autonomous.refresh_only(archive, exp1_rows, sel1["state"], r2, 2) == 0
+    assert grades(r2 / "evolved.json") == expected
 
-    # Identical gain values on NEW seeds are genuinely independent repeats.
+    # Equal gains on fresh seeds are independent evidence.
     for table in scores.values():
         table.update({s + 6: value for s, value in table.items()})
     state2 = json.loads((r2 / "selection.json").read_bytes())["state"]
     r3 = tmp_path / "r3"
     autonomous.evolve(archive, exp1_rows, state2, DummyProbe(), provider, r3, 3, [3009,3010,3011], 15)
-    prev = next(e["previous"] for e in seen_payload["history"] if e["id"] == weak.experience_id)
-    assert prev["evidence_kind"] == "discovery" and "probe_mean_gain" not in prev
-    assert prev["discovery_seeds"] == [3003,3004,3005]
-    cat3 = json.loads((r3 / "evolved.json").read_bytes())
-    repeated = next(e for e in cat3["references"] if e["experience_id"] == weak.experience_id)
-    prompt = DistilledExperience.model_validate(repeated).prompt_item()
-    assert prompt["evidence_kind"] == "replication"
-    assert prompt["historical_mean_gain"] == pytest.approx(.012)
-    assert prompt["review_mean_gain"] == pytest.approx(.012)
+    prev = next(e for e in seen_payload["history"] if e["id"] == weak["experience_id"])
+    assert prev["gate_grade"] == "C"
+    assert prev["previous"]["last_panel"]["operation"] == "discovery"
     state3 = json.loads((r3 / "selection.json").read_bytes())["state"]
-    ctx = autonomous.context(archive, base_rows + [r for r in exp1_rows if not r.get("verification_only")],
-                             DummyProbe(), 4, 5, state3)
-    prev = next(e["previous"] for e in ctx["history"] if e["id"] == weak.experience_id)
-    assert prev["evidence_kind"] == "replication"
-    assert prev["review_seeds"] == [3009,3010,3011]
+    assert state3[weak["experience_id"]]["test"]["n"] == 6
+    assert state3[eid]["test"]["n"] == 7
+    assert state3[weak["experience_id"]]["last_panel"]["operation"] == "replication"
 
 
 def test_autonomous_factorial_quartet_detection(tmp_path):
@@ -586,7 +753,7 @@ def test_autonomous_factorial_quartet_detection(tmp_path):
             assert all(r["mean_gain"] > 0 for r in done[1:])
             edit = dict(width=done[1]["config"]["width"], lr=done[2]["config"]["lr"])
         return ToolCall("plan_experiments", dict(reflection="2x2 factorial", experiments=[
-            dict(parent=0, overrides=edit, hypothesis="adaptive trial")]))
+            dict(parent=0, overrides=edit, hypothesis="adaptive trial", expected_gain=.03, budget_assessment="test synergy")]))
     provider = SimpleNamespace(complete=complete, limits=SimpleNamespace(proposer_input_target=32000))
     folder = tmp_path / "fac"
     folder.mkdir()
@@ -621,7 +788,7 @@ def test_basic_mixed_majority_direction_and_dedup_retrieval(tmp_path):
     from traj_rsi.autonomous import basic
 
     # 9 regressions (-0.05) and 1 improvement (+0.02) on single_outer=True:
-    # primary direction must be regressed (mean_support_gain=-0.05, mean_all_gain<0), NOT +0.02!
+    # The prompt must include all ten seeds, even when only one has the opposite sign.
     rows = []
     for i in range(9):
         rows.append(dict(observations()[0], run_id=f"neg-{i}", seed=10 + i, gain=-.05, outcome="regressed"))
@@ -637,7 +804,9 @@ def test_basic_mixed_majority_direction_and_dedup_retrieval(tmp_path):
     default_entry = next(e for e in memory.distilled if e.conditions["parent_config"]["lr"] == .001)
     item = default_entry.prompt_item()
     assert item["direction"] == "mixed"
-    assert item["mean_support_gain"] == pytest.approx(-.05)
+    assert "mean_support_gain" not in item
+    assert item["independent_count"] == 10
+    assert item["standard_error"] == pytest.approx(.007)
     assert item["mean_all_gain"] == pytest.approx((-0.05 * 9 + 0.02) / 10)
     # Basic retrieval deduplicates the identical edit across parents, keeping the exact-parent match.
     wm = SimpleNamespace(**default_entry.scope.model_dump(), metric_name="score",
@@ -678,7 +847,7 @@ def test_inconclusive_local_review_is_not_a_positive_recommendation(tmp_path):
     assert not memory.retrieve(wm, parent_config=dict(width=32, lr=.005))
 
 
-def test_weak_backfill_capped_and_ranked_after_admitted(tmp_path):
+def test_shared_gate_keeps_pending_edits_out_of_retrieval(tmp_path):
     from harness.experience import ExperienceMemory
     from traj_rsi.autonomous import gated_from_rows
     rows = observations()
@@ -694,6 +863,6 @@ def test_weak_backfill_capped_and_ranked_after_admitted(tmp_path):
         parent_augmentation=None, problem_type="continue", last_error_type="po_duplicate",
         attempts=[], last_action=None)
     hits = memory.retrieve(wm, parent_config=rows[0]["parent_config"])
-    assert hits[0].evidence_grade == "B"
-    assert sum(bool(h.usage.get("weak_reference")) for h in hits) == 4
-    assert all(h.prompt_item()["confidence"] == "low" for h in hits[-4:])
+    assert hits[0].evidence_grade == "A"
+    assert not any(h.usage.get("weak_reference") for h in hits)
+    assert len(json.loads(path.read_bytes())["rejected"]) == 7

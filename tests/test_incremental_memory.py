@@ -22,6 +22,7 @@ def search(*trials, base=.6, sign=1):
 def test_harmful_addition_is_a_loss_even_when_it_beats_the_baseline():
     steps = search(({"lr": .01}, .84), ({"lr": .01, "weight_decay": .001}, .80))
     row, = incremental_steps(steps, 1)
+    assert row["contrast_source"] == "inner"
     assert row["parent_exp_id"] == "exp-2" and row["gain"] == pytest.approx(-.04)
     assert [(c["parameter"], c["before"], c["after"]) for c in row["effective_changes"]] == [("weight_decay", .0001, .001)]
     assert row["parent_config_sha256"] == digest_json({**BASE, "lr": .01})

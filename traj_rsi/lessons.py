@@ -42,7 +42,7 @@ def directional_rules(entries):
         conditions = dict(sample.conditions, policy_versions=sorted({
             version for entry, _ in members for version in entry.conditions.get("policy_versions", [])}))
         rule = sample.model_copy(update=dict(
-            experience_id="behavior-" + key[:24], conditions=conditions,
+            experience_id="behavior-" + key[:24], conditions=conditions, usage={},
             action=dict(directions=directions, tested_changes=[e.action["changes"] for e, _ in members]),
             supporting_evidence=support, counterexamples=[], contrasts=[],
             supporting_partitions=len(partitions), quality="unverified", quality_evidence=[], lesson=None,

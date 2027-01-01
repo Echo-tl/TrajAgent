@@ -47,7 +47,7 @@ def memory_options(items):
             continue
         match = item.get("retrieval_match", {})
         confidence = match.get("confidence_multiplier", 0.5)
-        gain = item.get("mean_support_gain") or 0
+        gain = item.get("mean_all_gain", item.get("mean_support_gain")) or 0
         targets[item["experience_id"]] = keys
         options.append(dict(id=item["experience_id"], grade=item["evidence_grade"],
                             match_class=match.get("class", "similar"), utility=gain * confidence,
