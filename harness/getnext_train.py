@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from . import training_actions as actions
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
@@ -226,8 +227,8 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             return evaluate(SessionTensors(encoded_test, dev))
         return evaluate(val_tensors)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=float(cfg["lr"]), weight_decay=float(cfg["weight_decay"]))
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.1, patience=2)
+    optimizer = actions.optimizer(cfg, model.parameters(), lr=float(cfg["lr"]), weight_decay=float(cfg["weight_decay"]))
+    schedule = actions.schedule(cfg, optimizer, 0.1)
 
     epochs = int(cfg["epochs"])
     patience = cfg.get("early_stopping_patience")
@@ -236,6 +237,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     best_metrics = None
     best_weights = None
     history = []
+    balance, balance_history = {}, []
 
     for epoch in range(epochs):
         model.train()
@@ -250,14 +252,16 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             adj_logits = out_poi_logits[valid] + model.graph_attention_rows(
                 src_pois_valid, wh1, wh2, csr_row_ptr, adj_cols, adj_vals
             )
-            loss_poi = F.cross_entropy(adj_logits, out_poi[valid])
+            loss_poi = actions.classification(cfg, adj_logits, out_poi[valid])
             loss_time = F.mse_loss(out_time_pred[valid].squeeze(-1), out_time[valid])
             loss_cat = F.cross_entropy(out_cat_logits[valid], out_cat[valid])
-            loss = loss_poi + TIME_LOSS_WEIGHT * loss_time + loss_cat
+            loss = actions.multitask(cfg, loss_poi, loss_time, loss_cat, TIME_LOSS_WEIGHT, ema=balance)
             step(optimizer, loss)
+        if balance:
+            balance_history.append({k: float(v) for k, v in balance.items()})
 
         metrics = evaluate(val_tensors)
-        scheduler.step(metrics["Acc@5"])
+        schedule(metrics["Acc@5"])
         history.append(metrics)
         if metrics["Acc@5"] > best_score:
             best_score = metrics["Acc@5"]
@@ -284,6 +288,8 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     save(
         "split_info",
         {
+            **actions.lr_info(schedule),
+            **({"balance_epoch_end": balance_history} if balance_history else {}),
             "train": len(encoded_train),
             "validation": len(encoded_val),
             "num_users": graph["num_users"],

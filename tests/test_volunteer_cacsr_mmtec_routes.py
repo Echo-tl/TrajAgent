@@ -322,7 +322,8 @@ def test_volunteer_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
     ("foursquare", "NewYork", True),
     ("gowalla", "Unknown", False),
 ])
-def test_cacsr_train_da_score_saved_and_evolve_suites(tmp_path, monkeypatch, dataset, city, include_cat):
+@pytest.mark.parametrize("actions", [False, True])
+def test_cacsr_train_da_score_saved_and_evolve_suites(tmp_path, monkeypatch, actions, dataset, city, include_cat):
     pytest.importorskip("torch")
     root = _synthetic_checkin_dir(tmp_path, dataset, include_category=include_cat)
     train_sessions = read_cacsr_sessions(root / "train.csv")
@@ -388,6 +389,9 @@ def test_cacsr_train_da_score_saved_and_evolve_suites(tmp_path, monkeypatch, dat
         "validation_ids": [1, 2, 3, 4, 5, 6],
         "sample_sequences": None,
     }
+    if actions:
+        cfg.update(ao_optimizer="adamw", ao_loss="smooth", ao_schedule="constant", da_operator="Ti-mask")
+        data["files"] = dict(train=str(root / "train.csv"), val=str(root / "val.csv"))
     train_cacsr(data, cfg, "cpu", weights=True)
 
     val_metrics = json.loads((work / "validation.json").read_text(encoding="utf8"))
@@ -395,6 +399,12 @@ def test_cacsr_train_da_score_saved_and_evolve_suites(tmp_path, monkeypatch, dat
     assert 0.0 <= val_metrics["Acc@5"] <= 1.0
     assert val_metrics["Recall@5"] == val_metrics["Acc@5"]
     assert split_info["epochs_run"] == 2
+    if actions:
+        usage = split_info["lr_usage"]
+        assert usage["changes"] == 0 and usage["updates"] > 1
+        assert len(usage["history"]) == usage["changes"] + 1
+    else:
+        assert "lr_usage" not in split_info
     assert (work / "weights.pt").is_file()
 
     # Outer & final scoring uses the original unaugmented baseline manifest (no vocab_train key needed)

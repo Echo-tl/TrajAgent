@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from . import training_actions as actions
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
@@ -82,6 +83,18 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     vocab = build_vocabularies(vocab_sessions)
 
     train_sessions = vocab_sessions if vocab_source == files["train"] else read_sessions(files["train"], limit=None if limit is None else limit * 4)
+    operator = cfg.get("da_operator", "none")
+    if operator != "none" and checkpoint is None:
+        from tempfile import TemporaryDirectory
+        from .schemas import PaperAugmentationArgs
+        from .cacsr_data import augment_checkin_csv
+        if vocab_source != files["train"]:
+            raise ValueError("Integrated DA requires unmodified training sessions")
+        with TemporaryDirectory(dir=".") as tmp:
+            dest = Path(tmp) / "augmented.csv"
+            augment_checkin_csv(files["train"], dest, PaperAugmentationArgs(operator=operator),
+                                seed=torch.initial_seed())
+            train_sessions = read_sessions(dest, limit=limit)
     encoded_train = encode_sessions(train_sessions, vocab, strict_train=False)
     if not encoded_train:
         raise ValueError("CACSR training set produced no valid check-in sequences.")
@@ -160,8 +173,8 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             return evaluate(CACSRTensors(encoded_test, dev))
         return evaluate(val_tensors)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=float(cfg["lr"]), amsgrad=True, weight_decay=1e-5)
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=2)
+    optimizer = actions.optimizer(cfg, model.parameters(), lr=float(cfg["lr"]), amsgrad=True, weight_decay=1e-5)
+    schedule = actions.schedule(cfg, optimizer, 0.5)
 
     epochs = int(cfg["epochs"])
     patience = cfg.get("early_stopping_patience")
@@ -176,7 +189,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         for indices in train_loader:
             users, locs, slots, days, log_dts, log_dists, pad_mask, targets = train_tensors.batch(indices)
             logits, repr_clean, emb_seq = model(users, locs, slots, days, log_dts, log_dists, pad_mask)
-            loss_cls = F.cross_entropy(logits, targets)
+            loss_cls = actions.classification(cfg, logits, targets)
 
             if self_weight > 0.0:
                 emb_pos = emb_seq + 0.01 * torch.randn_like(emb_seq)
@@ -200,7 +213,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             optimizer.step()
 
         metrics = evaluate(val_tensors)
-        scheduler.step(metrics["Acc@5"])
+        schedule(metrics["Acc@5"])
         history.append(metrics)
         if metrics["Acc@5"] > best_score:
             best_score = metrics["Acc@5"]
@@ -225,6 +238,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     save(
         "split_info",
         {
+            **actions.lr_info(schedule),
             "train": len(encoded_train),
             "validation": len(encoded_val),
             "num_users": vocab["num_users"],

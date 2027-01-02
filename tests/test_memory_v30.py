@@ -177,7 +177,12 @@ def test_three_arms(tmp_path, monkeypatch, turns, match):
              dict(model_config="model.json", validation="validation.json",
                   split_info="split_info.json", weights="weights.pt").items()}
 
+    final_scores = []
     def score(harness, suite, case, source, **kwargs):
+        if suite.purpose == "final_test":
+            final_scores.append((harness.state.root.parents[3].name, case.seed))
+            if match and len(final_scores) == 8:
+                raise RuntimeError("Interrupted after selecting the validation winners")
         write_json(harness.state.root / "outer_metrics.json",
                    {r.exp_id: r.validation for r in harness.state.records})
 
@@ -189,8 +194,8 @@ def test_three_arms(tmp_path, monkeypatch, turns, match):
         assert self.limits.proposer_max_tokens == 32768
         if tools[0]["name"] == "plan_experiments":
             context = json.loads(messages[-1]["content"])
-            assert context["count"] == turns + 1
             i = context["next_index"]
+            assert context["count"] == turns + 1 + int(turns == 1 and i > 0)
             assert i == len(context["completed"]) == turn - 1
             assert tools[0]["parameters"]["properties"]["experiments"]["maxItems"] == 1
             if i:
@@ -198,7 +203,7 @@ def test_three_arms(tmp_path, monkeypatch, turns, match):
                 assert context["completed"][-1]["gains"] == ([0., 0., 0.] if i > 1 else [])
             configs = [dict(learning_rate=.00011 + .0001*(i-1)) if i else {}]
             return ToolCall("plan_experiments", dict(reflection="test unused rates", experiments=[
-                dict(parent=0, overrides=edit, hypothesis="test learning rate",
+                dict(purpose="explore" if turns == 1 else "review", parent=0, overrides=edit, hypothesis="test learning rate",
                      expected_gain=.01, budget_assessment="exploratory") for edit in configs]))
         if turns == 4:
             context = json.loads(messages[-1]["content"])
@@ -216,10 +221,23 @@ def test_three_arms(tmp_path, monkeypatch, turns, match):
     monkeypatch.setattr(sequence, "score", score)
     monkeypatch.setattr(cli.OpenAICompatibleProvider, "complete", complete)
     arguments = ["evolve","--model","TrajBERT","--dataset","porto","--llm-model","offline",
+                     "--no-cognition", "--no-reflection", "--no-active-planning", "--no-training-algorithms",
                      "--llm-base-url","http://localhost:9999/v1","--data-root",str(tmp_path),
                      "--rounds","2","--search-turns",str(turns),"--output-dir",str(tmp_path / "out")]
     if match:
-        arguments.extend(["--match-training-budget","--memory-token-budget","5000"])
+        arguments.extend(["--match-training-budget","--memory-token-budget","5000","--review-pause-rounds","3"])
+    if turns == 1:
+        from traj_rsi.memory_probe import Probe
+        run_probe = Probe.__call__
+        def interrupt_after_checkpoint(self, config, seed):
+            run_probe(self, config, seed)
+            raise RuntimeError("Interrupted after one outer training")
+        with monkeypatch.context() as patch:
+            patch.setattr(Probe, "__call__", interrupt_after_checkpoint)
+            assert cli.main(arguments) != 0
+        study, = (tmp_path / "out/memory-v30.10").iterdir()
+        assert len(list((study / "round-01/probes").glob("*/*.json"))) == 1
+        arguments.extend(["--resume", str(study)])
     if turns == 4:
         import eval_harness.runner as runner
         original = runner.run_case
@@ -234,7 +252,19 @@ def test_three_arms(tmp_path, monkeypatch, turns, match):
         assert cli.main(arguments) != 0
         study, = (tmp_path / "out/memory-v30.10").iterdir()
         arguments.extend(["--resume", str(study)])
-    assert cli.main(arguments) == 0
+    if match:
+        assert cli.main(arguments) != 0
+        assert (study / "final/A/completed.json").exists()
+        assert (study / "final/B/completed.json").exists()
+        assert not (study / "final/BG/completed.json").exists()
+        trained = len(physical_calls)
+        assert cli.main(arguments) == 0
+        assert len(physical_calls) - trained == 15  # only C still needs training
+        assert len(final_scores) == 13 and final_scores.count(("BG", 101)) == 2
+        assert len(set(final_scores)) == 12
+        assert cli.main(arguments) != 0  # completed sealed evaluations remain closed
+    else:
+        assert cli.main(arguments) == 0
     if turns == 4:
         assert seen.count(10) == 1
     workflow, = tmp_path.rglob("workflow.json")
@@ -245,6 +275,7 @@ def test_three_arms(tmp_path, monkeypatch, turns, match):
     assert protocol["planner"] == "sequential"
     assert protocol["initial_branches"] == 3 and protocol["round_branches"] == 1
     assert protocol["match_training_budget"] is match
+    assert protocol["review_pause_rounds"] == (3 if match else 2)
     assert protocol["memory_token_budget"] == (5000 if match else 8192)
     for target in ("round-01/B", "frozen_eval/round-01/B", "final/C"):
         budgets = {json.loads(line)["token_budget"]
@@ -254,12 +285,14 @@ def test_three_arms(tmp_path, monkeypatch, turns, match):
         assert budgets == {protocol["memory_token_budget"]}
     root = workflow.parent
     load = lambda path: json.loads((root / path).read_bytes())
+    assert load("round-01/planning_hints.json")["review_pause_rounds"] == protocol["review_pause_rounds"]
     assert load("round-00/distilled_gated.json") == load("round-00/evolved.json")
     assert len(load("round-00/branches.json")) == 3
     assert manifest["budgets"][0]["shared_train_calls"] == 3+9*turns
     for idx in (1, 2):
         record = manifest["budgets"][idx]
-        assert record["B_train_calls"] == (6+6*turns if match else 3+3*turns)
+        assert record["B_train_calls"] == (6 if match else 3) * (1 + turns)
+        assert (root / f"round-{idx:02d}/B/ordinary_extra").exists() is match
         assert record["C_train_calls"] == 6+6*turns
         assert record["C_planned_calls"] == 3*(turns+1)
         paths = [p.relative_to(root / f"round-{idx:02d}") for p in physical_calls
@@ -272,16 +305,19 @@ def test_three_arms(tmp_path, monkeypatch, turns, match):
         assert load(folder+"/distilled_gated.json")["status"] == "gated_online"
         assert load(folder+"/evolved.json")["status"] == "gated_online"
         experiments = load(folder+"/experiments.json")
-        assert len(experiments["automatic_contrasts"]) == turns*(turns-1)//2
-        assert len(experiments["rows"]) == 3*(turns + len(experiments["automatic_contrasts"]))
+        children = turns + int(turns == 1)
+        assert record["C_reused_scores"] == (3 if turns == 1 else 0)
+        assert record["C_explore_calls"] == (6 if turns == 1 else 0)
+        assert record["C_review_calls"] == (0 if turns == 1 else 15)
+        assert len(experiments["automatic_contrasts"]) == children*(children-1)//2
+        assert len(experiments["rows"]) == 3*(children + len(experiments["automatic_contrasts"]))
         if idx == 2:
             pairs = load(folder+"/selection.json")["pairs"]
-            assert len(pairs) == turns
+            assert len(pairs) == (0 if turns == 1 else turns)
             for measured in pairs.values():
                 assert {p["seed"] for p in measured} == {3006, 3007, 3008}
-        assert ("ordinary_extra" in load(folder+"/B/branches.json")) is match
-        assert len(load(folder+"/B/branches.json")) == (2 if match else 1)
-        assert len(load(folder+"/proposals.json")["completed"]) == turns+1
+        assert set(load(folder+"/B/branches.json")) == ({"search", "ordinary_extra"} if match else {"search"})
+        assert len(load(folder+"/proposals.json")["completed"]) == children+1
         assert list(load(folder+"/C/branches.json")) == ["search"]
     import sqlite3
     from contextlib import closing
@@ -358,6 +394,8 @@ def test_planning_budget_is_an_estimate_for_the_actual_panel():
     assert budget["comparison_seeds"] == 3
     assert budget["estimated_abs_gain_B"] == pytest.approx(.02 / np.sqrt(3))
     assert budget["estimated_abs_gain_A"] == pytest.approx(4.30265273 * .02 / np.sqrt(3))
+    guarded = planning_budget([3, 3], 1, .02, .003)
+    assert guarded["estimated_abs_gain_A"] == pytest.approx(budget["estimated_abs_gain_A"])
     partial = planning_budget([3, 3, 1], 2, .014, None)
     assert partial["estimated_abs_gain_A"] is partial["estimated_abs_gain_B"] is None
     assert planning_budget([3, 3], 0, None, None)["sd_source"] == "unknown"
@@ -425,6 +463,31 @@ def test_outer_inherits_selected_parent():
         resolve(1, dict(heads=4), done)
 
 
+def test_outer_empty_responses_and_invalid_plans_have_bounded_retries(tmp_path):
+    from traj_rsi.autonomous import plan
+    model = {"parameters": {"width": dict(type="int", ge=1, le=128)}}
+    probe = SimpleNamespace(model=model, legal=lambda cfg: True)
+    payload = dict(count=1, next_index=0, completed=[], default={"width": 32}, history=[])
+    good = ToolCall("plan_experiments", dict(reflection="check", experiments=[
+        dict(parent=0, overrides={}, hypothesis="control")]))
+    empty = ToolCall("plan_experiments", {}, exchange=dict(
+        request=dict(messages=[dict(content="Bearer secret")], extra_body=dict(api_key="hidden")),
+        response=dict(content="", reasoning_content="hidden")))
+    replies = iter([ToolCall("", None), empty, ToolCall("", None, finish_reason="length"),
+                    ToolCall("plan_experiments", {"reflection":"bad"}), good])
+    provider = SimpleNamespace(complete=lambda *a, **kw: next(replies),
+                               limits=SimpleNamespace(proposer_input_target=8000))
+    assert plan(provider, probe, tmp_path, payload)[1] == {"width":32}
+    log = (tmp_path / "llm_calls.jsonl").read_text(encoding="utf8")
+    assert "secret" not in log and "hidden" not in log
+    assert [json.loads(s)["failure"] for s in log.splitlines()] == [
+        "empty_reply", "empty_arguments", "truncated", "invalid_proposal", None]
+    replies = iter([empty] * 5)
+    with pytest.raises(ValueError, match="Invalid outer plan"):
+        plan(provider, probe, tmp_path / "bad", payload)
+    assert not (tmp_path / "bad/planner/step-00.json").exists()
+
+
 def test_outer_retry_and_checkpoint(tmp_path):
     from traj_rsi.autonomous import plan, validate
     from harness.profile import parameter_schema
@@ -469,6 +532,98 @@ def _mock_archive(rows):
     )
 
 
+def test_search_cache_boundaries_and_review_budget():
+    from traj_rsi import outer_budget
+    archive = _mock_archive(observations())
+    row = dict(observations()[0], role="normal", round_index=1, seed=1003, validation=.55,
+               partition_sha256=digest_json([1]), protocol_sha256=archive.suite.training_protocol(),
+               trial_config=dict(width=64, lr=.001))
+    excluded = [dict(row, **change) for change in (
+        dict(seed=3003), dict(round_index=0), dict(role="initial"), dict(suite_purpose="final_test"),
+        dict(scope={}), dict(partition_sha256="other"), dict(protocol_sha256="other"),
+        dict(augmentation={"name": "new"}))]
+    assert not outer_budget.search_scores(archive, excluded, 1, [1003])
+    cache = outer_budget.search_scores(archive, [row], 1, [1003])
+    pools = dict(explore=[1003,1004,1005], review=[3003,3004,3005])
+    assert "review" not in outer_budget.options(pools, [], 3)
+    choices = outer_budget.options(pools, [], 4)
+    assert choices["review"]["seeds"] == [3003, 3004]
+    item = dict(purpose="explore", parent=0)
+    selected, hits = outer_budget.allocation(item, dict(width=64, lr=.002), [], choices, 4, cache)
+    assert selected == pools["explore"] and not hits
+    with pytest.raises(ValueError, match="parent"):
+        outer_budget.allocation(dict(purpose="review", parent=1), row["trial_config"], [], choices, 4, cache)
+
+
+@pytest.mark.parametrize("budget", [1, 13])
+@pytest.mark.parametrize("active", [False, True])
+def test_outer_reuse_partial_and_fresh_pair(tmp_path, budget, active):
+    from traj_rsi import autonomous
+    default = observations()[0]["parent_config"]
+    rows = [dict(observations()[0], role="initial", round_index=0, trial_config=dict(default, width=64),
+                 config_sha256=digest_json(dict(default, width=64)), validation=.55)]
+    archive = _mock_archive(rows)
+    search, review = [1003, 1004, 1005], [3003, 3004, 3005]
+    for width, seeds in [(64, search), (96, search[1:])]:
+        for seed in seeds:
+            config = dict(default, width=width)
+            rows.append(dict(rows[0], role="normal", round_index=1, seed=seed, run_id=f"{width}-{seed}",
+                             trial_config=config, config_sha256=digest_json(config),
+                             effective_changes=[dict(parameter="width", before=32, after=width,
+                                                     present_before=True, present_after=True)]))
+    for row in rows:
+        row.update(protocol_sha256=archive.suite.training_protocol(), partition_sha256=digest_json([1]), epochs=80)
+    calls = []
+    class DummyProbe:
+        model = {"parameters": {"width": dict(type="int", ge=1, le=512),
+                                "lr": dict(type="float", ge=.0001, le=.01)}}
+        space = {"space": model["parameters"]}
+        def legal(self, cfg): return True
+        def __call__(self, cfg, seed):
+            calls.append((cfg["width"], seed))
+            return (.6 if seed in review else .5) + (.05 if cfg["width"] != 32 else 0)
+
+    schedule = [("explore", 0, {}), ("explore", 0, dict(width=96)), ("explore", 0, dict(width=128)),
+                ("review", 3, {}), ("review", 3, dict(width=64)), ("explore", 0, dict(width=256))]
+    if active:
+        schedule = [("explore", 0, {}), ("explore", 0, dict(width=128))]
+        if budget == 13:
+            schedule += [("review", 2, {}), ("review", 2, dict(width=128))]
+            schedule += [("explore", 0, dict(width=w)) for w in range(130, 136)]
+    def complete(messages, tools, turn, timeout):
+        payload = json.loads(messages[-1]["content"])
+        purpose, parent, overrides = schedule[turn-1]
+        assert parent in payload["seed_options"][purpose]["parents"]
+        return ToolCall("plan_experiments", dict(reflection="paired test", experiments=[
+            dict(purpose=purpose, parent=parent, overrides=overrides, hypothesis="check width",
+                 expected_gain=.05, budget_assessment="test")]))
+    provider = SimpleNamespace(complete=complete, limits=SimpleNamespace(proposer_input_target=48000))
+    assert autonomous.evolve(archive, [], {}, DummyProbe(), provider, tmp_path, 1, review, budget,
+                             search_seeds=search, active=active) == budget
+    completed = json.loads((tmp_path / "proposals.json").read_bytes())["completed"]
+    exp = json.loads((tmp_path / "experiments.json").read_bytes())
+    if active:
+        assert len(calls) == len(set(calls)) == budget
+        assert len(completed[1]["gains"]) == 1
+        assert exp["review_calls"] == (6 if budget == 13 else 0)
+        if budget == 13:
+            assert len(completed[3]["gains"]) == 3
+        return
+    assert exp["reused"] == 5 and calls[0] == (96, 1003)
+    assert len(calls) == len(set(calls)) == budget
+    assert completed[1]["gains"] == pytest.approx([.05]*3)
+    assert [r["seed"] for r in exp["rows"] if r["exp_id"] == "1"] == [1003]
+    assert all(completed[p["parent"]]["purpose"] == completed[p["child"]]["purpose"]
+               for p in exp["automatic_contrasts"])
+    if budget == 13:
+        assert exp["explore_calls"] == 7 and exp["review_calls"] == 6
+        assert calls[4:10] == [(w, s) for w in (32, 64) for s in review]
+        assert completed[4]["gains"] == pytest.approx([.05]*3)
+        selection = json.loads((tmp_path / "selection.json").read_bytes())
+        pairs, = selection["pairs"].values()
+        assert [p["seed"] for p in pairs] == review
+
+
 def test_outer_hints_match_conditions_rounds_and_seeds():
     from traj_rsi.autonomous import context
 
@@ -495,7 +650,7 @@ def test_outer_hints_match_conditions_rounds_and_seeds():
     probe = SimpleNamespace(space={"space": {"width": {"choices": [64, 128, 192, 256]},
                                              "heads": {"choices": [2, 4, 8, 16]}}},
                             legal=lambda cfg: cfg["heads"] != 16)
-    payload = context(_mock_archive(rows), rows, probe, 1, 5, {})
+    payload = context(_mock_archive(rows), rows, probe, 1, 5, {}, panel_size=3)
     hints = payload["planning_hints"]
     assert any(h["grade"] == "B" and h["n"] == 2 for h in hints["promising"])
     assert any(h["grade"] == "C" for h in hints["promising"])
@@ -512,6 +667,47 @@ def test_outer_hints_match_conditions_rounds_and_seeds():
         tested = {v for v, _ in gap["tested_seed_counts"]}
         assert tested.isdisjoint(gap["untried_examples"])
         assert 16 not in gap["untried_examples"]
+
+
+def test_review_advice_distinguishes_discovery_fresh_probes_and_noise():
+    from traj_rsi.planning_hints import review_advice
+    from traj_rsi.writeback import paired_gate
+
+    def panel(rnd, gains, role="autonomous", first_seed=None):
+        start = rnd * 10 if first_seed is None else first_seed
+        return [dict(observations()[0], role=role, seed=start+i, round_index=rnd,
+                     run_id=f"{role}-{rnd}-{start+i}", gain=g, outcome="improved" if g>0 else "regressed")
+                for i, g in enumerate(gains)]
+
+    def check(rows, pause_rounds=2):
+        entry, = distill(rows, keep_ties=True, pool_states=True, noise=.01058)
+        paired_gate([entry], llm_model="test", noise=.01058)
+        before = entry.model_dump()
+        info = review_advice([entry], rows, .01058, 3, pause_rounds)[entry.experience_id]
+        assert before == entry.model_dump()
+        return info
+
+    found = panel(0, [.11, .10, .12], "initial")
+    assert check(found)["status"] == "review"  # A without an independent direct panel
+    reused = panel(1, [.11, .10, .12], first_seed=0)
+    automatic = panel(2, [.10, .12, .09], "automatic_contrast")
+    assert check(found + reused + automatic)["review_rounds"] == 0
+    assert check(found + panel(1, [.11]))["review_rounds"] == 0
+    verified = found + panel(1, [.096, .084, .224])
+    assert check(verified)["status"] == "reuse"
+    contrary = panel(2, [-.08, -.08, -.09])
+    assert check(found + contrary)["status"] == "review"
+    assert check(verified + contrary)["status"] == "pause"
+
+    lr = panel(1, [.004, .052, .020]) + panel(2, [0., .004, .008])
+    assert check(lr)["review_rounds"] == 1 and check(lr)["status"] == "review"
+    lr += panel(3, [0., -.004, -.016])
+    advice = check(lr)
+    assert advice["review_rounds"] == 2 and advice["status"] == "pause"
+    assert advice["pooled_reviews"]["n"] == 6
+    assert advice["pooled_reviews"]["mean_gain"] == pytest.approx(-.008/6)
+    assert check(lr, 3)["status"] != "pause"
+    assert check(panel(1, [0., 0., 0.]))["status"] == "low_priority"
 
 
 def test_planner_can_ignore_hints_and_preserve_history_under_budget(tmp_path, monkeypatch):
@@ -578,6 +774,98 @@ def test_paired_gate_mixed_effect_and_duplicates():
     assert entry.usage["paired_gate"]["p_value"] == pytest.approx(.083906088)
 
 
+def test_reverse_comparison_requires_matching_endpoints_protocol_and_partition():
+    from traj_rsi.planning_hints import review_advice
+    from traj_rsi.writeback import paired_gate
+
+    def measured(start, end, seed, gain, lr=.001, partition="one", protocol="main"):
+        parent, trial = dict(width=start, lr=lr), dict(width=end, lr=lr)
+        return dict(observations()[0], seed=seed, run_id=f"{start}-{seed}", parent_config=parent,
+                    parent_config_sha256=digest_json(parent), trial_config=trial, config_sha256=digest_json(trial),
+                    partition_sha256=partition, protocol_sha256=protocol, validation=.6, gain=gain,
+                    inner_feedback={"gain": gain/2}, outcome="improved" if gain > 0 else "regressed",
+                    effective_changes=[dict(parameter="width", before=start, after=end)])
+
+    forward = [measured(128, 256, i, g) for i, g in enumerate(
+        [.024, .020, .044, .008, .004, -.004, -.012, -.028])]
+    assert len(distill(forward, pool_states=True)) == 1
+    reverse = [measured(256, 128, i, g) for i, g in enumerate([-.056, -.032, -.040], 8)]
+    for row in forward:
+        row.update(round_index=0, role="initial")
+    for row in reverse:
+        row.update(round_index=1, role="autonomous")
+    extra = [measured(256, 128, 0, -.024), measured(256, 128, 11, -.5, lr=.002),
+             measured(256, 128, 12, -.5, protocol="other")]
+    entries = distill(forward + reverse + extra, keep_ties=True, pool_states=True, noise=.01058)
+    paired_gate(entries, llm_model="test", noise=.01058)
+    both = [e for e in entries if e.usage["paired_gate"]["n"] == 11]
+    assert len(both) == 2
+    reviews = review_advice(both, forward + reverse + extra, .01058, 3)
+    for e in both:
+        sign = 1 if e.conditions["parent_config"]["width"] == 128 else -1
+        assert e.evidence_grade == "B"
+        review = reviews[e.experience_id]
+        assert review["status"] == "review" and review["review_rounds"] == 1
+        assert review["pooled_reviews"]["mean_gain"] == pytest.approx(sign * .128 / 3)
+        assert len(e.supporting_evidence + e.counterexamples) == 11
+        assert e.usage["paired_gate"]["mean_gain"] == pytest.approx(sign * .184 / 11)
+        assert all(o.inner_gain == o.validation_gain / 2 for o in e.supporting_evidence + e.counterexamples)
+    separate = distill(forward + [measured(256, 128, 11, -.5, partition="two")], pool_states=True)
+    assert sorted(len(e.supporting_evidence + e.counterexamples) for e in separate) == [1, 8]
+
+
+def test_grade_a_noise_guard_preserves_p_and_reports_inner_conflict():
+    from traj_rsi.writeback import paired_gate
+    rows = [dict(observations()[0], seed=i, gain=g, inner_feedback={"gain": -.004})
+            for i, g in enumerate([.012, .012, .008, .008, .004])]
+    entry, = distill(rows, keep_ties=True, pool_states=True, noise=.01058)
+    paired_gate([entry], llm_model="test", noise=.01058)
+    assert entry.evidence_grade == "B"
+    stats = entry.usage["paired_gate"]
+    assert stats["p_value"] == pytest.approx(.00418107, abs=1e-7)
+    assert stats["noise_guard_score"] > .05
+    assert entry.prompt_item()["usage"]["inner_outer_conflict"]["inner_mean_gain"] == pytest.approx(-.004)
+    assert "opposite" in entry.rule
+
+
+def test_retest_reversal_keeps_all_seeds_and_marks_reused_seeds_once():
+    from traj_rsi.autonomous import _gated_exact
+    from traj_rsi.writeback import paired_gate
+    rows = [dict(observations()[0], round_index=rnd, seed=seed, run_id=f"{rnd}-{seed}", gain=g)
+            for rnd, seed, g in [(1, 1, .025), (1, 2, .025), (2, 2, .025), (2, 3, -.007)]]
+    entry, = _gated_exact(rows, .01)
+    paired_gate([entry], llm_model="test", noise=.01)
+    assert entry.usage["retest_reversal"] == dict(latest_round=2, prior_mean=.025, prior_n=2,
+                                                   recent_mean=-.007, recent_n=1)
+    assert entry.usage["paired_gate"]["mean_gain"] == pytest.approx(.043 / 3)
+
+
+def test_local_pending_observation_replaces_transferred_recommendation(tmp_path):
+    from harness.experience import ExperienceMemory
+    from traj_rsi.autonomous import gated_from_rows
+    parent = observations()[0]["parent_config"]
+    other = dict(parent, lr=.002)
+    rows = [dict(row, gain=0., outcome="tied") for row in observations()]
+    rows.extend(dict(row, parent_config=other, parent_config_sha256=digest_json(other))
+                for row in observations())
+    path = tmp_path / "bg.json"
+    gated_from_rows(rows, "test", path, 1)
+    memory = ExperienceMemory()
+    memory.import_distilled(path)
+    e = memory.distilled[0]
+    wm = SimpleNamespace(**e.scope.model_dump(), metric_name="score", stage=e.stage,
+        parent_augmentation=None, problem_type="continue", last_error_type="po_duplicate",
+        attempts=[], last_action=None)
+    local, = memory.retrieve(wm, parent_config=parent)
+    note = local.prompt_item()
+    assert note["direction"] == "unknown" and note["evidence_grade"] == "C"
+    assert note["observed_mean_gain"] == 0 and note["independent_count"] == 3
+    assert not memory.retrieve(wm, parent_config=parent, tested=[dict(parent, width=64)])
+    positive, = memory.retrieve(wm, parent_config=other)
+    assert positive.evidence_grade == "A" and positive.prompt_item()["direction"] == "positive"
+    assert not any(x.evidence_grade == "C" for x in memory.retrieve(wm, parent_config=dict(parent, lr=.003)))
+
+
 def test_shared_gate_regrades_discoveries_and_replications(tmp_path):
     from traj_rsi import autonomous
 
@@ -603,7 +891,7 @@ def test_shared_gate_regrades_discoveries_and_replications(tmp_path):
     archive = _mock_archive(base_rows)
     # Use the same identity fields as the production archive and fresh probes.
     for row in base_rows:
-        row.update(protocol_sha256=archive.suite.training_protocol(), epochs=archive.suite.budget.epochs)
+        row.update(round_index=0, protocol_sha256=archive.suite.training_protocol(), epochs=archive.suite.budget.epochs)
     base_rows[-1]["effective_changes"][0].update(present_before=True, present_after=True)
     model_spec = {"parameters": {
         "width": dict(type="int", choices=[16, 32, 64, 96, 128]),
@@ -637,7 +925,7 @@ def test_shared_gate_regrades_discoveries_and_replications(tmp_path):
         ][turn-1]
         if turn > 1:
             item.update(expected_gain=.01, budget_assessment="below noise, exploratory")
-        return ToolCall("plan_experiments", dict(reflection="test pooling and gating", experiments=[item]))
+        return ToolCall("plan_experiments", dict(reflection="test pooling and gating", experiments=[dict(item, purpose="review")]))
     provider = SimpleNamespace(complete=complete, limits=SimpleNamespace(proposer_input_target=32000))
     r1 = tmp_path / "r1"
     r1.mkdir()
@@ -654,17 +942,22 @@ def test_shared_gate_regrades_discoveries_and_replications(tmp_path):
     comparisons = json.loads((r1 / "experiments.json").read_bytes())["automatic_contrasts"]
     assert {(x["parent"], x["child"]) for x in comparisons} == {(1, 2), (1, 3), (2, 3)}
     assert seen_payload["history"][0]["gate_grade"] == "C"
+    assert seen_payload["history"][0]["review"]["review_rounds"] == 0
     sel1 = json.loads((r1 / "selection.json").read_bytes())
     eid = seen_payload["history"][0]["id"]
     assert set(sel1["pairs"]) == {eid}
     assert sel1["state"][eid]["last_panel"]["operation"] == "replication"
+    assert sel1["state"][eid]["review"]["review_rounds"] == 1
     exp1_rows = json.loads((r1 / "experiments.json").read_bytes())["rows"]
     assert all(not row.get("verification_only") for row in exp1_rows)
     # A replay with the identical evidence must produce exactly the same grades.
     autonomous.gated_from_rows(base_rows + exp1_rows, "test", r1 / "common.json", 1)
     def grades(path):
         cat = json.loads(path.read_bytes())
-        assert not cat.get("references")
+        notes = cat["references"]
+        assert all(e["evidence_grade"] == "C" and e["usage"]["local_observation"]
+                   and e["usage"]["paired_gate"]["n"] >= 3 for e in notes)
+        assert {e["experience_id"] for e in notes} <= {e["experience_id"] for e in cat["rejected"]}
         return {e["experience_id"]: e["evidence_grade"] for e in cat["entries"] + cat["rejected"]}
     expected = grades(r1 / "common.json")
     assert grades(r1 / "evolved.json") == expected
@@ -680,6 +973,8 @@ def test_shared_gate_regrades_discoveries_and_replications(tmp_path):
     assert weak["action"]["changes"][0]["after"] == 96
     assert weak["usage"]["paired_gate"]["mean_gain"] == pytest.approx(.012)
     assert expected[weak["experience_id"]] == "C"
+    assert any(e["experience_id"] == weak["experience_id"] for e in catalog["references"])
+    assert catalog["references"] == json.loads((r1 / "common.json").read_bytes())["references"]
 
     r2 = tmp_path / "r2"
     r2.mkdir()
@@ -696,6 +991,7 @@ def test_shared_gate_regrades_discoveries_and_replications(tmp_path):
     autonomous.evolve(archive, exp1_rows, state2, DummyProbe(), provider, r3, 3, [3009,3010,3011], 15)
     prev = next(e for e in seen_payload["history"] if e["id"] == weak["experience_id"])
     assert prev["gate_grade"] == "C"
+    assert prev["review"]["review_rounds"] == 0  # discovery, not a repeat
     assert prev["previous"]["last_panel"]["operation"] == "discovery"
     state3 = json.loads((r3 / "selection.json").read_bytes())["state"]
     assert state3[weak["experience_id"]]["test"]["n"] == 6
@@ -753,7 +1049,7 @@ def test_autonomous_factorial_quartet_detection(tmp_path):
             assert all(r["mean_gain"] > 0 for r in done[1:])
             edit = dict(width=done[1]["config"]["width"], lr=done[2]["config"]["lr"])
         return ToolCall("plan_experiments", dict(reflection="2x2 factorial", experiments=[
-            dict(parent=0, overrides=edit, hypothesis="adaptive trial", expected_gain=.03, budget_assessment="test synergy")]))
+            dict(purpose="review", parent=0, overrides=edit, hypothesis="adaptive trial", expected_gain=.03, budget_assessment="test synergy")]))
     provider = SimpleNamespace(complete=complete, limits=SimpleNamespace(proposer_input_target=32000))
     folder = tmp_path / "fac"
     folder.mkdir()

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from . import training_actions as actions
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -43,7 +44,9 @@ def recovery(files, cfg, limit, device, validation_ids=None):
     center = observed.mean(0)
     scale = observed.std(0, unbiased=False).clamp_min(1e-6)
     model = TrajBERT(cfg).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg["learning_rate"], weight_decay=cfg["weight_decay"])
+    optimizer = actions.optimizer(cfg, model.parameters(), lr=cfg["learning_rate"], weight_decay=cfg["weight_decay"])
+
+    schedule = actions.schedule(cfg, optimizer)
 
     def run(data, training):
         errors = []
@@ -55,14 +58,17 @@ def recovery(files, cfg, limit, device, validation_ids=None):
             pred = output.transpose(1, 2)[missing.to(device)]
             labels = target.transpose(1, 2)[missing]
             if training:
-                loss = torch.nn.functional.mse_loss(pred, ((labels - center) / scale).to(device))
+                loss = actions.regression(cfg, pred, ((labels - center) / scale).to(device))
                 step(optimizer, loss)
             else:
                 errors.append(pred.cpu() * scale + center - labels)
-        if not training:
+        if training:
+            schedule()
+        else:
             error = torch.cat(errors)
             return {"MAE": error.abs().mean().item(), "RMSE": error.square().mean().sqrt().item()}
 
+    run.diagnostics = actions.lr_info(schedule)
     info = dict(center=center.tolist(), scale=scale.tolist(), split_seed=42)
     return model, train, val, lambda: load_gps(files["test"], slice(limit)), run, info
 
@@ -313,6 +319,7 @@ def main(manifest, device, seed, weights):
             save("validation", run(val, False))
         if weights:
             torch.save(model.state_dict(), "weights.pt")
+        training_info.update(getattr(run, "diagnostics", {}))
         if "test" not in data["files"]:
             save("split_info", dict(train=len(train), validation=len(val), normalization=info, **training_info))
             return

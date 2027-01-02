@@ -239,22 +239,26 @@ class OfflineProvider:
         return ToolCall("finish_stage", {})
 
 
-def parse_text_call(text):
-    """Return (name, arguments) from the first JSON object that names a tool, else None."""
+def parse_text_call(text, *, allow_bare_edit=False):
+    """Only infer a missing tool from a complete, unambiguous PO argument object."""
     decoder = json.JSONDecoder()
     text = text.rsplit("</think>", 1)[-1]
     start = text.find("{")
     while start != -1:
         try:
-            value, _ = decoder.raw_decode(text, start)
+            value, end = decoder.raw_decode(text, start)
         except ValueError:
             value = None
         if isinstance(value, dict):
             name = value.get("tool", value.get("name"))
+            if (allow_bare_edit and not text[:start].strip() and not text[end:].strip()
+                    and set(value) <= {"overrides", "reason", "experience_ids", "reflection"}
+                    and isinstance(value.get("overrides"), dict) and value["overrides"]):
+                return "try_parameters", value
             arguments = value.get("arguments", value.get("parameters", {}))
             if "arguments" not in value and "parameters" not in value and "overrides" in value:
                 # Some replies omit the wrapper and put the tool fields next to the tool name.
-                arguments = {k: value[k] for k in ("overrides", "experience_ids", "reason") if k in value}
+                arguments = {k: value[k] for k in ("overrides", "experience_ids", "reason", "reflection") if k in value}
             if isinstance(name, str) and name:
                 return name, arguments if isinstance(arguments, dict) else None
         start = text.find("{", start + 1)
@@ -286,7 +290,10 @@ def text_protocol(tools):
     # Models without native tool calls (e.g. Llama 3 on DeepInfra) receive the schemas in the prompt instead.
     return (
         "\nReply with exactly one JSON object and nothing else, in the form "
-        '{"tool": "<name>", "arguments": {...}}. Available tools and their argument schemas:\n'
+        '{"tool": "<name>", "arguments": {...}}. Check both fields before sending.'
+        + (' For edits use {"tool":"try_parameters","arguments":{"overrides":{...},"reason":"..."}}.'
+           ' Never send overrides alone.' if any(t["name"] == "try_parameters" for t in tools) else "")
+        + " Available tools and their argument schemas:\n"
         + json.dumps(tools, ensure_ascii=False)
     )
 
@@ -345,7 +352,8 @@ class OpenAICompatibleProvider:
             # "required" is ignored by several hosted open models, so it is not relied on.
             request["tools"] = [{"type": "function", "function": tool} for tool in tools]
             request["tool_choice"] = "auto"
-        role = "proposer" if len(tools) == 1 and tools[0]["name"] in ("submit_memory_edits", "plan_experiments") else "inner"
+        proposer_tools = ("submit_memory_edits", "plan_experiments", "publish_cognition")
+        role = "proposer" if len(tools) == 1 and tools[0]["name"] in proposer_tools else "inner"
         budget = request_budget(request["messages"], self.limits, role, request.get("tools"))
         if role == "proposer" and not self.thinking:
             budget["requested_output_tokens"] = min(4096, budget["requested_output_tokens"])
@@ -376,7 +384,8 @@ class OpenAICompatibleProvider:
                 arguments = None
             return ToolCall(function.name, decode_object_arguments(arguments, function.name, tools), *tokens,
                             source="tool_call", **identity)
-        parsed = parse_text_call(message.content or "") if message and self.tool_mode != "native" else None
+        parsed = parse_text_call(message.content or "", allow_bare_edit=any(
+            t["name"] == "try_parameters" for t in tools)) if message and self.tool_mode != "native" else None
         if parsed:
             return ToolCall(parsed[0], parsed[1], *tokens, source="text", **identity)
         return ToolCall("", None, *tokens, source="none", **identity)

@@ -32,6 +32,25 @@ def training_summary(root, record, metric):
               "num_edges", "steps_per_epoch", "epochs_run", "best_epoch", "early_stopped",
               "optimizer_steps", "optimizer_steps_budgeted", "best_optimizer_step", "fixed_optimizer_updates")
     summary = {k: info[k] for k in fields if isinstance(info.get(k), (int, float))}
+    lr = info.get("lr_usage")
+    if (isinstance(lr, dict) and lr.get("schedule") in ("constant", "step", "cosine", "plateau")
+            and type(lr.get("updates")) is int and type(lr.get("changes")) is int
+            and 0 <= lr["changes"] < lr["updates"]
+            and all(isinstance(lr.get(k), list) and lr[k] and all(
+                type(v) in (int, float) and isfinite(v) and v >= 0 for v in lr[k])
+                for k in ("first_rates", "last_rates"))):
+        usage = {k: lr[k] for k in ("schedule", "updates", "changes", "first_rates", "last_rates")}
+        history = lr.get("history")
+        if (isinstance(history, list) and history and all(
+                isinstance(item, dict) and type(item.get("update")) is int and item["update"] >= 1
+                and isinstance(item.get("rates"), list) and item["rates"]
+                and all(type(v) in (int, float) and isfinite(v) and v >= 0 for v in item["rates"])
+                for item in history)):
+            from hashlib import sha256
+            usage["history_sha256"] = sha256(
+                json.dumps(history, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+            ).hexdigest()
+        summary["lr_usage"] = usage
     history = info.get("history")
     if isinstance(history, list):
         summary["last_validation_scores"] = [row[metric] for row in history[-3:]
@@ -69,7 +88,8 @@ def training_state(root, record, metric, higher_is_better):
     # MHSA width relative to its 32-dimensional default. Keep raw width for finer rules.
     width = config.get("base_emb_size")
     level = None if width is None else ("small" if width <= 32 else "medium" if width <= 64 else "large")
-    return dict(capacity_level=level, capacity_width=width, training_progress=progress,
+    return dict(**({"lr_usage": info["lr_usage"]} if "lr_usage" in info else {}),
+                capacity_level=level, capacity_width=width, training_progress=progress,
                 training_steps=info.get("optimizer_steps"), training_steps_budgeted=info.get("optimizer_steps_budgeted"),
                 best_epoch=info.get("best_epoch"), best_optimizer_step=info.get("best_optimizer_step"),
                 early_stopped=info.get("early_stopped"))
@@ -135,12 +155,18 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
         "to guide conservative experiments. Verify hypotheses with validation. Follow the scheduled stage. "
         + stage_instruction
     )
+    if "ao_loss" in (getattr(state, "po_space", None) or {}):
+        from .training_actions import idea
+        system += " Optional training hypothesis, not evidence: " + idea(state.task.model, state.po_space)
+    if "da_operator" in (getattr(state, "po_space", None) or {}):
+        system += " In PO use da_operator to jointly edit CACSR training augmentation and parameters."
     if policy and policy.system_guidance.strip():
         system += " " + policy.system_guidance.strip()
     payload = {
         "task": state.task.model_dump(mode="json"),
         "data_summary": state.data.get("preprocess", {}).get("training_profile"),
-        "da_enabled": state.task.mode in ("da", "joint") and (policy is None or policy.da_enabled),
+        "da_enabled": ("da_operator" in (getattr(state, "po_space", None) or {}) or
+                       state.task.mode in ("da", "joint") and (policy is None or policy.da_enabled)),
         "baseline": next((memory(r) for r in state.records if r.stage.value == "baseline"), None),
         "best": [memory(r) for r in state.ranked()[:3]],
         "recent": [memory(r) for r in state.records],
@@ -157,6 +183,19 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
             attempt.pop("run_id")
         payload["working_memory"] = snapshot
         payload["retrieved_experience"] = retrieval
+        if retrieval and "unverified_transfer" in retrieval:
+            system += (" All transferred rules and edits are unverified source-domain hypotheses. "
+                       "Do not treat their grades as target evidence or enforce their pruning advice.")
+        if retrieval and retrieval.get("cognition"):
+            system += (" Cognition is conditional, fallible advice. Check its scope against the current parent. "
+                       "Local observations override conflicting transfers. Reconsider avoid rules after state changes.")
+        if retrieval and retrieval.get("require_reflection"):
+            system += (" For try_parameters include reflection alongside reason and overrides. Give a short factual "
+                       "observation comparing previous predicted and actual parent-relative gain when available. "
+                       "Use unknown for insufficient evidence. A train/validation gap alone is inconclusive. "
+                       "List only locally saturated parameter names in pruned_axes and cited cognition IDs in rule_ids "
+                       "(empty arrays allowed). State a testable next_hypothesis and numeric expected_gain "
+                       "relative to the shown parent, positive means improvement for either metric direction.")
         if retrieval and any(item.get("source") == "distilled" for item in retrieval["items"]):
             system += (
                 " Decide independently whether to use each historical example. Treat it as evidence only. Prefer grade A over B at equal relevance. Positive mean_all_gain (legacy mean_support_gain) means "
@@ -224,7 +263,12 @@ def build_context(state, stage_instruction, observations, working=None, retrieva
                     " last_train_losses are average training losses between checks, aligned with"
                     " last_validation_scores. Falling loss with worsening validation can suggest overfitting;"
                     " if both improve at the budget limit, more training may help."
-                    " Early stopping alone does not establish overfitting."
+                    " Neither early stopping nor a train-validation gap alone establishes overfitting."
+                    " Training and validation samples can differ. Do not default to stronger regularization"
+                    " based on the gap. Compare matched trials and trends across checkpoints."
+                    " If increasing capacity improves both scores, consider whether capacity was limiting."
+                    " A sustained training improvement with declining validation strengthens the case for"
+                    " regularization. Treat small or isolated fluctuations as inconclusive."
                 )
             system += (
                 " The observations list covers all prior decisions in this stage. "

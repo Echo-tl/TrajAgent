@@ -31,7 +31,8 @@ def first_results(cases, higher_is_better):
 
 
 def propose_start(provider, suite, policy, cases, log, branch, *, prior_edits=(), legal=None):
-    entry = load_catalog()["models"][suite.model]
+    from harness.training_actions import extend
+    entry = extend(load_catalog()["models"][suite.model], suite)
     schema = parameter_schema(entry)
     tool = dict(name="try_parameters", description="Propose the first hyperparameter edit.",
                 parameters={"type": "object", "properties": {"overrides": schema.model_json_schema()},
@@ -84,7 +85,8 @@ def alternative_start(provider, suite, policy, cases, log, branch, prior_edits, 
                                   prior_edits=prior_edits, legal=legal), source="llm")
     except (ValueError, RuntimeError, TimeoutError) as error:
         failure = type(error).__name__
-    entry = load_catalog()["models"][suite.model]
+    from harness.training_actions import extend
+    entry = extend(load_catalog()["models"][suite.model], suite)
     base = next((c["po_trials"][0]["parent_config"] for c in cases if first_edit(c)), None)
     if not base:
         return None

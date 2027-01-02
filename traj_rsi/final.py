@@ -112,12 +112,48 @@ def ablation_summary(scores, suite):
     return dict(metric=metric, scores=scores, metrics=metrics, paired_gains=comparisons)
 
 
+def workflow_source():
+    root = Path(__file__).resolve().parents[1]
+    return digest_json({p.relative_to(root).as_posix(): digest_json(p.read_text("utf8"))
+                        for sub in ("traj_rsi", "eval_harness") for p in (root / sub).glob("*.py")})
+
+
+def _verify_transfer_memories(folder, protocol, suite, arms, memories):
+    """Verify source transfer catalogs can inject into the target final suite before opening test."""
+    if not protocol.get("transfer_from"):
+        return
+    from types import SimpleNamespace
+    from harness.cognition import transfer_advice
+    from harness.experience import ExperienceMemory
+    from harness.schemas import Stage
+
+    probe = SimpleNamespace(
+        stage=Stage.OPTIMIZE_PO, dataset=suite.dataset, city=suite.city, model=suite.model,
+        task=suite.task, metric=suite.metric_name, higher_is_better=suite.higher_is_better,
+        protocol_sha256=suite.training_protocol(),
+    )
+    for arm, (_, memory_key) in arms.items():
+        if arm == "A":
+            continue
+        raw = memories[memory_key]
+        if not raw or not raw.get("transfer"):
+            raise ValueError(f"Missing transfer metadata in frozen memory for final arm {arm}.")
+        store = ExperienceMemory()
+        store.import_distilled(folder / (memory_key + "_memory.json"))
+        rules, examples = transfer_advice(store, probe, parent=None)
+        if not rules and not examples:
+            raise ValueError(f"No injectable source transfer memory for final arm {arm}.")
+        if arm == "C" and raw.get("cognition") and not rules:
+            raise ValueError("Source cognition rules failed transfer validation for final arm C.")
+
+
 def evaluate(args):
     folder = args.workflow.resolve().parent
     result = read_json(args.workflow)
     if not result["completed"] or not result.get("freeze"):
         raise ValueError("Requires a completed frozen workflow.")
-    if result.get("final_test_run") or (folder / "final").exists():
+    resume = bool(getattr(args, "resume", False))
+    if result.get("final_test_run") or ((folder / "final").exists() and not resume):
         raise ValueError("Final evaluation already started for this workflow.")
 
     def snapshot(name):
@@ -127,6 +163,11 @@ def evaluate(args):
         return obj
 
     protocol = snapshot("protocol")
+    checkpoint = protocol.get("memory_version") == "30.10"
+    if resume and not checkpoint:
+        raise ValueError("Only V30.10 final checkpoints can be resumed.")
+    if checkpoint and "workflow_hash" in protocol and protocol["workflow_hash"] != workflow_source():
+        raise ValueError("Changed workflow code since diagnosis.")
     v30 = protocol.get("memory_version") in (30, "30.1", "30.2", "30.3", "30.4", "30.5", "30.6", "30.7", "30.8", "30.9", "30.10")
     if v30 and result.get("pilot"):
         raise ValueError("Pilot runs cannot open the sealed test.")
@@ -206,6 +247,9 @@ def evaluate(args):
                     (("A", "initial"), ("B", "distilled"), ("C", "frozen"))}
         reused = {}
         same_memory = memories["distilled"]["entries"] == memories["frozen"]["entries"]
+    is_transfer = bool(protocol.get("transfer_from"))
+    if v30 and is_transfer:
+        _verify_transfer_memories(folder, protocol, suite, arms, memories)
     output = folder / "final"
     def held_out_hash():
         if len(test_files) == 1:
@@ -221,7 +265,7 @@ def evaluate(args):
             for row in np.load(root / name, allow_pickle=True)
         ):
             raise ValueError("Invalid or overlapping Porto test IDs.")
-    output.mkdir(exist_ok=False)
+    output.mkdir(exist_ok=resume)
     scores = {}
     plan = {arm: dict(policy=p, memory=m) for arm, (p, m) in arms.items()}
     if v30:
@@ -231,6 +275,16 @@ def evaluate(args):
         for arm, item in plan.items():
             item.update(memory="disabled" if arm in ("A", "B") else "frozen",
                         experience_retrieval=arm in ("C", "D"))
+    identity = digest_json(dict(freeze=result["freeze"], test=test_hash, plan=plan, reused=reused))
+    marker = output / "checkpoint.json"
+    if checkpoint:
+        if marker.exists():
+            if read_json(marker)["identity"] != identity:
+                raise ValueError("Incompatible final checkpoint")
+        else:
+            if any(output.iterdir()):
+                raise ValueError("Missing final checkpoint. Cannot safely resume existing scores.")
+            write_json(marker, dict(identity=identity))
     write_json(output / "plan.json", plan)
     for arm, (policy_key, memory_key) in arms.items():
         if arm in reused:
@@ -246,11 +300,28 @@ def evaluate(args):
             trajectory_policy=v1, experience_retrieval=plan[arm].get("experience_retrieval", True),
             distilled_experiences=None if v1 and arm in ("A", "B") else memory,
             search_curve=protocol.get("memory_version") in ("30.5", "30.6", "30.7", "30.8", "30.9", "30.10"),
-            compare_to=None, output_dir=output / arm, save_weights=True, sealed_final=True)
-        report, directory = evaluate_suite(options, policy)
-        cases = report["cases"]
+            compare_to=None, output_dir=output / arm, save_weights=True, sealed_final=True,
+            final_checkpoint=checkpoint)
+        directory = options.output_dir
+        completed = directory / "completed.json"
+        if checkpoint and completed.exists():
+            saved = read_json(completed)
+            cases = saved["cases"]
+            if saved["digest"] != digest_json([identity, arm, cases]):
+                raise ValueError(f"Invalid completed arm: {arm}")
+        else:
+            report, directory = evaluate_suite(options, policy)
+            cases = report["cases"]
         if not options.experience_retrieval and any(c["retrieval_hits"] for c in cases):
             raise ValueError("Unexpected retrieval in a memory-disabled final arm.")
+        if is_transfer and options.experience_retrieval:
+            for case in cases:
+                steps = case.get("experience_steps", [])
+                injected_transfer = sum(
+                    step.get("transfer_count", 0) + len(step.get("cognition", [])) for step in steps
+                )
+                if injected_transfer <= 0:
+                    raise ValueError(f"Source transfer memory was not injected for final arm {arm}, seed {case['seed']}.")
         if (len(cases) != len(suite.cases) or any(c["status"] != "done" for c in cases)
                 or {c["seed"] for c in cases} != seeds
                 or held_out_hash() != test_hash):
@@ -258,13 +329,31 @@ def evaluate(args):
         if v1 or v30:
             if snapshot(memory_key + "_memory") != memories[memory_key]:
                 raise ValueError("Memory changed during final evaluation.")
+            if checkpoint and not completed.exists():
+                write_json(completed, dict(cases=cases, digest=digest_json([identity, arm, cases])))
             if protocol.get("memory_version") in ("30.4", "30.5", "30.6", "30.7", "30.8", "30.9", "30.10"):
                 plan[arm]["memory_rates"] = memory_rates(cases)
             if options.search_curve:
                 plan[arm]["search_curve"] = curve_summary(cases, suite)
-            plan[arm]["distilled_injections"] = {
-                str(c["seed"]): sum(len(ctx.get("selected_ids", [])) for ctx in c.get("policy_contexts", []))
-                for c in cases}
+            if is_transfer:
+                plan[arm]["transfer_injections"] = {
+                    str(c["seed"]): {
+                        "examples": sum(step.get("transfer_count", 0) for step in c.get("experience_steps", [])),
+                        "cognition": sum(len(step.get("cognition", [])) for step in c.get("experience_steps", [])),
+                    }
+                    for c in cases
+                }
+                plan[arm]["distilled_injections"] = {
+                    str(c["seed"]): (
+                        plan[arm]["transfer_injections"][str(c["seed"])]["examples"]
+                        + plan[arm]["transfer_injections"][str(c["seed"])]["cognition"]
+                    )
+                    for c in cases
+                }
+            else:
+                plan[arm]["distilled_injections"] = {
+                    str(c["seed"]): sum(len(ctx.get("selected_ids", [])) for ctx in c.get("policy_contexts", []))
+                    for c in cases}
         scores[arm] = {c["seed"]: c["test_metrics"] for c in cases}
     for arm, original in reused.items():
         scores[arm] = scores[original]
@@ -297,6 +386,7 @@ def main():
     parser.add_argument("--ablation", action="store_true",
                         help="Legacy four-arm evaluation. V30 selects arms from frozen snapshots.")
     parser.add_argument("--workflow", required=True, type=Path)
+    parser.add_argument("--resume", action="store_true", help="Continue an interrupted V30.10 final evaluation.")
     parser.add_argument("--data-root", required=True, type=Path)
     parser.add_argument("--llm-base-url", default=os.environ.get("TRAJAGENT_LLM_BASE_URL"))
     evaluate(parser.parse_args())

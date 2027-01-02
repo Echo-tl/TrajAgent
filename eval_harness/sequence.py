@@ -237,7 +237,8 @@ def evaluate_weights():
         if not metrics or not all(math.isfinite(v) and v >= 0 for v in metrics.values()):
             raise ValueError("Invalid outer validation or final-test metrics.")
         results[exp] = metrics
-    (root / "outer_metrics.json").write_text(json.dumps(results), encoding="utf8")
+    from harness.state import write_json
+    write_json(root / "outer_metrics.json", results)
 
 
 if __name__ == "__main__":

@@ -157,6 +157,32 @@ class UnifiedAgentLoop:
         memory_budget = getattr(getattr(self.provider, "limits", None), "inner_memory_tokens",
                                 EXPERIENCE_TOKEN_BUDGET)
         remaining_tokens = memory_budget
+        from .cognition import Reflection, relevant, parse_reflection
+        reflect = bool(context and active and getattr(self.experiences, "reflect", False))
+        rules, external = [], []
+        transfer = context and active and getattr(self.experiences, "transfer", None)
+        if transfer or (context and active and getattr(self.experiences, "cognition", None)):
+            from .cognition import transfer_advice
+            if transfer:
+                candidates, examples = transfer_advice(self.experiences, before, parent_config, tested=tested)
+            else:
+                candidates = relevant(self.experiences, before, observations, parent_config)
+                examples = []
+            for rule in candidates:
+                cost = estimate([{"content": json.dumps(rule, ensure_ascii=False)}])
+                if cost <= remaining_tokens:
+                    rules.append(rule)
+                    remaining_tokens -= cost
+            for example in examples:
+                cost = estimate([{"content": json.dumps(example, ensure_ascii=False)}])
+                if cost <= remaining_tokens:
+                    external.append(example)
+                    remaining_tokens -= cost
+            # Keep matching measured examples ahead of distant references.
+            support = {eid for rule in rules for eid in rule["evidence_ids"]}
+            retrieved = sorted(retrieved, key=lambda e: (
+                getattr(e, "usage", {}).get("_retrieval", {}).get("state_match") != "parent_matched",
+                e.experience_id not in support))
         for entry in retrieved:
             item = entry.prompt_item()
             cost = estimate([{"content": json.dumps(item, ensure_ascii=False)}])
@@ -194,6 +220,10 @@ class UnifiedAgentLoop:
                            eligible=audit.get("eligible", 0), retrieval_enabled=active,
                            repeated=before.repeated_action, error=before.last_error_type)
         retrieval = {"trigger": trigger if injected else None, "items": items}
+        if transfer:
+            retrieval["unverified_transfer"] = external
+        if rules or reflect:
+            retrieval.update(cognition=rules, require_reflection=reflect)
         # Keep local evidence references stable between equivalent runs.
         for item in retrieval["items"]:
             for evidence in item.get("evidence", []):
@@ -206,7 +236,7 @@ class UnifiedAgentLoop:
                          trigger=trigger, token_budget=memory_budget,
                          estimated_tokens=memory_budget - remaining_tokens,
                          items=[entry.model_dump(mode="json") for entry in retrieved],
-                         injected=retrieval["items"])
+                         cognition=rules, transfer=external, injected=retrieval["items"])
         hints = self.diagnostics.for_stage(self.state.task, self.state.stage, getattr(self.provider, "model", None)) if (
             self.diagnostics is not None) else []
         if hints:
@@ -219,6 +249,12 @@ class UnifiedAgentLoop:
             for tool in tools:
                 if tool["name"] == "try_parameters":
                     require_edit_reason(tool)
+                    if reflect:
+                        schema = Reflection.model_json_schema()
+                        params = tool["parameters"]
+                        params.setdefault("$defs", {}).update(schema.pop("$defs", {}))
+                        params["properties"]["reflection"] = schema
+                        params["required"].append("reflection")
                     if decision["limit"] is not None:
                         minimum = decision.get("requirements", {}).get("min_changes", 1)
                         tool["description"] += f' Submit between {minimum} and {decision["limit"]} effective changes.'
@@ -266,14 +302,18 @@ class UnifiedAgentLoop:
             if call is None:
                 call = self.provider.complete(messages, tools, turn, remaining)
         record_count = len(self.state.records)
-        for attempt in range(2):
+        for attempt in range(3):
             arguments = dict(call.arguments) if call.arguments is not None else None
             reason = pop_edit_reason(call.name, arguments)
             raw_citations = arguments.pop("experience_ids", None) if arguments is not None and injected else None
+            reflection = reflection_error = None
+            if reflect and call.name == "try_parameters" and call.source != "shared_prefix":
+                reflection, reflection_error = parse_reflection(
+                    arguments.pop("reflection", None) if arguments else None, rules, self.state.po_space)
             reported = cited_ids(raw_citations, injected)
             self.state.po_citations = reported
             self.state.trace("decision", turn=turn, snapshot_id=before.snapshot_id, tool=call.name,
-                             arguments=arguments, source=call.source, reason=reason,
+                             arguments=arguments, source=call.source, reason=reason, reflection=reflection,
                              agent_report={"cited_experience_ids": reported, "raw_citations": raw_citations},
                              response_model=call.response_model, system_fingerprint=call.system_fingerprint,
                              finish_reason=call.finish_reason, fallback_model=call.fallback_model,
@@ -285,23 +325,35 @@ class UnifiedAgentLoop:
             if context.get("meta_state", {}).get("action_state") and call.name == "try_parameters":
                 from .meta_policy import direction_error
                 mismatch = direction_error(reason, (arguments or {}).get("overrides"), parent_config or {})
-            if mismatch:
+            if call.finish_reason == "length" and context:
+                result = ToolResult(ok=False, error_type="no_tool_call",
+                                    summary="Output truncated. Return one short complete tool call.")
+            elif reflection_error:
+                result = ToolResult(ok=False, error_type="validation_error", summary=reflection_error)
+            elif mismatch:
                 result = ToolResult(ok=False, error_type="po_rule_violation", summary=mismatch)
             elif call.name:
                 result = self.registry.invoke(allowed, call.name, arguments)
             else:
                 result = ToolResult(ok=False, error_type="no_tool_call",
                                     summary="No tool call found. Reply with one JSON tool call.")
-            if (attempt or not context or assigned or call.source == "shared_prefix" or len(self.state.records) != record_count
-                    or result.error_type not in
-                    {"po_duplicate", "po_no_change", "po_change_limit", "po_rule_violation", "validation_error"}):
+            if (not context or assigned or call.source == "shared_prefix" or len(self.state.records) != record_count
+                    or result.error_type not in {"po_duplicate", "po_no_change", "po_change_limit",
+                                                 "po_rule_violation", "validation_error", "no_tool_call"}):
+                break
+            malformed = result.error_type in ("no_tool_call", "validation_error")
+            if attempt >= (2 if malformed else 1):
+                if malformed and self.state.config.evaluation_purpose in ("diagnosis", "final_test"):
+                    raise ExecutionError("invalid_decision", f"No valid tool call after 3 attempts: {result.summary[:300]}")
                 break
             self.state.trace("decision_rejected", turn=turn, tool=call.name, arguments=arguments,
                              reason=reason, error_type=result.error_type)
+            if self.runner.remaining() <= 0:
+                raise ExecutionError("timeout", "No time left for decision correction.")
             call = self.provider.complete(messages + [
                 {"role": "assistant", "content": json.dumps(dict(tool=call.name, arguments=call.arguments))},
                 {"role": "user", "content": f"Rejected before training: {result.summary[:450]} Overrides replace values "
-                 f"of {parent_id}. Check your reason and correct the call or finish the stage."}
+                 f"of {parent_id}. Return one tool call with tool and arguments. Correct the call or finish the stage."}
             ], tools, turn, self.runner.remaining())
         observation = {
             "tool": call.name, "ok": result.ok, "summary": result.summary[:450],
@@ -310,6 +362,10 @@ class UnifiedAgentLoop:
         after = self._memory(turn + 1, self.runner.remaining(), result.error_type, moment="after")
         exp_id = result.data.get("exp_id")
         trial = next((trial for trial in after.attempts if trial.exp_id == exp_id), None)
+        if reflection and trial and trial.status == "success":
+            gain = trial.change_from_parent
+            observation.update(reflection=reflection, actual_gain=gain,
+                               forecast_error=None if gain is None else gain - reflection["expected_gain"])
         learned = self.experiences.observe(self.state.task, trial, self.state.config.model_dump(mode="json"),
                                            before.problem_type) if trial else None
         changes = None
@@ -319,6 +375,11 @@ class UnifiedAgentLoop:
                                   read_model_config(self.state.root, records.get(exp_id)))
         # Match experience against the same parent used for trial.change_from_parent.
         parent_changes = changes
+        if "actual_gain" in observation:
+            self.state.trace("reflection_outcome", turn=turn, parent_changes=parent_changes,
+                             parent_config=(read_model_config(self.state.root, records.get(trial.parent_exp_id))
+                                            if parent_changes else None),
+                             **observation)
         if changes is not None and best_config is not None:
             changes = config_diff(best_config, read_model_config(self.state.root, records.get(exp_id)))
         if context:

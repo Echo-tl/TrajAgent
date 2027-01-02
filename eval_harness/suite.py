@@ -53,18 +53,28 @@ class Suite(CheckedModel):
     llm_tool_mode: Literal["auto", "native", "text"]
     llm_extra_body: Dict[str, Any]
     budget: Budget
+    training_algorithms: bool = False
+    cacsr_da: bool = False
     screen_turns: Optional[int] = Field(default=None, ge=1, le=20)
     cases: List[EvaluationCase] = Field(min_length=1)
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
+        for key in ("training_algorithms", "cacsr_da"):
+            if not data.get(key):
+                data.pop(key, None)
         if data.get("screen_turns") is None:
             data.pop("screen_turns", None)
         return data
 
     @model_validator(mode="after")
     def check_cases(self):
+        from harness.training_actions import IDEAS
+        if self.training_algorithms and self.model not in IDEAS:
+            raise ValueError("Unsupported algorithm search model")
+        if self.cacsr_da and (self.model != "CACSR" or self.mode != "po"):
+            raise ValueError("Integrated DA edits require CACSR PO")
         if self.budget.fixed_optimizer_updates is not None and self.model != "MHSA":
             raise ValueError("Fixed optimizer updates require MHSA.")
         if self.screen_turns is not None and self.screen_turns > self.budget.stage_turns:
@@ -82,7 +92,7 @@ class Suite(CheckedModel):
     def training_protocol(self):
         """Compatible training evidence across roles, search seeds and memory snapshots."""
         return digest_json({**self.model_dump(include={"task", "model", "dataset", "city", "metric_name",
-                                                        "higher_is_better", "data_sha256", "mode"}),
+                                                        "higher_is_better", "data_sha256", "mode", "training_algorithms", "cacsr_da"}),
                             "training": self.budget.model_dump(include={"epochs", "early_stopping_patience",
                                 "fixed_optimizer_updates", "sample_users", "sample_sequences", "threads"})})
 

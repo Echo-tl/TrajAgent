@@ -1,5 +1,7 @@
 """Read-only round diagnostics. No archive, proposer, writeback or sealed scoring."""
 from argparse import Namespace
+import json
+from pathlib import Path
 from statistics import mean, stdev
 from uuid import uuid4
 
@@ -64,6 +66,7 @@ def summarize(report, suite, arm):
         raise ValueError(f"Incomplete or invalid frozen evaluation for arm {arm}")
     values = {str(c["seed"]): c["validation"] for c in cases}
     return dict(by_seed=values, mean=mean(values.values()), std=stdev(values.values()),
+                efficiency=efficiency(cases, suite.higher_is_better, suite.budget.stage_turns),
                 train_calls=sum(c["physical_train_calls"] for c in cases))
 
 
@@ -85,7 +88,8 @@ def _shared_baseline_pool(target, suite):
 
 def evaluate_round(args, source, folder, output, index):
     suite = diagnostic_suite(source, args.eval_search_turns)
-    paths = catalogs(folder, suite)
+    transfer = getattr(args, "transfer_from", None)
+    paths = transfer_inputs(transfer, suite, folder) if transfer else catalogs(folder, suite)
     target = output / "frozen_eval"
     suite_path = target / "suite.json"
     raw = suite.model_dump(mode="json")
@@ -119,9 +123,14 @@ def evaluate_round(args, source, folder, output, index):
             write_json(saved, record)
         result[arm] = record
     sign = 1 if suite.higher_is_better else -1
+    pairs = [("B", "A"), ("C", "A"), ("C", "B")]
+    if "BG" in result:
+        pairs.extend([("BG", "A"), ("BG", "B"), ("C", "BG")])
     gains = {f"{a}-{b}": {s: sign * (result[a]["by_seed"][s] - result[b]["by_seed"][s])
-                          for s in result[a]["by_seed"]} for a, b in ("BA", "CA", "CB")}
+                          for s in result[a]["by_seed"]} for a, b in pairs}
     row = dict(round=index, arms=result, paired_gains=gains, reused_A=index > 0)
+    if transfer:
+        audit_transfer(output, suite, paths, result, gains)
     write_json(target / folder.name / "comparison.json", row)
     rows = [read_json(target / f"round-{i:02d}" / "comparison.json") for i in range(index + 1)]
     write_json(target / "curve.json", dict(memory_version="30.10", metric=suite.metric_name,
@@ -184,3 +193,100 @@ def replay(args):
             raise ValueError(f"Catalog changed after preflight: {folder}")
         evaluate_round(args, source, folder, output, i)
     return 0
+
+
+def audit_transfer(output, suite, paths, result, gains):
+    """Count source advice in the retrieval payload, not local hits or causal adoption."""
+    arms, missing = {}, []
+    for arm, record in result.items():
+        by_seed = {}
+        report = Path(record["report"])
+        for case in read_json(report)["cases"]:
+            trace = report.parent / "cases" / case["case_id"] / case["run_id"] / "trace.jsonl"
+            examples = rules = hits = 0
+            with trace.open(encoding="utf8") as stream:
+                for line in stream:
+                    event = json.loads(line)
+                    if event["event"] != "experience_retrieval":
+                        continue
+                    n = len(event.get("transfer", []))
+                    m = len(event.get("cognition", []))
+                    examples += n
+                    rules += m
+                    hits += int(n + m > 0)
+            seed = str(case["seed"])
+            by_seed[seed] = dict(examples=examples, rules=rules, injected_turns=hits)
+            if bool(hits) != (arm != "A"):
+                missing.append(f"{arm}:{seed}")
+        arms[arm] = dict(injection=by_seed, efficiency=record["efficiency"],
+                         train_calls=record["train_calls"], validation=record["by_seed"])
+    contrasts = {}
+    for pair, values in gains.items():
+        negative = [s for s, gain in values.items() if gain < 0]
+        contrasts[pair] = dict(validation_gain_by_seed=values, mean_gain=mean(values.values()),
+                               negative_seeds=negative, negative_rate=len(negative) / len(values))
+    write_json(output / "transfer_report.json", dict(
+        source=read_json(paths["B"])["transfer"]["source"], target=suite.dataset, model=suite.model,
+        metric=suite.metric_name, higher_is_better=suite.higher_is_better, valid=not missing,
+        injection_mismatches=missing, arms=arms, paired_validation=contrasts))
+    if missing:
+        raise ValueError(f"Transfer injection mismatch: {missing}. See transfer_report.json")
+
+
+def transfer_inputs(root, target, folder):
+    """Freeze both source catalogs as unverified advice. No target rows enter the source."""
+    workflow = read_json(root / "workflow.json")
+    if not workflow.get("completed") or workflow.get("pilot"):
+        raise ValueError("Transfer requires a completed non-pilot diagnosis")
+
+    def snapshot(key):
+        data = read_json(root / (key + ".json"))
+        if digest_json(data) != workflow["freeze"][key]:
+            raise ValueError("Changed frozen transfer input: " + key)
+        return data
+
+    source = Suite.model_validate(snapshot("evolve_suite"))
+    for key in ("task", "model", "metric_name", "higher_is_better", "training_algorithms", "cacsr_da"):
+        if getattr(source, key) != getattr(target, key):
+            raise ValueError("Incompatible transfer field: " + key)
+    if (source.purpose != "diagnosis" or target.purpose != "diagnosis"
+            or source.dataset == target.dataset or source.data_sha256 == target.data_sha256):
+        raise ValueError("Transfer requires distinct source and target diagnosis datasets")
+    arms = [("B", "distilled_memory")]
+    if "distilled_gated_memory" in workflow.get("freeze", {}):
+        arms.append(("BG", "distilled_gated_memory"))
+    arms.append(("C", "frozen_memory"))
+    paths = {}
+    for arm, key in arms:
+        data = snapshot(key)
+        path = folder / (key + ".json")
+        data["transfer"] = dict(source=source.dataset, target=target.dataset,
+                                protocol=target.training_protocol(), city=target.city)
+        write_json(path, data)
+        for entry in read_gated(path, allow_basic=arm == "B", include_references=True):
+            if (entry.scope.dataset != source.dataset or entry.scope.model != source.model
+                    or entry.conditions.get("protocol_sha256") != source.training_protocol()):
+                raise ValueError("Source evidence mismatch")
+        paths[arm] = path
+    return paths
+
+
+def efficiency(cases, higher, turns):
+    """Inner validation only. Carry forward the incumbent after early stopping."""
+    curves = {}
+    for case in cases:
+        trials = case["po_trials"]
+        if not trials or trials[0].get("parent_validation") is None:
+            continue
+        best = trials[0]["parent_validation"]
+        curve = [best]
+        for t in range(turns):
+            score = trials[t].get("validation") if t < len(trials) else None
+            if score is not None:
+                best = (max if higher else min)(best, score)
+            curve.append(best)
+        curves[str(case["seed"])] = curve
+    if len(curves) != len(cases) or not curves:
+        return None
+    values = [mean(column) for column in zip(*curves.values())]
+    return dict(inner_best_at_k=values, by_seed=curves, mean_best=mean(values[1:]))

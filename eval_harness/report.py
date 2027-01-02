@@ -65,7 +65,10 @@ def collect_case(root, case, suite, seconds, error=None):
             e.get("error_type") or "unknown" for e in failed_tools if e.get("exp_id") not in failed_experiments
         )),
         "training_failures": sum(entry["status"] in ("train_failed", "timeout") for entry in ledger),
-        "retrieval_hits": sum(bool(event.get("items")) for event in events if event["event"] == "experience_retrieval"),
+        "retrieval_hits": sum(
+            bool(event.get("items") or event.get("cognition") or event.get("transfer"))
+            for event in events if event["event"] == "experience_retrieval"
+        ),
         "experience_steps": experience_steps(events),
         "policy_contexts": [e for e in events if e["event"] == "policy_context"],
         "parameter_priority_feedback": [e for e in events if e["event"] == "parameter_priority_feedback"],
@@ -144,6 +147,8 @@ def experience_steps(events):
                 "injected": [entry["experience_id"] for entry in event["injected"]],
                 "memory_modes": [entry.get("retrieval_match", {}).get("mode", "standard")
                                  for entry in event["injected"]],
+                "cognition": [rule["id"] for rule in event.get("cognition", []) if isinstance(rule, dict) and "id" in rule],
+                "transfer_count": len(event.get("transfer", [])),
             }
         elif event["event"] == "experience_feedback" and event.get("step_id") in steps:
             steps[event["step_id"]].update(exp_id=event.get("exp_id"), links=event.get("links", []))

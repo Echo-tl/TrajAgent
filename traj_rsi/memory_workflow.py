@@ -17,9 +17,10 @@ from .initial_exploration import first_edit, alternative_start
 from . import interactions, frozen_rounds
 from .distill import distill
 from .lessons import directional_rules, general_rules
-from .memory_probe import Probe
+from .memory_probe import Probe, probe_profile, training_starts
 from .memory_proposer import diagnose, propose, MAX_REQUESTS
 from .memory_selector import prescreen, verify, decide, round_tests, MAX_PROBES
+from .planning_hints import DEFAULT_PAUSE_ROUNDS
 from .trajectory_memory import TrajectoryMemory
 from . import workflow as suite_builder
 from .writeback import gate, validation_noise, write_gated
@@ -201,8 +202,10 @@ def seeded(suite, seeds):
 
 def run_study(args, suite, final, output, rounds, provider):
     from . import autonomous
-    match = getattr(args, "match_training_budget", False)
     archives, prior, evidence = {}, {}, []
+    outer = provider
+    if getattr(args, "outer_llm_model", None):
+        outer = OpenAICompatibleProvider(args.outer_llm_model, args.llm_tool_mode, args.llm_base_url, args.llm_extra_body)
     openings = {"B": [], "C": []}
     records = []
     reserved = {c.seed for c in suite.cases + final.cases} | set(frozen_rounds.SEEDS)
@@ -211,6 +214,7 @@ def run_study(args, suite, final, output, rounds, provider):
         folder.mkdir(exist_ok=True)
         size = len(suite.cases)
         search = list(range(1000 + index * size, 1000 + (index+1) * size))
+        match = getattr(args, "match_training_budget", False)
         extra = list(range(3000 + index * size, 3000 + (index+1) * size))
         if reserved.intersection(search + extra):
             raise ValueError("Overlapping evolution seeds")
@@ -242,29 +246,45 @@ def run_study(args, suite, final, output, rounds, provider):
             for arm, name in (("B", "distilled"), ("C", "evolved")):
                 directory = folder / arm
                 directory.mkdir(exist_ok=True)
-                calls[arm] = run_search(args, suite, current, output, directory, index, provider,
+                run_search(args, suite, current, output, directory, index, provider,
                     {arm: archives[arm]}, previous / f"{name}.json", openings[arm],
                     seeded(suite, extra) if match and arm == "B" else None)
+                # Case reports omit orphaned attempts if a process died before checkpointing.
+                calls[arm] = training_starts(directory)
             b_rows = list(archives["B"].experience_rows())
             autonomous.basic(b_rows, folder / "distilled.json", index)
             autonomous.gated_from_rows(b_rows, suite.llm_model, folder / "distilled_gated.json", index)
-            remaining = (calls["B"] - calls["C"] if match else
-                         size * (current.budget.stage_turns + 1))
-            if remaining >= 2:
-                used = autonomous.evolve(archives["C"], evidence, prior, Probe(args, suite, folder / "probes"),
-                                         provider, folder, index, extra, remaining)
+            remaining = (calls["B"] - calls["C"] if match
+                         else len(extra) * (current.budget.stage_turns + 1))
+            pause_rounds = getattr(args, "review_pause_rounds", DEFAULT_PAUSE_ROUNDS)
+            if remaining > 0:
+                probe = Probe(args, suite, folder / "probes")
+                probe.limit = remaining
+                used = autonomous.evolve(archives["C"], evidence, prior, probe, outer, folder, index,
+                                         extra, remaining, pause_rounds=pause_rounds, search_seeds=search,
+                                         active=getattr(args, "active_planning", False), allow_stop=not match)
             elif remaining == 0:
-                used = autonomous.refresh_only(archives["C"], evidence, prior, folder, index)
+                used = autonomous.refresh_only(archives["C"], evidence, prior, folder, index, pause_rounds=pause_rounds)
             else:
                 raise ValueError(f"Cannot match training budgets in {folder}: B={calls['B']}, "
-                                 f"C={calls['C']}. A paired experiment requires at least two calls.")
+                                 f"C={calls['C']}. C search already exceeded B.")
+            if training_starts(folder / "probes") != used:
+                raise ValueError("C probe ledger differs from physical training starts")
+            experiments = read_json(folder / "experiments.json")
             record = dict(round=index, match_training_budget=match, B_train_calls=calls["B"], C_train_calls=calls["C"]+used,
+                          C_search_seeds=search, C_review_seeds=extra,
+                          C_reused_scores=experiments["reused"], C_explore_calls=experiments["explore_calls"],
+                          C_review_calls=experiments["review_calls"],
                           C_search_calls=calls["C"], C_planned_calls=used,
                           total_train_calls=sum(calls.values())+used)
-        if (match or not index) and record["B_train_calls"] != record["C_train_calls"]:
+        if match and record["B_train_calls"] != record["C_train_calls"]:
             raise ValueError(f"Unequal training calls in {folder}")
-        if index and not match and record["C_planned_calls"] != size * (current.budget.stage_turns + 1):
+        if index and (record["C_planned_calls"] + record["C_search_calls"] != record["C_train_calls"]
+                      or record["C_explore_calls"] + record["C_review_calls"] != record["C_planned_calls"]):
             raise ValueError(f"Unexpected C planning budget in {folder}")
+        if index and marker.exists() and any(training_starts(folder / path) != record[key] for path, key in
+                (("B", "B_train_calls"), ("C", "C_search_calls"), ("probes", "C_planned_calls"))):
+            raise ValueError(f"Saved budget differs from training starts in {folder}")
         if not (folder / "distilled_gated.json").exists():
             autonomous.gated_from_rows(list(archives["B"].experience_rows()), suite.llm_model,
                                        folder / "distilled_gated.json", index)
@@ -278,6 +298,18 @@ def run_study(args, suite, final, output, rounds, provider):
             prior = read_json(folder / "selection.json")["state"]
             evidence.extend(read_json(folder / "experiments.json")["rows"])
         if not marker.exists():
+            cognition = getattr(args, "cognition", False)
+            reflection = getattr(args, "reflection", False)
+            active = getattr(args, "active_planning", False)
+            rows = [*archives["C"].experience_rows(), *evidence] if active or cognition else []
+            if active:
+                from .outer_budget import discovery_agenda
+                _, _, probe_space = probe_profile(suite)
+                coverage = discovery_agenda(rows, probe_space["space"], {}, prior.get("interaction_trials", {}))
+                write_json(folder / "interaction_coverage.json", coverage)
+            if cognition or reflection:
+                from .cognition import publish
+                publish(folder, index, outer, cognition, reflection, rows=rows)
             write_json(marker, record)
         print(record, flush=True)
         records.append(record)
@@ -286,9 +318,28 @@ def run_study(args, suite, final, output, rounds, provider):
     return records, folder
 
 
+def resolve_features(args, model):
+    from harness.training_actions import IDEAS
+    resume = getattr(args, "resume", None)
+    saved = read_json(resume / "protocol.json") if resume else {}
+    for flag in ("cognition", "reflection", "active_planning"):
+        if getattr(args, flag, None) is None:
+            setattr(args, flag, saved.get(flag, False) if resume else True)
+    if getattr(args, "training_algorithms", None) is None:
+        args.training_algorithms = (saved["suites"][0].get("training_algorithms", False)
+                                    if resume else model in IDEAS)
+
+
 def run_workflow(args):
     args.eval_search_turns = getattr(args, "eval_search_turns", 1)
+    transfer = getattr(args, "transfer_from", None)
+    if transfer and (args.pilot or getattr(args, "reuse_rounds", None) or getattr(args, "resume", None)
+                     or getattr(args, "check_rounds", False)):
+        raise ValueError("Transfer runs require a separate target validation directory.")
     if getattr(args, "reuse_rounds", None):
+        if any(getattr(args, key, None) for key in ("cognition", "reflection", "active_planning",
+                                                   "training_algorithms", "outer_llm_model")) or getattr(args, "mode", None) == "joint":
+            raise ValueError("Replay uses the archived memory and action settings.")
         import os
         if (getattr(args, "match_training_budget", False) or args.pilot or args.query or args.search_turns or args.comparison_max_epochs
                 or args.comparison_patience or args.fixed_optimizer_updates or args.sample_users):
@@ -322,7 +373,22 @@ def run_workflow(args):
                                    task=args.task, city=args.city, metric=args.metric)
     if not isinstance(result, RunnableSelection):
         raise ValueError(result.model_dump_json())
-    suite, _, final = suite_builder.prepare_suites(args, result.selection)
+    selection = result.selection
+    resolve_features(args, selection.model)
+    print("Evolution flags:", {flag: bool(getattr(args, flag, False)) for flag in (
+        "cognition", "reflection", "active_planning", "training_algorithms", "match_training_budget")},
+        "mode:", getattr(args, "mode", None), flush=True)
+    requested_joint = getattr(args, "mode", None) == "joint" or selection.mode == "joint"
+    if requested_joint:
+        if selection.model != "CACSR":
+            raise ValueError("Integrated DA + PO is currently available only for CACSR.")
+        selection = selection.model_copy(update={"mode": "po"})
+    suite, _, final = suite_builder.prepare_suites(args, selection)
+    actions = dict(training_algorithms=getattr(args, "training_algorithms", False),
+                   cacsr_da=requested_joint)
+    if any(actions.values()):
+        from eval_harness.suite import Suite
+        suite, final = [Suite.model_validate({**s.model_dump(), **actions}) for s in (suite, final)]
     if not args.pilot:
         final = frozen_rounds.with_turns(final, getattr(args, "final_search_turns", 4))
     if (suite.mode != "po" or not (sequence.nested_validation(suite) or suite.model == "MulT-TTE")
@@ -339,40 +405,61 @@ def run_workflow(args):
     resume = getattr(args, "resume", None)
     if resume:
         output = resume.resolve()
-        if (output / "workflow.json").exists() or (output / "final").exists():
-            raise ValueError("Diagnosis completed. Sealed evaluation cannot be resumed here.")
+        if (output / "final").exists() and not (output / "workflow.json").exists():
+            raise ValueError("Missing frozen workflow for final evaluation.")
     else:
         output.mkdir(parents=True)
     print(f"Workflow: {output}", flush=True)
-    for call in calls:
-        append_llm_call(output / "llm_calls.jsonl", call)
-
-    root = Path(__file__).resolve().parents[1]
-    workflow_hash = digest_json({str(p.relative_to(root).as_posix()): digest_json(p.read_text("utf8"))
-                                 for sub in ("traj_rsi", "eval_harness") for p in (root / sub).glob("*.py")})
-    identity = dict(memory_version="30.10", eval_search_turns=args.eval_search_turns,
+    from .final import workflow_source
+    workflow_hash = workflow_source()
+    identity = dict(cognition=getattr(args, "cognition", False), reflection=getattr(args, "reflection", False),
+        outer_llm_model=getattr(args, "outer_llm_model", None), active_planning=getattr(args, "active_planning", False),
+        memory_version="30.10", eval_search_turns=args.eval_search_turns,
+        review_pause_rounds=getattr(args, "review_pause_rounds", DEFAULT_PAUSE_ROUNDS),
         paired_alpha=0.05, source=harness_source(), workflow_hash=workflow_hash,
         device=args.gpu_id, pilot=args.pilot,
         endpoint_hash=digest_json(provider.base_url), rounds=rounds,
         proposer_input_target=budgets["proposer_input_target"], planner="sequential",
-        match_training_budget=getattr(args, "match_training_budget", False),
+        match_training_budget=getattr(args, "match_training_budget", False), outer_seed_policy="current_search_or_fresh_review",
         memory_token_budget=provider.limits.inner_memory_tokens,
         thinking=True, initial_branches=3, round_branches=1,
         suites=[s.model_dump(mode="json") for s in (suite, final)])
     if suite.model == "MulT-TTE":
         identity["porto_protocol"] = porto.protocol()
+    if transfer:
+        rounds = 0
+        identity.update(rounds=0, transfer_from=str(transfer.resolve()))
     if resume and digest_json(read_json(output / "protocol.json")) != digest_json(identity):
         raise ValueError("Resume requires identical code, data, model, budgets and runtime settings")
+    if resume and (output / "workflow.json").exists():
+        if args.pilot or args.no_final_test:
+            raise ValueError("Diagnosis already completed. Final evaluation is disabled.")
+        from .final import evaluate
+        evaluate(Namespace(workflow=output / "workflow.json", data_root=args.data_root,
+                           llm_base_url=provider.base_url, resume=True))
+        return 0
+    for call in calls:
+        append_llm_call(output / "llm_calls.jsonl", call)
     write_json(output / "selection.json", result.model_dump(mode="json"))
     write_json(output / "protocol.json", identity)
     write_json(output / "evolve_suite.json", identity["suites"][0])
     write_json(output / "final_suite.json", identity["suites"][1])
-    records, folder = run_study(args, suite, final, output, rounds, provider)
     snapshots = dict(initial_policy=INITIAL_POLICY.model_dump(mode="json"),
-        frozen_policy=INITIAL_POLICY.model_dump(mode="json"), initial_memory=None,
-        distilled_memory=read_json(folder / "distilled.json"),
-        distilled_gated_memory=read_json(folder / "distilled_gated.json"),
-        frozen_memory=read_json(folder / "evolved.json"))
+        frozen_policy=INITIAL_POLICY.model_dump(mode="json"), initial_memory=None)
+    if transfer:
+        folder = output / "round-00"
+        folder.mkdir()
+        frozen_rounds.evaluate_round(args, suite, folder, output, 0)
+        records = []
+        for key in ("distilled_memory", "distilled_gated_memory", "frozen_memory"):
+            path = folder / f"{key}.json"
+            if path.exists():
+                snapshots[key] = read_json(path)
+    else:
+        records, folder = run_study(args, suite, final, output, rounds, provider)
+        snapshots.update(distilled_memory=read_json(folder / "distilled.json"),
+            distilled_gated_memory=read_json(folder / "distilled_gated.json"),
+            frozen_memory=read_json(folder / "evolved.json"))
     for name, obj in snapshots.items():
         write_json(output / f"{name}.json", obj)
     freeze = {name: digest_json(read_json(output / f"{name}.json"))

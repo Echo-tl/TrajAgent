@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from . import training_actions as actions
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
@@ -170,10 +171,8 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             return evaluate(MHSASessionTensors(encoded_test, dev))
         return evaluate(val_tensors)
 
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=float(cfg["lr"]), weight_decay=float(cfg["weight_decay"])
+    optimizer = actions.optimizer(cfg, model.parameters(), default="adamw", lr=float(cfg["lr"]), weight_decay=float(cfg["weight_decay"])
     )
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=2)
 
     epochs = int(cfg["epochs"])
     fixed_updates = cfg.get("fixed_optimizer_updates")
@@ -201,6 +200,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
         checks = min(epochs, target_updates)
         milestones = [(i * target_updates + checks - 1) // checks for i in range(1, checks + 1)]
     batches = iter(train_loader)
+    schedule = actions.schedule(cfg, optimizer, .5, len(milestones))
     for check, milestone in enumerate(milestones):
         model.train()
         loss_sum = torch.zeros((), device=dev)
@@ -218,7 +218,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             logits = model(
                 in_loc, user_idx, in_slot, in_weekday, in_cat, dur_seq=in_dur, padding_mask=pad_mask, select=scored
             )
-            loss = F.cross_entropy(logits, out_loc[scored])
+            loss = actions.classification(cfg, logits, out_loc[scored])
             # Weight by valid targets, not batches (padding and window lengths vary).
             loss_sum += loss.detach() * logits.shape[0]
             target_count += logits.shape[0]
@@ -227,7 +227,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
 
         train_losses.append(loss_sum.item() / target_count)
         metrics = evaluate(val_tensors)
-        scheduler.step(metrics["Acc@5"])
+        schedule(metrics["Acc@5"])
         history.append(metrics)
         validation_steps.append(optimizer_steps)
         elapsed.append(perf_counter() - started)
@@ -268,6 +268,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     save(
         "split_info",
         {
+            **actions.lr_info(schedule),
             "train": len(encoded_train),
             "validation": len(encoded_val),
             "schema": schema,

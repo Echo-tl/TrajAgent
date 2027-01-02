@@ -79,16 +79,25 @@ def assess_transfer(entries):
                     seeds[item.partition_sha256, item.seed].append(item)
             counts = defaultdict(int)
             outer = []
+            matched = []
             for group in seeds.values():
                 gain = mean(x.validation_gain for x in group)
                 outer.append(gain)
                 inner = [x.inner_gain for x in group if x.inner_gain is not None and math.isfinite(x.inner_gain)]
                 if len(inner) == len(group):
                     counts[direction(mean(inner)) + "_" + direction(gain)] += 1
+                    matched.append((mean(inner), gain))
             if outer:
                 parent_means[parent] = mean(outer)
             entry.usage["generalization"] = dict(inner_outer=dict(counts), seed_count=len({k[1] for k in seeds}),
                 partition_count=len({k[0] for k in seeds}), parent_gain=parent_means.get(parent))
+            # Compare on the same seeds only. Outer-only probes have no inner score.
+            entry.usage.pop("inner_outer_conflict", None)
+            if matched:
+                inner_avg, outer_avg = (mean(values) for values in zip(*matched))
+                if inner_avg * outer_avg < 0:
+                    entry.usage["inner_outer_conflict"] = dict(
+                        n=len(matched), inner_mean_gain=inner_avg, outer_mean_gain=outer_avg)
         for parent, entry in members.items():
             data = entry.usage["generalization"]
             own = data["parent_gain"]
@@ -144,17 +153,19 @@ def paired_gate(entries, *, llm_model, noise):
         elif abs(avg) <= threshold:
             reasons.append("Mean effect does not exceed the adaptive threshold.")
 
-        # Two-sided paired t test against zero. A constant nonzero effect has
-        # zero sampling error; it must still exceed the same-configuration floor.
-        p = None
+        # Keep the ordinary paired test for reporting. Grade A must also clear
+        # the same critical value with the gate's conservative noise floor.
+        p = guarded_p = None
         if n >= 3:
             p = (float(2 * stdtr(n - 1, -abs(avg) * math.sqrt(n) / spread))
                  if spread else (0.0 if avg else 1.0))
-        strong = p is not None and p < .05
+            guarded_p = float(2 * stdtr(n - 1, -abs(avg) / threshold)) if threshold else p
+        strong = p is not None and p < .05 and guarded_p < .05
         grade = "C" if reasons else "A" if strong else "B"
         entry.evidence_grade = grade
         entry.applicability_type = entry.action_type()
-        entry.usage["paired_gate"] = dict(n=n, mean_gain=avg, stdev=spread, threshold=threshold, p_value=p)
+        entry.usage["paired_gate"] = dict(n=n, mean_gain=avg, stdev=spread, threshold=threshold,
+                                          p_value=p, noise_guard_score=guarded_p)
         # Keep provenance for follow-up without changing grades or counting extra seeds.
         sources = {o.contrast_source or ("outer" if o.role == "automatic_contrast" else "direct")
                    for o in entry.supporting_evidence + entry.counterexamples}
@@ -172,8 +183,30 @@ def paired_gate(entries, *, llm_model, noise):
         if not entry.usage.get("interaction_id"):
             effect = "improved" if avg > 0 else "reduced"
             entry.rule = f"Under the recorded conditions this edit {effect} validation on average."
+            if entry.usage.get("inner_outer_conflict"):
+                entry.rule += " Inner and outer scores moved in opposite directions on matched seeds. Use caution."
+            if entry.usage.get("retest_reversal"):
+                entry.rule += " The latest fresh seeds reversed the earlier trend. Check both means."
         accepted.append(entry)
     return accepted, rejected
+
+
+def local_observations(exact, llm_model):
+    """Publish inconclusive local results separately from admitted recommendations."""
+    for entry in exact:
+        stats = entry.usage["paired_gate"]
+        if (entry.evidence_grade != "C" or entry.conditions.get("llm_model") != llm_model
+                or not entry.conditions.get("single_outer") or not entry.conditions.get("parent_config")
+                or not entry.action.get("changes") or stats["n"] < 3):
+            continue
+        ref = entry.model_copy(deep=True)
+        ref.usage = {k: entry.usage[k] for k in ("paired_gate", "inner_outer_conflict", "retest_reversal")
+                     if k in entry.usage}
+        ref.usage["local_observation"] = True
+        ref.confidence = "low"
+        ref.rule = ("Already tried on this configuration. Effect inconclusive. "
+                    "Consider other edits before repeating. This is not a recommendation.")
+        yield ref
 
 
 def gate(entries, *, llm_model, allowed_quality=None, min_mean_abs_gain=None, adaptive=None, noise=None):

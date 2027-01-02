@@ -28,7 +28,8 @@ def test_graph_matches_dense_normalized_visit_overlap():
 
 
 @pytest.mark.parametrize("dataset,city", [("foursquare", "NewYork"), ("brightkite", "Unknown")])
-def test_s2tul_route(tmp_path, monkeypatch, dataset, city):
+@pytest.mark.parametrize("actions", [False, True])
+def test_s2tul_route(tmp_path, monkeypatch, actions, dataset, city):
     monkeypatch.chdir(tmp_path)
     task = TaskSpec(task="Trajectory_User_Linkage", dataset=dataset, city=city, model="S2TUL",
                     mode="po", metric_name="Acc@5", higher_is_better=True)
@@ -60,7 +61,12 @@ def test_s2tul_route(tmp_path, monkeypatch, dataset, city):
     cfg = {k: v["default"] for k, v in model["parameters"].items()}
     cfg.update(epochs=2)
     data = dict(model="S2TUL", validation_ids=inner, files={s: root / (s + ".csv") for s in ("train", "val")})
+    if actions:
+        cfg.update(ao_optimizer="adamw", ao_loss="focal", ao_schedule="cosine")
     train(data, cfg, "cpu", True)
+    if actions:
+        usage = json.loads((tmp_path / "split_info.json").read_text())["lr_usage"]
+        assert usage["changes"] == 1 and usage["updates"] == 2
     assert not (tmp_path / "test.json").exists()
     checkpoint = tmp_path / "weights.pt"
     assert score_saved(data, cfg, "cpu", 42, checkpoint, False) == json.loads((tmp_path / "validation.json").read_text())

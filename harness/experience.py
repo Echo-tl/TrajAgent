@@ -176,6 +176,13 @@ class DistilledExperience(CheckedModel):
         }
 
     def prompt_item(self):
+        if self.usage.get("local_observation"):
+            gate = self.usage["paired_gate"]
+            return dict(experience_id=self.experience_id, source="distilled", rule=self.rule,
+                        evidence_grade="C", direction="unknown", action=self.action,
+                        independent_count=gate["n"], observed_mean_gain=gate["mean_gain"],
+                        threshold=gate["threshold"], retrieval_match=self.usage.get("_retrieval", {}),
+                        **{k: self.usage[k] for k in ("inner_outer_conflict", "retest_reversal") if k in self.usage})
         gains = [direction_vote(item) for item in self.supporting_evidence]
         retrieval = self.usage.get("_retrieval", {})
         direction = "mixed" if self.counterexamples or any(gains) else "neutral"
@@ -266,6 +273,9 @@ class ExperienceMemory:
 
     def __init__(self):
         self.entries = {}
+        self.transfer = None
+        self.cognition = []
+        self.reflect = False
         self.distilled = []
         self.action_warnings = []
 
@@ -274,13 +284,20 @@ class ExperienceMemory:
         catalog = json.loads(path.read_text(encoding="utf-8"))
         if catalog.get("schema_version") != 1 or catalog.get("status") not in ("gated_online", "basic_online"):
             raise ValueError(f"Only gated distilled catalogs can be loaded online: {path}")
+        self.transfer = catalog.get("transfer")
         self.basic = catalog["status"] == "basic_online"
+        self.cognition = [] if self.basic else catalog.get("cognition", [])
+        self.reflect = not self.basic and bool(catalog.get("reflection"))
         self.action_warnings = (catalog.get("gate") or {}).get("action_warnings", [])
         self.distilled = [DistilledExperience.model_validate(raw).require_diagnosis() for raw in catalog["entries"]]
         for raw in catalog.get("references", []):
             ref = DistilledExperience.model_validate(raw).require_diagnosis()
-            if self.basic or not ref.usage.get("weak_reference") or ref.evidence_grade is not None:
-                raise ValueError("Invalid weak reference in memory catalog")
+            local = (ref.usage.get("local_observation") and ref.evidence_grade == "C"
+                     and ref.conditions.get("single_outer") and ref.action.get("changes")
+                     and ref.usage.get("paired_gate", {}).get("n", 0) >= 3)
+            weak = ref.usage.get("weak_reference") and ref.evidence_grade is None
+            if self.basic or not (local or weak):
+                raise ValueError("Invalid reference in memory catalog")
             self.distilled.append(ref)
 
     def observe(self, task, trial, config, problem_type=None):
@@ -385,7 +402,8 @@ class ExperienceMemory:
             return (relevant, seen_problem, entry.validation_status != "provisional", len(entry.evidence))
 
         distilled = [entry for entry in self.distilled
-                     if not entry.usage.get("positive_suspended") and entry.evidence_grade != "C"
+                     if not entry.usage.get("positive_suspended")
+                     and (entry.evidence_grade != "C" or entry.usage.get("local_observation"))
                      and (entry.scope.task, entry.scope.dataset, entry.scope.city, entry.scope.model,
                          entry.scope.metric, entry.scope.higher_is_better) == scope
                      and entry.stage == memory.stage
@@ -438,6 +456,9 @@ class ExperienceMemory:
                         and parent not in entry.usage.get("validated_parents", []))
 
         def applicable(entry):
+            if entry.usage.get("local_observation") and (
+                    not same_parent(entry) or entry.conditions.get("parent_config") != parent):
+                return False
             scope = entry.usage.get("validated_parents")
             reference = entry.evidence_grade == "B" and "reference_exclusions" in entry.usage
             if (reference or entry.usage.get("weak_reference")) and parent_hash in entry.usage["reference_exclusions"]:
@@ -535,6 +556,8 @@ class ExperienceMemory:
             if entry.usage.get("weak_reference"):
                 match.update(mode="weak_reference", confidence_multiplier=0.0,
                              guidance="Context only. Not a verified recommendation.")
+            if entry.usage.get("local_observation"):
+                match.update(mode="local_observation", confidence_multiplier=0.0)
             if entry.usage.get("scope_hint") and entry.evidence_grade == "A":
                 entry.usage["_retrieval"].update(
                     mode="advisory" if advisory(entry) else "verified",
@@ -631,6 +654,13 @@ class ExperienceMemory:
                 for entry in distilled:
                     unique.setdefault(edit_key(entry), entry)
                 return list(unique.values()) + sorted(matches, key=priority, reverse=True)[:2]
+            # A local inconclusive measurement precedes a transferred claim about the
+            # same concrete edit. Keep reminders out of benefit/warning ranking.
+            notes = [e for e in distilled if e.usage.get("local_observation")]
+            if notes:
+                local_keys = {edit_key(e) for e in notes}
+                distilled = [e for e in distilled if not e.usage.get("local_observation")
+                             and edit_key(e) not in local_keys]
             weak = [e for e in distilled if e.usage.get("weak_reference")]
             distilled = [e for e in distilled if not e.usage.get("weak_reference")]
             distilled.sort(key=relevance, reverse=True)
@@ -652,6 +682,9 @@ class ExperienceMemory:
                 for entry in ordered:
                     unique.setdefault(edit_key(entry), entry)
                 distilled = list(unique.values())
+            notes.sort(key=lambda e: e.usage["paired_gate"]["n"], reverse=True)
+            split = next((i for i, e in enumerate(distilled) if not same_parent(e)), len(distilled))
+            distilled[split:split] = notes
             # Backfill only after all admitted actions, including warnings.
             seen = {edit_key(e) for e in distilled}
             weak.sort(key=lambda e: (same_parent(e), bool(e.usage.get("local_review")),
@@ -672,6 +705,8 @@ class ExperienceMemory:
 def edit_key(entry):
     """Compare the full effective edit independent of provenance and parameter order."""
     edits = entry.action.get("changes") or entry.action.get("directions")
+    if "paired_gate" in getattr(entry, "usage", {}) and len(entry.action.get("tested_changes", [])) == 1:
+        edits = entry.action["tested_changes"][0]
     if not edits:
         return entry.experience_id
     return digest(sorted(((e["parameter"], e.get("before"), e.get("after"), e.get("direction"))
@@ -709,7 +744,7 @@ def experience_feedback(entry, trial, cited, changes=None):
     direction = ("positive" if outcomes in ({"improved"}, {"improvement"}) else
                  "negative" if outcomes in ({"regressed"}, {"regression"}) else "unknown")
     if distilled:
-        direction = ("unknown" if entry.usage.get("weak_reference")
+        direction = ("unknown" if entry.usage.get("weak_reference") or entry.usage.get("local_observation")
                      else entry.usage.get("verified_direction", direction))
     match = "unknown"
     gain = None

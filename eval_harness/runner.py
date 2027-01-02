@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from time import monotonic
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -14,7 +15,7 @@ from harness.llm_provider import OfflineProvider, OpenAICompatibleProvider, fall
 from harness.orchestrator import BACKENDS, HarnessOrchestrator
 from harness.policy_registry import published_policy
 from harness.profile import load_profile
-from harness.schemas import OptimizerPolicy, RunConfig, TaskSpec, da_operator_names, effective_mode
+from harness.schemas import ExperimentRecord, OptimizerPolicy, RunConfig, TaskSpec, da_operator_names, effective_mode
 from harness.state import write_json
 
 from . import porto, sequence
@@ -37,8 +38,56 @@ def runtime_versions():
     return result
 
 
+def _sealed_inputs(root, winners):
+    """Bind any interrupted scoring to the exact models selected before opening the test."""
+    files = [root / name for name in ("state.json", "summary.json", "ledger.jsonl")]
+    if (root / "artifacts/splits.json").exists():
+        files.append(root / "artifacts/splits.json")
+    best = json.loads((root / "summary.json").read_bytes())["best_exp_id"]
+    for eid in sorted(set(winners or [best])):
+        folder = root / "artifacts/experiments" / eid
+        files.append(folder / "weights.pt")
+        if (folder / "model.json").exists():
+            files.append(folder / "model.json")
+    return digest_json({p.relative_to(root).as_posix(): digest_file(p) for p in files})
+
+
+def _final_row(root, case, suite, seconds, winners, turns):
+    row = collect_case(root, case, suite, seconds)
+    row["sealed_scoring_started"] = True
+    if winners and row["status"] == "done":
+        outer = json.loads((root / "outer_metrics.json").read_bytes())
+        row["search_curve"] = [
+            dict(turn=k, exp_id=eid, test=outer[eid][suite.metric_name], carried_forward=k not in turns)
+            for k, eid in enumerate(winners, 1)]
+    return row
+
+
+def _resume_scoring(path, output, config, suite, case, source):
+    from harness.env_runner import EnvRunner
+    saved = json.loads(path.read_bytes())
+    root = (config.runs_dir / saved["run_id"]).resolve()
+    winners = saved["winners"]
+    if (root.parent != config.runs_dir.resolve() or saved["evaluation"] != output.name
+            or saved["case_id"] != case.case_id or saved["seed"] != case.seed
+            or saved["inputs"] != _sealed_inputs(root, winners)):
+        raise ValueError("Changed sealed scoring inputs")
+    start = monotonic()
+    if not (root / "outer_metrics.json").exists():
+        # No new model decisions, no training, and no re-scoring a saved result.
+        records = [ExperimentRecord.model_validate_json(s) for s in
+                   (root / "ledger.jsonl").read_bytes().splitlines()]
+        state = SimpleNamespace(root=root, config=config, records=records)
+        harness = SimpleNamespace(state=state, runner=EnvRunner(state))
+        scorer = porto.score if suite.model == "MulT-TTE" else sequence.score
+        scorer(harness, suite, case, source, **({"winners": winners} if winners else {}))
+    return _final_row(root, case, suite, saved["seconds"] + monotonic() - start, winners, saved["turns"])
+
+
 def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy):
     profile, model_profile = load_profile(suite.task, suite.dataset, suite.model, mode=suite.mode)
+    from harness.training_actions import extend
+    model_profile = extend(model_profile, suite)
     if profile["metric_name"] != suite.metric_name or profile["higher_is_better"] != suite.higher_is_better:
         raise ValueError("Configured Harness metric differs from the evaluation protocol.")
     task = TaskSpec(task=suite.task, dataset=suite.dataset, city=suite.city, model=suite.model,
@@ -54,6 +103,10 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
                        sequence_outer_validation=sequence.nested_validation(suite),
                        evaluation_id=evaluation_id, evaluation_purpose=suite.purpose, policy=policy,
                        **suite.budget.model_dump())
+    sealed = suite.purpose == "final_test" and getattr(args, "final_checkpoint", False)
+    scoring_path = output / f"scoring-{case.seed}.json"
+    if sealed and scoring_path.exists():
+        return _resume_scoring(scoring_path, output, config, suite, case, source)
     if args.backend == "mock":
         profile = {**profile, "backend": "eval_mock"}
         provider = OfflineProvider(profile, model_profile)
@@ -100,6 +153,12 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
                 if winners[-1] != state.ranked()[0].exp_id:
                     raise ValueError("Last prefix winner differs from final selection")
                 write_json(state.root / "validation_winners.json", winners)
+            if sealed:
+                state = harness.state
+                write_json(scoring_path, dict(evaluation=evaluation_id, case_id=case.case_id, seed=case.seed,
+                           run_id=state.run_id, winners=winners, turns=list(state.po_winners),
+                           seconds=monotonic() - start, inputs=_sealed_inputs(state.root, winners)))
+            if winners:
                 scorer(harness, suite, case, source, winners=winners)
             elif pool is None:
                 scorer(harness, suite, case, source)
@@ -107,13 +166,9 @@ def run_case(args, suite, case, source, output, evaluation_id, llm_model, policy
                 pool.score(harness, suite, case, source, scorer)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"[:1200]
+    if scoring and suite.purpose == "final_test" and error is None:
+        return _final_row(harness.state.root, case, suite, monotonic() - start, winners, harness.state.po_winners)
     row = collect_case(harness.state.root, case, suite, monotonic() - start, error)
-    if winners and row["status"] == "done":
-        outer = json.loads((harness.state.root / "outer_metrics.json").read_bytes())
-        row["search_curve"] = [
-            dict(turn=k, exp_id=eid, test=outer[eid][suite.metric_name],
-                 carried_forward=k not in harness.state.po_winners)
-            for k, eid in enumerate(winners, 1)]
     if scoring and suite.purpose == "final_test":
         row["sealed_scoring_started"] = True
     return row
@@ -212,6 +267,10 @@ def evaluate_suite(args, policy=None):
     report_metadata["effective_mode"] = effective_mode(suite.mode, policy)
     if getattr(args, "initial_overrides", None) is not None:
         report_metadata.update(initial_branch=args.initial_branch, initial_overrides=args.initial_overrides)
+    if suite.cacsr_da:
+        report_metadata["integrated_da"] = True
+        from harness.training_actions import extend
+        report_metadata["da_operators"] = extend({"parameters": {}}, suite)["parameters"]["da_operator"]["choices"][1:]
     if suite.mode in ("da", "joint"):
         report_metadata["da_operators"] = list(da_operator_names(policy))
     if args.compare_to:
@@ -223,12 +282,13 @@ def evaluate_suite(args, policy=None):
                 key: (reference.get("llm_identity") or {}).get(key) for key in identity
             }}
             check_pair_identity(preflight, report_metadata, args.comparison_kind)
-    checkpoint = getattr(args, "diagnosis_checkpoint", False) and suite.purpose == "diagnosis"
+    sealed = getattr(args, "final_checkpoint", False) and suite.purpose == "final_test"
+    checkpoint = sealed or (getattr(args, "diagnosis_checkpoint", False) and suite.purpose == "diagnosis")
     marker = args.output_dir / "checkpoint.json"
     if checkpoint and marker.exists():
         saved = json.loads(marker.read_bytes())
         if saved["metadata"] != digest_json(report_metadata):
-            raise ValueError("Incompatible diagnosis checkpoint")
+            raise ValueError(f"Incompatible {suite.purpose} checkpoint")
         evaluation_id = saved["evaluation"]
     else:
         evaluation_id = uuid4().hex
@@ -246,12 +306,19 @@ def evaluate_suite(args, policy=None):
                 saved = json.loads(path.read_bytes())
                 if saved["row"]["case_id"] != case.case_id or saved["row"]["seed"] != case.seed:
                     raise ValueError("Invalid seed checkpoint")
+                if sealed:
+                    if (saved["row"]["status"] != "done" or saved.get("evaluation") != evaluation_id
+                            or saved.get("digest") != digest_json(saved["row"])):
+                        raise ValueError("Invalid sealed seed checkpoint")
+                    return saved["row"]
                 study_root = getattr(args, "baseline_root", None) or args.output_dir.parent
                 args.baseline_pool.restore_baseline(partition, saved["baseline"], study_root)
                 return saved["row"]
             row = run_with_retry(args, case, output, lambda: run_case(
                 args, suite, case, source, output, evaluation_id, llm_model, policy))
-            if checkpoint and row["status"] == "done":
+            if sealed and row["status"] == "done":
+                write_json(path, dict(row=row, evaluation=evaluation_id, digest=digest_json(row)))
+            elif checkpoint and row["status"] == "done":
                 validate = getattr(args, "validate_exploration", None)
                 if not validate or validate(row):
                     write_json(path, dict(row=row, baseline=args.baseline_pool.checkpoint(partition)))

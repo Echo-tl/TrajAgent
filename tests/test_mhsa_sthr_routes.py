@@ -228,7 +228,8 @@ def test_mhsa_geolife_staypoint_train_and_score_saved_roundtrip(tmp_path, monkey
     assert 0.0 <= test_metrics["Acc@5"] <= 1.0
 
 
-def test_mhsa_train_and_score_saved_roundtrip(tmp_path, monkeypatch):
+@pytest.mark.parametrize("actions", [False, True])
+def test_mhsa_train_and_score_saved_roundtrip(tmp_path, monkeypatch, actions):
     pytest.importorskip("torch")
     root = _synthetic_checkin_dir(tmp_path)
     assert read_validation_users(root / "val.csv") == list(range(1, 11))
@@ -263,6 +264,8 @@ def test_mhsa_train_and_score_saved_roundtrip(tmp_path, monkeypatch):
         "validation_ids": [1, 2, 3, 4, 5, 6],
         "sample_sequences": None,
     }
+    if actions:
+        cfg.update(ao_optimizer="adam", ao_loss="focal", ao_schedule="cosine")
     train_mhsa(data, cfg, "cpu", weights=True)
 
     val_metrics = json.loads((work / "validation.json").read_text(encoding="utf8"))
@@ -270,6 +273,12 @@ def test_mhsa_train_and_score_saved_roundtrip(tmp_path, monkeypatch):
     assert 0.0 <= val_metrics["Acc@5"] <= 1.0
     assert val_metrics["Recall@5"] == val_metrics["Acc@5"]
     assert split_info["epochs_run"] == 2
+    if actions:
+        usage = split_info["lr_usage"]
+        assert usage["changes"] == 1 and usage["updates"] > 1
+        assert len(usage["history"]) == usage["changes"] + 1
+    else:
+        assert "lr_usage" not in split_info
     assert (work / "weights.pt").is_file()
 
     outer_data = {**data, "validation_ids": [7, 8, 9, 10]}
@@ -317,7 +326,13 @@ def test_sthr_catalog_selection_and_constraints():
         backend.model_configuration({"st_total_key_depth": 11})
 
 
-def test_sthr_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
+@pytest.mark.parametrize("actions", [
+    {}, dict(ao_optimizer="adamw", ao_schedule="cosine", ao_loss="mae"),
+    dict(ao_optimizer="adam", ao_schedule="step", ao_loss="mse"),
+    dict(ao_optimizer="adam", ao_schedule="plateau", ao_loss="huber"),
+    dict(ao_optimizer="adamw", ao_schedule="constant", ao_loss="huber"),
+])
+def test_sthr_train_score_saved_and_evolve_suites(tmp_path, monkeypatch, actions):
     pytest.importorskip("torch")
     root = _synthetic_tte_dir(tmp_path, "porto")
     edges = root / "network-porto/porto_edges_new_simplify.pkl"
@@ -360,6 +375,7 @@ def test_sthr_train_score_saved_and_evolve_suites(tmp_path, monkeypatch):
         "validation_ids": [2000, 2001, 2002, 2003, 2004, 2005],
         "sample_sequences": None,
     }
+    cfg.update(actions)
     train_sthr(data, cfg, "cpu", weights=True)
 
     val_metrics = json.loads((work / "validation.json").read_text(encoding="utf8"))

@@ -322,7 +322,7 @@ def catalog_selection(catalog, *, model, dataset, task=None, city=None, mode=Non
         city = resolve(city, cities, "city", CITY_NAMES)
     elif len(cities) == 1:
         city = cities[0]
-    elif model in ("S2TUL", "VOLUNTEER", "CACSR") and dataset == "foursquare":
+    elif model in ("S2TUL", "VOLUNTEER", "CACSR", "GETNext", "MHSA") and dataset == "foursquare":
         city = "NewYork"
     else:
         raise ValueError(f"Specify a city for {dataset}: {cities}")
@@ -350,7 +350,7 @@ def explicit_query(query, catalog):
                              query.casefold()))
     if any(len(items) > 1 for items in (cities, modes, metrics)):
         return None
-    if not cities and len(catalog["datasets"][dataset]["cities"]) > 1 and model not in ("S2TUL", "VOLUNTEER", "CACSR"):
+    if not cities and len(catalog["datasets"][dataset]["cities"]) > 1 and model not in ("S2TUL", "VOLUNTEER", "CACSR", "GETNext", "MHSA"):
         return None
     return catalog_selection(catalog, model=model, dataset=dataset, task=task, query=query,
                              city=next(iter(cities), None), mode=next(iter(modes), None),

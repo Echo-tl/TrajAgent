@@ -67,11 +67,73 @@ def retrieval_quality(comparison):
     return quality
 
 
+def _share_reverse_evidence(groups):
+    """Join only observed PO directions with identical endpoints and experiment context."""
+    pairs = defaultdict(list)
+    for identifier, items in groups.items():
+        for row, conditions, _ in items:
+            parent, child = row.get("parent_config"), row.get("trial_config")
+            if (row["stage"] != "optimize_po" or not parent or not child or parent == child
+                    or not row.get("partition_sha256") or row.get("seed") is None):
+                continue
+            context = digest_json([row["scope"], row["partition_sha256"], row.get("single_outer"),
+                                   conditions["llm_model"], conditions["protocol_sha256"], conditions["epochs"],
+                                   conditions["parent_augmentation"], conditions.get("training_budget")])
+            pairs[context, digest_json(parent), digest_json(child)].append((identifier, row))
+
+    # Work off the original index, so a mirror is never mirrored back. The normal
+    # per-partition/seed pooling below collapses repeated measurements to one vote.
+    for (context, start, end), source in pairs.items():
+        targets = {key for key, _ in pairs.get((context, end, start), ())}
+        for key in targets:
+            sample, _, action = groups[key][0]
+            seen = {(r["partition_sha256"], r.get("seed"), r["gain"]) for r, _, _ in groups[key]}
+            for _, row in source:
+                gain = -row["gain"]
+                observation = (row["partition_sha256"], row["seed"], gain)
+                if observation in seen:
+                    continue
+                seen.add(observation)
+                inner = (row.get("inner_feedback") or {}).get("gain")
+                mirror = dict(row, parent_config=sample["parent_config"], trial_config=row["parent_config"],
+                              parent_config_sha256=sample["parent_config_sha256"],
+                              config_sha256=row["parent_config_sha256"], exp_id=row["parent_exp_id"],
+                              parent_exp_id=row["exp_id"], effective_changes=action["changes"],
+                              gain=gain, inner_feedback={"gain": -inner if inner is not None else None},
+                              outcome="improved" if gain > 0 else "regressed" if gain < 0 else "tied",
+                              reason="Sign reversed from the opposite measured comparison.", mirrored=True,
+                              parent_training=None, online_experience_id=None)
+                if row.get("validation") is not None:
+                    sign = 1 if row["scope"].get("higher_is_better", True) else -1
+                    mirror["validation"] = row["validation"] + sign * gain
+                # The original parent's training state and rationale do not describe the reverse edit.
+                groups[key].append((mirror, {}, action))
+
+
+def identical_schedule(row):
+    axes = {c["parameter"] for c in row.get("effective_changes") or []}
+    if "ao_schedule" not in axes:
+        return False
+    left, right = [(row.get(side + "_training") or {}).get("lr_usage") or {}
+                   for side in ("parent", "trial")]
+    if not (left.get("updates", 0) > 0 and left["updates"] == right.get("updates")):
+        return False
+    if left.get("history") and right.get("history"):
+        return left["history"] == right["history"]
+    if left.get("history_sha256") and right.get("history_sha256"):
+        return left["history_sha256"] == right["history_sha256"]
+    return (left.get("changes") == 0 and right.get("changes") == 0
+            and bool(left.get("first_rates")) and left["first_rates"] == right.get("first_rates")
+            and left.get("last_rates") == right.get("last_rates"))
+
+
 def distill(rows, quality_by_experience=None, *, keep_ties=False, pool_states=False, noise=None):
     groups, siblings = defaultdict(list), defaultdict(list)
     for row in rows:
         if row.get("suite_purpose") != "diagnosis":
             raise ValueError("Reserved trajectories cannot be distilled.")
+        if identical_schedule(row):
+            continue
         action = measured_action(row)
         if action is None:
             continue
@@ -95,13 +157,15 @@ def distill(rows, quality_by_experience=None, *, keep_ties=False, pool_states=Fa
         groups[identifier].append((row, conditions, action))
         siblings[(row["run_id"], row["stage"], row["parent_exp_id"])].append((row, identifier))
 
+    if pool_states:
+        _share_reverse_evidence(groups)
     rules = []
     quality_by_experience = quality_by_experience or {}
     for identifier, items in sorted(groups.items()):
         sample, conditions, action = items[0]
         if pool_states:
             for field in list(conditions):
-                if any(c.get(field) != conditions[field] for _, c, _ in items):
+                if any(c.get(field) != conditions[field] for r, c, _ in items if not r.get("mirrored")):
                     conditions.pop(field)
         conditions["policy_versions"] = sorted({r.get("policy_version") or r.get("version")
                                                 for r, _, _ in items} - {None})
@@ -138,6 +202,8 @@ def distill(rows, quality_by_experience=None, *, keep_ties=False, pool_states=Fa
             support = support + outcomes["tied"]
         contrasts = {}
         for row, _, _ in items:
+            if row.get("mirrored"):
+                continue
             for peer, peer_id in siblings[row["run_id"], row["stage"], row["parent_exp_id"]]:
                 if peer_id != identifier and peer["outcome"] != row["outcome"]:
                     contrasts[peer["run_id"], peer["step_id"]] = evidence(peer)

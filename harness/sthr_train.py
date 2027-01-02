@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
+from . import training_actions as actions
 from .sequence_train import save, step
 from .sthr_data import (
     HIST_BINS,
@@ -158,8 +159,8 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             return evaluate(STHRJourneyTensors(encoded_test, dev))
         return evaluate(val_tensors)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=float(cfg["lr"]))
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=2)
+    optimizer = actions.optimizer(cfg, model.parameters(), lr=float(cfg["lr"]))
+    scheduler = actions.schedule(cfg, optimizer, 0.5, direction="min")
 
     epochs = int(cfg["epochs"])
     patience = cfg.get("early_stopping_patience")
@@ -176,13 +177,13 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
             shist = _lookup_speed_history(links, slots, mask, tables)
             pred_min, link_sum_min = model(links, tables, shist, days, slots, mask, rlen, rcnt)
             target_min = targets / TIME_SCALE_SEC
-            loss_route = F.smooth_l1_loss(pred_min, target_min, beta=1.0)
+            loss_route = actions.regression(cfg, pred_min, target_min, default="huber")
             loss_link = F.smooth_l1_loss(link_sum_min, target_min, beta=1.0)
             loss = loss_route + lamb * loss_link
             step(optimizer, loss)
 
         metrics = evaluate(val_tensors)
-        scheduler.step(metrics["MAE"])
+        scheduler(metrics["MAE"])
         history.append(metrics)
         if metrics["MAE"] < best_mae:
             best_mae = metrics["MAE"]
@@ -207,6 +208,7 @@ def train(data, cfg, device, weights, *, checkpoint=None, final=False):
     save(
         "split_info",
         {
+            **actions.lr_info(scheduler),
             "train": len(encoded_train),
             "validation": len(encoded_val),
             "num_links": state["num_links"],

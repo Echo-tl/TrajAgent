@@ -82,9 +82,10 @@ python cli.py evolve --model MHSA --dataset geolife --mode po --data-root ../dat
 A has no memory. B and C start from the same R0 records and use separate
 histories thereafter. B stores all measured edits. C chooses one configuration
 at a time using feedback from completed trials and gates the resulting memory.
-Default training calls per later round are 15 for B and 30 for C (R0 keeps three
-opening branches; R1+ runs normal search without `explore_a`). Use
-`--match-training-budget` to run the extra B search for an equal-cost comparison (30 vs 30).
+B and C match actual training starts in each later evolution round (normally 30 each).
+B runs an extra search. C uses the difference for outer experiments. Exploration reuses
+exact current-round C scores, while reviews use fresh paired seeds. The legacy
+`--match-training-budget` flag is optional and has no effect.
 `--memory-token-budget 8192` sets the per-turn allowance for retrieved memory. The sealed evaluation also includes BG, which
 applies offline gating and rule induction to B's records without additional evolution.
 Per-round A/B/C diagnostics use one turn by default.

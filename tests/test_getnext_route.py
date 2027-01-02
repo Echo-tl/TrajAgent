@@ -122,7 +122,8 @@ def test_getnext_graph_leakage_free_and_user_partitions(tmp_path):
     assert inner | outer == set(val_users)
 
 
-def test_getnext_train_and_score_saved_roundtrip(tmp_path, monkeypatch):
+@pytest.mark.parametrize("actions", [False, True])
+def test_getnext_train_and_score_saved_roundtrip(tmp_path, monkeypatch, actions):
     pytest.importorskip("torch")
     root = _synthetic_checkin_dir(tmp_path)
     work = tmp_path / "exp"
@@ -148,6 +149,8 @@ def test_getnext_train_and_score_saved_roundtrip(tmp_path, monkeypatch):
         "validation_ids": [1, 2, 3, 4, 5, 6],
         "sample_sequences": None,
     }
+    if actions:
+        cfg.update(ao_optimizer="adamw", ao_loss="smooth", ao_schedule="step", ao_balance="adaptive")
     train_getnext(data, cfg, "cpu", weights=True)
 
     val_metrics = json.loads((work / "validation.json").read_text(encoding="utf8"))
@@ -155,6 +158,12 @@ def test_getnext_train_and_score_saved_roundtrip(tmp_path, monkeypatch):
     assert 0.0 <= val_metrics["Acc@5"] <= 1.0
     assert val_metrics["Recall@5"] == val_metrics["Acc@5"]
     assert split_info["epochs_run"] == 2
+    if actions:
+        usage = split_info["lr_usage"]
+        assert usage["changes"] == 1 and usage["updates"] > 1
+        assert len(usage["history"]) == usage["changes"] + 1
+    else:
+        assert "lr_usage" not in split_info
     assert (work / "weights.pt").is_file()
 
     outer_data = {**data, "validation_ids": [7, 8, 9, 10]}

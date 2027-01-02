@@ -74,7 +74,8 @@ def main(argv=None):
     evolve.add_argument("--dataset", "--source")
     evolve.add_argument("--task", help="Checked against the model catalog.")
     evolve.add_argument("--city")
-    evolve.add_argument("--mode", choices=("po",))
+    evolve.add_argument("--mode", choices=("po", "joint"), help="joint enables train-only CACSR DA edits in the PO budget.")
+    evolve.add_argument("--training-algorithms", action=argparse.BooleanOptionalAction, help="Default on for MHSA, STHR, CACSR, GETNext, S2TUL and TrajBERT.")
     evolve.add_argument("--metric", "--metric-name")
     evolve.add_argument("--data-root", type=Path, default=os.environ.get("AUGMOVE_DATA_ROOT"))
     evolve.add_argument("--gpu-id", type=int)
@@ -82,11 +83,18 @@ def main(argv=None):
     evolve.add_argument("--parallel", type=int, choices=range(1, 9), help="Concurrent search seeds.")
     evolve.add_argument("--resume", type=Path, help="Resume an interrupted V30.10 diagnosis directory.")
     evolve.add_argument("--rounds", type=int, choices=range(1, 21), default=3)
+    evolve.add_argument("--outer-llm-model", help="Planner and cognition model on the same endpoint.")
+    evolve.add_argument("--active-planning", action=argparse.BooleanOptionalAction, help="Screen on one C seed before fresh review (default on).")
+    evolve.add_argument("--cognition", action=argparse.BooleanOptionalAction, help="Evolve evidence-linked C summaries (default on).")
+    evolve.add_argument("--reflection", action=argparse.BooleanOptionalAction, help="Require C to forecast and reflect on PO edits (default on).")
+    evolve.add_argument("--review-pause-rounds", type=int, choices=range(1, 21), default=2,
+                        help="Fresh outer replications before advising a pause for unresolved edits (default 2).")
     evolve.add_argument("--match-training-budget", action="store_true",
-                        help="Add an ordinary B search on fresh seeds to match C training calls.")
+                        help="Opt in to extra B searches to match C training calls. Default: ordinary B search only.")
     evolve.add_argument("--pilot", action="store_true", help="Short diagnosis only, without sealed testing.")
     evolve.add_argument("--fixed-optimizer-updates", type=int,
                         help="MHSA control: exact optimizer updates per trial, including baseline and final arms.")
+    evolve.add_argument("--transfer-from", type=Path, help="Frozen source workflow directory. Run target A/B/BG/C validation only.")
     evolve.add_argument("--reuse-rounds", type=Path, help="Evaluate frozen round-XX catalogs only (1231, MHSA or rounds directory).")
     evolve.add_argument("--check-rounds", action="store_true", help="Validate --reuse-rounds offline without training.")
     evolve.add_argument("--final-search-turns", type=int, choices=range(1, 21), default=4,
